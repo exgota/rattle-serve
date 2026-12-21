@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.transformer_math.crate.needs use shifted_exponential-returns-goal, add_mass-returns-goal, rms_scale-returns-goal, square_step-returns-goal, block_float-returns-goal, update-returns-goal, weighted-returns-goal, normalize_mass-returns-goal
+from Rattle.transformer_math.specs.Components use component_bound
+from Rattle.transformer_math.specs.DotError use precise
+from Rattle.transformer_math.specs.Softmax use divide_bound
+from Rattle.transformer_math.specs.Cast use interval
+from Rattle.transformer_math.specs.Squares use accumulate
+from Rattle.transformer_math.specs.Scale use accurate
+from Rattle.transformer_math.specs.Mass use sum_bound
+from Rattle.transformer_math.specs.Exponential use from_contract
+from Prim.Native.Nat use suc
+mod Q8Dot
+
+pub update-returns {𝓁} : update-returns-goal {𝓁}
+update-returns known series n bound code left right acc =
+    rw (known.mul_add.ensures.value, code, left, right, acc)
+        (precise series (suc n) bound).0
+
+pub weighted-returns {𝓁} : weighted-returns-goal {𝓁}
+weighted-returns known = component_bound known.args.w known.args.x known.args.a
+
+pub normalize_mass-returns {𝓁} : normalize_mass-returns-goal {𝓁}
+normalize_mass-returns known = divide_bound known.args.mass known.args.total
+
+pub block_float-returns {𝓁} : block_float-returns-goal {𝓁}
+block_float-returns known =
+    rw known.cast.ensures.value (interval known.args.total known.requires)
+
+pub square_step-returns {𝓁} : square_step-returns-goal {𝓁}
+square_step-returns known series n bound x acc =
+    rw (known.cast-square.ensures.value, x, acc) (accumulate series (suc n) bound)
+
+pub rms_scale-returns {𝓁} : rms_scale-returns-goal {𝓁}
+rms_scale-returns known =
+    rw (known.sqrt.ensures.value, known.cast-average.ensures.value)
+      (accurate known.args.total known.args.count known.args.epsilon known.args.unit)
+
+pub add_mass-returns {𝓁} : add_mass-returns-goal {𝓁}
+add_mass-returns known series n bound first second =
+    rw (first, second) (sum_bound series (suc n) bound)
+
+pub shifted_exponential-returns {𝓁} : shifted_exponential-returns-goal {𝓁}
+shifted_exponential-returns known = from_contract known.args.arg known.exp.result known.exp.ensures.near

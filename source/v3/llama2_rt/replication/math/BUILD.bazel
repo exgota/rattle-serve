@@ -1,0 +1,12 @@
+load("//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "transformer_math",
+    tags = ["manual"],
+    visibility = ["//llama2_rt/replication/run29_v05/v3/llama2_rt/replication:__subpackages__"],
+    deps = [
+        "//examples/ray_tracer/lemmas",
+        "//examples/ray_tracer/optics",
+        "//library/std",
+    ],
+)

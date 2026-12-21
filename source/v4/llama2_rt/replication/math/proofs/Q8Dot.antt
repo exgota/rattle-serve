@@ -1,0 +1,52 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from Rattle.lemmas.specs.Estimate use Estimate, mul, mul_add
+from Rattle.lemmas.specs.Prelude use Float, binary32, ℝ, ℝ_field, ◌*◌ as ◌*ℝ◌, ◌+◌ as ◌+ℝ◌
+use RattleIeee.Arithmetic as Ieee
+from Rattle.lemmas.specs.Floats use IsFinite, huge, mul_add_rounds, real, rounding_error, tiny
+from Rattle.lemmas.specs.Prelude use prec, whole, ◌-◌, ◌/◌, ◌≤±◌, ◌≤◌ as ◌≤ℝ◌
+from Rattle.lemmas.specs.Reals use bit
+
+
+pub same_sign : (x y : ℕ) → x ≤ 128 → y ≤ 128 → x * y ≤ 16384
+same_sign x y left right =
+    omega (mul-le-mul_right y left, mul-le-mul_left 128 right)
+
+-- Put the nonnegative byte first.
+pub opposite_sign : (x y : ℕ) → x ≤ 127 → y ≤ 128 → x * y ≤ 16256
+opposite_sign x y left right =
+    omega (mul-le-mul_right y left, mul-le-mul_left 127 right)
+
+pub prefix_step : (positive negative count gain loss : ℕ)
+    → positive ≤ 16384 * count → negative ≤ 16256 * count
+    → gain ≤ 16384 → loss ≤ 16256
+    → (positive + gain ≤ 16384 * (count + 1)) × (negative + loss ≤ 16256 * (count + 1))
+prefix_step positive negative count gain loss upper lower gain_bound loss_bound = (omega, omega)
+
+pub block_range : (positive negative count : ℕ)
+    → count ≤ 32 → positive ≤ 16384 * count → negative ≤ 16256 * count
+    → (positive ≤ 524288) × (negative ≤ 520192)
+block_range positive negative count width upper lower = (omega, omega)
+
+mod _ where
+
+  abbrev pub dequantized : {a b : Float} {code scale : ℝ}
+      → Estimate a code → Estimate b scale
+      → Estimate (Ieee.mul binary32 a b) (code *ℝ scale)
+  dequantized = mul binary32
+
+  abbrev pub accumulate : {a b c d : Float} {integer scale factor sum : ℝ}
+      → Estimate a integer → Estimate b scale → Estimate c factor → Estimate d sum
+      → Estimate (Ieee.mul_add binary32 a (Ieee.mul binary32 b c) d)
+          (integer *ℝ (scale *ℝ factor) +ℝ sum)
+  accumulate integer scale factor sum = mul_add binary32 integer (mul binary32 scale factor) sum
+
+
+  -- No positive lower bound on the block scale. Covers subnormal products.
+  pub fused_error : (a b c : Float) → IsFinite a → IsFinite b → IsFinite c
+      → (size : ℝ) → (real a *ℝ real b +ℝ real c ≤± size) × (size ≤ℝ whole 2 *ℝ huge)
+      → IsFinite (Ieee.mul_add binary32 a b c) ×
+        (real (Ieee.mul_add binary32 a b c) - (real a *ℝ real b +ℝ real c)
+          ≤± bit (prec binary32) *ℝ (size +ℝ tiny / 8))
+  fused_error a b c left right previous =
+      rounding_error (mul_add_rounds binary32 a b left right c previous)

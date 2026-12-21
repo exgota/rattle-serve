@@ -1,0 +1,293 @@
+use crate::{Model,Worker,sampling};
+use std::sync::{Condvar,Mutex};
+use causal_batch::{Row,Batch};
+
+#[derive(Drop)]
+pub struct Mailbox {
+    pub state:Mutex<Channel>,
+    pub changed:Condvar,
+}
+
+impl Mailbox {
+    pub fn new()->Self {
+        Self { state:Mutex::new(Channel::new()),changed:Condvar::new() }
+    }
+}
+
+#[derive(Drop)]
+pub struct Wake {
+    pending:Mutex<bool>,
+    signal:Condvar,
+}
+
+impl Wake {
+    pub fn new()->Self {
+        Self { pending:Mutex::new(false),signal:Condvar::new() }
+    }
+
+    pub fn notify(&self) {
+        let mut flag=self.pending.lock();
+        *flag=true;
+        self.signal.notify_one();
+    }
+
+    fn arm(&self) {
+        let mut flag=self.pending.lock();
+        *flag=false;
+    }
+
+    #[unconfined]
+    fn wait(&self) {
+        loop {
+            let listener={
+                let mut flag=self.pending.lock();
+                if *flag {
+                    *flag=false;
+                    return;
+                }
+                self.signal.listen()
+            };
+            listener.wait();
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Job {
+    pub decoder:Option<json_grammar::Decoder>,
+    pub tokens:Vec<u32>,pub cache:bool,pub limit:usize,pub temperature:f32,pub top_p:f32,pub seed:u64,
+}
+
+// One mailbox per connection thread. A generation ticket prevents a late
+// completion from writing into a new request after a disconnect.
+#[derive(Drop)]
+pub struct Channel {
+    pub ticket:u64,pub job:Option<Job>,pub output:Vec<(u32,json_grammar::Transfer)>,pub done:bool,pub stop:bool,
+    pub failed:bool,pub cached:usize,pub merged:usize,
+}
+
+impl Channel {
+    // Only the connection thread knows whether SSE headers are on the wire.
+    fn fail(&mut self) {
+        self.output.clear();
+        self.failed=true;
+        self.done=true;
+    }
+
+    pub fn new()->Self {
+        Self { ticket:0,job:None,output:Vec::new(),done:false,stop:false,failed:false,cached:0,merged:0 }
+    }
+}
+
+#[derive(Drop)]
+struct Active {
+    decoder:Option<json_grammar::Decoder>,
+    channel:usize,ticket:u64,remaining:usize,temperature:f32,top_p:f32,seed:u64,cache:bool,
+}
+
+#[derive(Drop)]
+struct Slot {
+    tokens:Vec<u32>,
+    valid:usize,
+    active:Option<Active>,
+}
+
+fn release(slot:&mut Slot) {
+    if let Some(request)=slot.active.take() {
+        if !request.cache { slot.valid=0; }
+    }
+    slot.tokens.truncate(slot.valid);
+}
+
+fn shared(slot:&Slot,tokens:&[u32])->usize {
+    let mut n=0usize;
+    // Re-evaluate the final token to recover logits even on an exact hit.
+    while n<slot.valid && n<slot.tokens.len() && n<tokens.len().saturating_sub(1) {
+        if slot.tokens[n]!=tokens[n] { break; }
+        n+=1;
+    }
+    n
+}
+
+fn admit(slots:&mut [Slot],channels:&[Mailbox])->Option<usize> {
+    let mut busy=0usize;
+    for slot in &mut *slots {
+        if let Some(active)=&slot.active {
+            let live=channels.get(active.channel)?.state.lock().ticket==active.ticket;
+            if !live { release(slot); }
+            else { busy=busy.checked_add(1)?; }
+        }
+    }
+    for index in 0..channels.len() {
+        if busy>=slots.len() { break; }
+        let admitted={
+            let mut c=channels[index].state.lock();
+            if let Some(job)=c.job.take() {
+                let mut best=0usize;
+                let mut selected=None;
+                let mut fewest=usize::MAX;
+                for i in 0..slots.len() {
+                    if slots[i].active.is_some() { continue; }
+                    let hit=if job.cache { shared(&slots[i],&job.tokens) } else {0};
+                    if selected.is_none() || hit>best || (hit==best && slots[i].valid<fewest) {
+                        selected=Some(i);
+                        best=hit;
+                        fewest=slots[i].valid;
+                    }
+                }
+                let slot=slots.get_mut(selected?)?;
+                c.cached=best;
+                slot.tokens=job.tokens;
+                slot.valid=best;
+                slot.active=Some(Active { decoder:job.decoder,channel:index,ticket:c.ticket,remaining:job.limit,
+                    temperature:job.temperature,top_p:job.top_p,seed:job.seed,cache:job.cache });
+                busy=busy.checked_add(1)?;
+                true
+            } else { false }
+        };
+        if admitted { channels[index].changed.notify_one(); }
+    }
+    Some(busy)
+}
+
+// Reserve one row for every active slot so decode lanes never stall, then
+// pack remaining panel capacity round-robin across prefilling slots.
+// When every active slot is prefilling, expand up to max_window (up to 512)
+// so weights are read once per window instead of once per 28-token chunk.
+fn schedule(slots:&[Slot],rows:&mut Vec<Row>,busy:usize,cursor:&mut usize,max_window:usize)->Option<()> {
+    rows.clear();
+    if busy==0 || slots.is_empty() || slots.len()>8 { return None; }
+    let mut pending=[0usize;8];
+    let mut counts=[0usize;8];
+    let mut used=0usize;
+    let mut all_prefill=true;
+    for i in 0..slots.len() {
+        let slot=&slots[i];
+        if slot.active.is_none() { continue; }
+        let need=slot.tokens.len().checked_sub(slot.valid)?;
+        if need==0 { return None; }
+        if need<=1 { all_prefill=false; }
+        *pending.get_mut(i)?=need;
+        *counts.get_mut(i)?=1;
+        used=used.checked_add(1)?;
+    }
+    let limit=if all_prefill && max_window>28 { max_window.min(512) } else { 28usize };
+    if used!=busy || used>limit { return None; }
+    let mut extra=limit.checked_sub(used)?;
+    let start=(*cursor).checked_rem(slots.len())?;
+    let mut next_cursor=start;
+    for _ in 0..512usize {
+        if extra==0 { break; }
+        let mut progressed=false;
+        for k in 0..slots.len() {
+            if extra==0 { break; }
+            let i=start.checked_add(k)?.checked_rem(slots.len())?;
+            let count=*counts.get(i)?;
+            if count<*pending.get(i)? {
+                *counts.get_mut(i)?=count.checked_add(1)?;
+                extra=extra.checked_sub(1)?;
+                next_cursor=i.checked_add(1)?.checked_rem(slots.len())?;
+                progressed=true;
+            }
+        }
+        if !progressed { break; }
+    }
+    *cursor=next_cursor;
+    for i in 0..slots.len() {
+        let count=*counts.get(i)?;
+        if count==0 { continue; }
+        let slot=&slots[i];
+        for j in 0..count {
+            let pos=slot.valid.checked_add(j)?;
+            rows.push(Row {slot:i,token:*slot.tokens.get(pos)? as usize,position:pos,
+                predict:pos.checked_add(1)?==slot.tokens.len()});
+        }
+    }
+    Some(())
+}
+
+fn complete(slots:&mut [Slot],channels:&[Mailbox],rows:&[Row],table:&llama2_bpe::Vocabulary<'_>,
+            index:Option<&json_grammar::VocabIndex>,model:&Model,batch:&mut Batch,busy:usize)->Option<()> {
+    let mut offset=0usize;
+    let mut notify=[usize::MAX;8];
+    for row in rows {
+        let slot=slots.get_mut(row.slot)?;
+        slot.valid=row.position.checked_add(1)?;
+        let active=slot.active.as_mut()?;
+        let ch=active.channel;
+        if let Some(entry)=notify.get_mut(row.slot) { *entry=ch; }
+        let mut c=channels.get(ch)?.state.lock();
+        if c.ticket==active.ticket { c.merged=c.merged.max(busy); }
+        if !row.predict { continue; }
+        let end=offset.checked_add(model.config.vocab)?;
+        let logits=batch.state.logits.get_mut(offset..end)?;
+        offset=end;
+        if c.ticket!=active.ticket { release(slot); continue; }
+        if c.output.len()>=32 {
+            c.fail();
+            release(slot);
+            continue;
+        }
+        let Some((id,accepted,transfer))=sampling::choose(logits,active.temperature,active.top_p,
+            &mut active.seed,&mut active.decoder,table,index,&model.config,active.remaining) else {
+            c.fail();
+            release(slot);
+            continue;
+        };
+        if id>0xffffffff { return None; }
+        let token=id as u32;
+        c.output.push((token,transfer));
+        active.remaining=active.remaining.checked_sub(1)?;
+        c.stop=accepted || llama2_gguf::end_token(&model.config,token);
+        if let json_grammar::Transfer::Length(_)=transfer { active.remaining=0; }
+        if c.stop || active.remaining==0 {
+            c.done=true;
+            release(slot);
+        } else { slot.tokens.push(token); }
+    }
+    for &ch in &notify {
+        if let Some(mailbox)=channels.get(ch) {
+            mailbox.changed.notify_one();
+        }
+    }
+    Some(())
+}
+
+#[unconfined]
+pub fn run<'a>(workers:&[Worker<'a>],table:&llama2_bpe::Vocabulary<'_>,index:Option<&json_grammar::VocabIndex>,
+               model:&'a Model,channels:&[Mailbox],wake:&Wake,count:usize,max_window:usize,batch:&mut Batch)->Option<()> {
+    let mut slots=Vec::new();
+    for _ in 0..count { slots.push(Slot {tokens:Vec::new(),valid:0,active:None}); }
+    let mut rows=Vec::new();
+    let mut cursor=0usize;
+    loop {
+        let mut busy=admit(&mut slots,channels)?;
+        if busy==0 {
+            for worker in workers { worker.idle(); }
+            wake.arm();
+            busy=admit(&mut slots,channels)?;
+            if busy==0 {
+                wake.wait();
+                continue;
+            }
+        }
+        schedule(&slots,&mut rows,busy,&mut cursor,max_window)?;
+        if causal_batch::step(workers,model,batch,&rows).is_none() {
+            for slot in &mut slots {
+                let mut ch=usize::MAX;
+                if let Some(active)=&slot.active {
+                    ch=active.channel;
+                    let mut c=channels.get(ch)?.state.lock();
+                    if c.ticket==active.ticket { c.fail(); }
+                }
+                slot.valid=0;
+                release(slot);
+                if let Some(mailbox)=channels.get(ch) {
+                    mailbox.changed.notify_one();
+                }
+            }
+            continue;
+        }
+        complete(&mut slots,channels,&rows,table,index,model,batch,busy)?;
+    }
+}

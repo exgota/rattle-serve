@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- Modified for rattle-serve kernel proofs and application contracts.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `products`'s code meets its contract.
+from RattleGenerated.Prelude use ThisTarget
+mod Products {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, by_value, passed, shared_slice, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
+from RattleAssembly.Proofs.Masks use has_bit-with_bits
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, lane, r9, r10, r8, rax, rcx, rdi, rdx, rsi, size32
+use Rattle.nibbles.crate.assembly as assembly
+from Rattle.nibbles.specs use blocks, product
+from native.List use get_or, length
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+from native.Bits use bit_and-le_right
+pub masked : (x : ℕ) → bit_and x 252645135 % 4294967296 ≡ bit_and x 252645135
+masked x = omega (bit_and-le_right x 252645135)
+
+pub first_word : (x : ℕ) → lane size32 0 x ≡ x % 4294967296
+first_word x = lane-first size32 0 x omega
+
+mod _ (to weights input : List ℕ) where
+  abbrev pub wanted : ℕ → ℕ
+  wanted = product to weights input
+
+  abbrev pub arguments : List Argument
+  arguments = [ unique_slice (unsigned size32) to, shared_slice (unsigned size32) weights,
+      shared_slice (unsigned size32) input ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated (length to) wanted, tt)
+
+  -- It holds at the head of the loop.
+  record Progress (entry : Entry) (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general r8 ≡ entry.general r8)
+        × (s.general rsi ≡ length to)
+        × (s.general rax ≡ i)
+        × (s.general r9 ≡ i / 2)
+        × (s.general r10 ≡ i * 4)
+        × i ≤ length to
+        × (i % 16 ≡ 0)
+    has_input : (j : ℕ) → c 2 j ≡ get_or input j 0
+    has_source : (j : ℕ) → c 1 j ≡ get_or weights j 0
+    filled : IsFilled i (λ j. get_or to j 0) wanted (c 0)
+
+  mod _ (valid : AreValid arguments) (entry : Entry)
+      (bounds : ((4 * length to ≡ length weights) × (length to ≡ 2 * length input) × (length to % 16 ≡ 0))
+        × entry.general rdi + 4 * length to < 2 ^ 64
+        × entry.general rdx + 4 * length weights < 2 ^ 64
+        × entry.general r8 + 4 * length input < 2 ^ 64) where
+    abbrev this : Job
+    this = job (assembly.products-body {𝓁}).code call none entry
+
+    by_blocks : (left i : ℕ) (s : Registers) (c : Contents)
+        → length to < i + left
+        → Progress entry i s c
+        → From this blocks s c
+    by_blocks zero i s c is_enough now = absurd (omega now.registers)
+    by_blocks (suc left) i s c is_enough now =
+        let registers = now.registers in
+        run
+          (λ is_done. run (now.kept, tt,
+              (λ j is_in. now.filled.below j grind_qf ∙ sym (get_or-tabulated _ wanted j is_in),
+              tt)),
+            λ has_more.
+              let fits : i + 16 ≤ length to = grind_qf in
+              within 1 (4 * i + 0) omega (within 2 (i / 2 + 0) omega (within 2 (i / 2 + 4) omega (
+              within 1 (4 * i + 16) omega (within 2 (i / 2 + 1) omega (within 2 (i / 2 + 5) omega (
+              within 1 (4 * i + 32) omega (within 2 (i / 2 + 2) omega (within 2 (i / 2 + 6) omega (
+              within 1 (4 * i + 48) omega (within 2 (i / 2 + 3) omega (within 2 (i / 2 + 7) omega (
+                    within 0 i omega (
+                      by_blocks left (i + 16) _ _ omega (record {
+                        kept = now.kept;
+                        registers = omega;
+                        has_input = now.has_input;
+                        has_source = now.has_source;
+                        filled = fills now.filled λ k is_in.
+                            let base : (i + k) / 16 * 64 + (i + k) % 16 ≡ 4 * i + k = omega in
+                            let offset : (i + k) / 16 * 8 ≡ i / 2 = omega in
+                            let w0 : get_or weights (4 * i + 0 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 0) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 0 + k) omega) in
+                            let high0 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 0) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 0) 0 / 16 = omega w0 in
+                            let x0 : (get_or input (i / 2 + 0) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 0) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 0) omega) in
+                            let w1 : get_or weights (4 * i + 16 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 16) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 16 + k) omega) in
+                            let high1 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 16) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 16) 0 / 16 = omega w1 in
+                            let x1 : (get_or input (i / 2 + 1) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 1) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 1) omega) in
+                            let w2 : get_or weights (4 * i + 32 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 32) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 32 + k) omega) in
+                            let high2 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 32) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 32) 0 / 16 = omega w2 in
+                            let x2 : (get_or input (i / 2 + 2) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 2) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 2) omega) in
+                            let w3 : get_or weights (4 * i + 48 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 48) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 48 + k) omega) in
+                            let high3 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 48) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 48) 0 / 16 = omega w3 in
+                            let x3 : (get_or input (i / 2 + 3) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 3) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 3) omega) in
+                            let x4 : (get_or input (i / 2 + 4) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 4) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 4) omega) in
+                            let x5 : (get_or input (i / 2 + 5) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 5) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 5) omega) in
+                            let x6 : (get_or input (i / 2 + 6) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 6) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 6) omega) in
+                            let x7 : (get_or input (i / 2 + 7) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 7) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 7) omega) in
+                            simp (lane-joined, now.has_source, now.has_input)
+                              (simp first_word
+                              (simp (w0, x0, w1, x1, w2, x2, w3, x3, x4, x5, x6, x7, masked, high0, high1, high2, high3) refl));
+                      })))))))))))))))
+
+  pub implements :
+      AreValid arguments
+      → (4 * length to ≡ length weights) × (length to ≡ 2 * length input) × (length to % 16 ≡ 0)
+      → Implements (assembly.products-body {𝓁}) arguments none
+          λ _ left. (i : ℕ) → i < length to → get_or left.0 i 0 ≡ wanted i
+  implements valid same_length = record {
+    result = tt;
+    left = (tabulated (length to) wanted, tt);
+    is_valid =
+        (tt, ((length-tabulated _ _,
+          λ i is_in. grind_qf (get_or-tabulated _ wanted i is_in, valid.0.1 i is_in)), tt));
+    is_allowed = get_or-tabulated _ wanted;
+    is_only = λ _ others fit each.
+        let same = is_tabulated _ wanted others.0 fit.1.0.0 each in (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        by_blocks valid entry omega (suc (length to)) 0 _ _ omega
+          (record {
+            kept = refl;
+            registers = omega;
+            has_input = λ _. refl;
+            has_source = λ _. refl;
+            filled = unfilled;
+          });
+  }

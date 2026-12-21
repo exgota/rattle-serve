@@ -1,0 +1,7 @@
+load("//bazel:rules.bzl", "rattle_library")
+rattle_library(
+    name = "protocol",
+    visibility = ["//llama2_rt:__subpackages__"],
+    processor = "x86-64-v3",
+    deps = ["//library/std", "//llama2_rt/replication/run29_v05/v3/llama2_rt/replication/v02_product/json_grammar"],
+)

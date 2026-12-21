@@ -1,0 +1,148 @@
+from Rattle.lemmas.specs.Floats use IsFinite, real, div_rounds, rounding_error
+from Rattle.lemmas.specs.Near use Near
+from Rattle.lemmas.specs.Prelude use multiple
+from reals.Analysis.Exp use exp-add, exp-neg, exp_lower
+from Rattle.lemmas.specs.Prelude use ap, neg, whole, ◌✕◌, ◌&◌, ◌≺◌, ≤±_cancel
+from Rattle.lemmas.specs.Reals use bit
+from Rattle.lemmas.specs.Prelude use
+    List, [], mul-inv, of_≡, to_≡, ◌∷◌, ◌∙◌, ◌≡◌
+
+from reals.Field.CompleteField use inv
+from Rattle.lemmas.specs.Estimate use Estimate, div, sub
+from Rattle.lemmas.specs.Prelude use
+    Float, In, atom, binary32, follows, linear, ℝ, ◌*◌, 𝟘, 𝟙, ◌+◌, ◌-◌, inr, ℝ_field, ℝ_archimedean, ℝ_complete, ◌<◌, ◌≤±◌, ◌≤◌
+from Rattle.optics.specs.May use May, only
+use RattleIeee.Arithmetic as Ieee
+from reals.Analysis.Exp use exp, exp_nonneg, exp-≤-one
+
+abbrev pub shift : {a b : Float} {x m : ℝ}
+    → Estimate a x → Estimate b m → Estimate (Ieee.sub binary32 a b) (x - m)
+shift = sub binary32
+
+-- The argument here is the real value of the rounded difference.
+pub shifted_range : (d : ℝ) → d ≤ 𝟘 → In 𝟘 𝟙 (exp d)
+shifted_range d nonpositive = (exp_nonneg d, exp-≤-one d nonpositive)
+
+abbrev pub probability : (mass total : ℝ) → 𝟘 < total → May ℝ
+probability mass total positive = only (mass * inv total (inr positive))
+
+abbrev pub normalize : {a b : Float} {mass total : ℝ}
+    → (positive : 𝟘 < total) → Estimate a mass → Estimate b total → (error : ℝ)
+    → Estimate (Ieee.div binary32 a b) (mass * inv total (inr positive))
+normalize {mass = mass} {total = total} positive numerator denominator error =
+    div binary32 numerator denominator 𝟙 error (mass * inv total (inr positive))
+
+-- Given accumulated L1 control, turn the exact witness into a mass interval.
+pub mass_interval : (sum error : ℝ) → sum - 𝟙 ≤± error → In (𝟙 - error) (𝟙 + error) sum
+unfolding follows
+mass_interval sum error close = linear close (reify atom)
+
+abbrev pub total_mass : List ℝ → ℝ
+total_mass [] = 𝟘
+total_mass (x ∷ xs) = x + total_mass xs
+
+abbrev pub scaled_mass : List ℝ → ℝ → ℝ
+scaled_mass [] k = 𝟘
+scaled_mass (x ∷ xs) k = x * k + scaled_mass xs k
+
+mod _ where
+  unfolding follows
+  pub distribute : (xs : List ℝ) (k : ℝ) → scaled_mass xs k ≡ total_mass xs * k
+  distribute [] k = to_≡ (linear tt (reify atom))
+  distribute (x ∷ xs) k = to_≡ (linear (of_≡ (distribute xs k)) (reify atom))
+
+pub exact_mass : (xs : List ℝ) (positive : 𝟘 < total_mass xs)
+    → scaled_mass xs (inv (total_mass xs) (inr positive)) ≡ 𝟙
+exact_mass xs positive =
+    distribute xs (inv (total_mass xs) (inr positive)) ∙ mul-inv (total_mass xs) (inr positive)
+
+
+mod _ where
+  unfolding follows
+  -- The tangent inequality at y works in either ordering of x and y.
+  pub tangent : (x y : ℝ) → exp y - exp x ≤ exp y * (y - x)
+  tangent x y =
+      let cancel : y + (x - y) ≡ x = to_≡ (linear tt (reify atom)) in
+      linear (exp_nonneg y ✕ exp_lower (x - y) & of_≡ (exp-add y (x - y))
+          & of_≡ (ap exp cancel)) (reify atom)
+
+  pub tail : (x : ℝ) → exp x * (𝟙 - x) ≤ 𝟙
+  tail x = linear (exp_nonneg x ✕ exp_lower (neg x) & of_≡ (exp-neg x)) (reify atom)
+
+  -- When subtracting the maximum, large negative arguments can have large
+  -- absolute rounding error. The exponential suppresses it without a bound
+  -- on the absolute magnitude of x.
+  pub shift_error : (x y : ℝ) → x ≤ 𝟘 → y ≤ 𝟘
+      → y - x ≤± bit 24 * (𝟘 - x) + bit 147
+      → exp y - exp x ≤± whole 2 * bit 24
+  shift_error x y left right close =
+      let tx : exp x * (𝟘 - x) ≤ 𝟙 = linear (tail x & exp_nonneg x) (reify atom) in
+      let ty : exp y * (𝟘 - x) ≤ 𝟙 + bit 22 =
+            linear (tail y & exp_nonneg y ✕ close & exp_nonneg y) (reify atom) in
+      linear (tx & ty & tangent x y & tangent y x & exp_nonneg x ✕ close
+          & exp_nonneg y ✕ close & exp-≤-one x left & exp-≤-one y right) (reify atom)
+
+  pub approximate_exp : (x y b : ℝ) → x ≤ 𝟘 → y ≤ 𝟘
+      → y - x ≤± bit 24 * (𝟘 - x) + bit 147
+      → b - exp y ≤± whole 2 * bit 24
+      → b - exp x ≤± whole 4 * bit 24
+  approximate_exp x y b left right close rounded_exp =
+      linear (shift_error x y left right close & rounded_exp) (reify atom)
+
+-- Aggregate error of the normalization. z is the exact mass, b the sum
+-- (in the reals) of the computed exponentials, s the rounded denominator.
+-- The two budget inputs are BEFORE normalization. No probability or
+-- post-normalization accuracy hypothesis is used.
+mod _ where
+  unfolding follows
+  pub denominator : (z b s budget : ℝ)
+      → 𝟙 ≤ s
+      → In 𝟘 (bit 11) budget
+      → b - z ≤± whole 4 * budget
+      → s - b ≤± whole 2 * budget * s
+      → (b ≤ (𝟙 + whole 2 * budget) * s) × (s - z ≤± whole 6 * budget * s)
+  denominator z b s budget lower limits mass rounding =
+      linear (mass & rounding & limits.0 ✕ lower) (reify atom)
+
+  -- Multiplying each error by the common positive denominator avoids
+  -- needing a relative bound for arbitrarily small probabilities.
+  pub residual : (s z a b p y e d budget : ℝ)
+      → a - b ≤± e → y * s - b ≤± d → p * z ≡ a
+      → 𝟘 ≤ p → s - z ≤± whole 6 * budget * s
+      → (y - p) * s ≤± d + e + p * (whole 6 * budget * s)
+  residual s z a b p y e d budget mass divide exact sign total =
+      linear (mass & divide & of_≡ exact & sign ✕ total) (reify atom)
+
+  pub mass_and_distance : (s budget mass distance : ℝ)
+      → 𝟘 ≤ budget → 𝟘 ≤ distance → 𝟙 ≤ s
+      → mass * s - s ≤± whole 4 * budget * s
+      → distance * s ≤ whole 12 * budget * s
+      → (mass - 𝟙 ≤± whole 4 * budget) × (distance ≤ whole 16 * budget)
+  mass_and_distance s budget mass distance budget_ok nonnegative lower left right =
+      let positive : 𝟘 ≺ s = linear lower (reify atom) in
+      let both = ≤±_cancel s (mass - 𝟙) (whole 4 * budget) positive
+          (linear left (reify atom)) in
+      let bound : 𝟘 ≤ s = linear lower (reify atom) in
+      let distance_bound = ≤±_cancel s distance (whole 16 * budget) positive
+          (linear (right & budget_ok ✕ bound & nonnegative ✕ bound) (reify atom)) in
+      (both, linear distance_bound (reify atom))
+
+-- Component normalization, independent of the way the denominator was accumulated.
+abbrev pub Quotient : Float → Float → Float → Type 1
+Quotient mass total result =
+    IsFinite mass → IsFinite total
+    → 𝟙 ≤ real total → In 𝟘 (real total) (real mass)
+    → (p : ℝ) × (p * real total ≡ real mass) × Near 𝟙 (bit 24 + bit 147) result p
+
+pub divide_bound : (a b : Float) → Quotient a b (Ieee.div binary32 a b)
+unfolding follows
+divide_bound a b af bf positive range =
+    let (k, inverse, step) = div_rounds binary32 a b af bf λ is_zero.
+        linear (positive & of_≡ is_zero) (reify atom) in
+    let exact : real a * k * real b ≡ real a =
+        to_≡ (linear (multiple (real a) (of_≡ inverse)) (reify atom)) in
+    let bound : real a * k ≤± 𝟙 =
+        ≤±_cancel (real b) (real a * k) 𝟙 (linear positive (reify atom))
+            (linear (range & of_≡ exact) (reify atom)) in
+    let (valid, error) = rounding_error step 𝟙 (bound, linear tt (reify atom)) in
+    (real a * k, exact, (valid, (bound, linear error (reify atom))))

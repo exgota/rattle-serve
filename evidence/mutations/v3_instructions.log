@@ -1,0 +1,58 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/llama_server:llama_server.v3 (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/llama_server:llama_server.v3 (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 7] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[3 / 7] Checking the theorem of //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/llama_server:llama_server.v3; 1s linux-sandbox
+ERROR: /home/boxes/run29_box1/tmpcxf7s33a/llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/llama_server/BUILD.bazel:2:14: Checking the theorem of //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/llama_server:llama_server.v3 failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _binary rule target //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/llama_server:llama_server.v3) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name llama_server --output ... (remaining 155 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `chat-instructions` has goals that its tactic doesn't prove
+  --> llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/llama_server/src/chat.rt:90:1
+   |
+90 | fn instructions(text:&mut Vec<u8>,req:&Request,qwen:bool,explicit_format:bool) {
+   | ^
+      this-call : ThisCall
+      args : { text : MutValue (vec-Vec-Value ℕ alloc-Global-Value); req : RefValue json-Request-Value; qwen : Bool; explicit_format : Bool; }
+      target : Target
+      target-width : address_space target ≡ 2 ^ usize_bits
+      wide_words : { pointer_size : target.pointer_size ≡ bits64; address_space : address_space target ≡ 2 ^ 64; }
+      ranges : { text-facts : vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) args.text.old; req-definitions-facts : vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) args.req.now.definitions; req-schema-facts : vec-Vec-facts Schema-Value alloc-Global-Value target (λ item. NoFact) (λ item. NoFact) args.req.now.schema; req-model-facts : vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) args.req.now.model; req-prompt-facts : vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) args.req.now.prompt; req-messages-facts : vec-Vec-facts json-Message-Value alloc-Global-Value target (λ item. BothFacts (vec-Vec-facts json-Invocation-Value alloc-Global-Value target (λ item. BothFacts (vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) item.id) (BothFacts (vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) item.name) (vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) item.arguments))) (λ item. NoFact) item.calls) (BothFacts (vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) item.reasoning) (BothFacts (vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) item.role) (vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) item.text)))) (λ item. NoFact) args.req.now.messages; req-limit : args.req.now.limit < (address_space target); req-temperature : InRange (floats (plain_float binary32)) args.req.now.temperature; req-top_p : InRange (floats (plain_float binary32)) args.req.now.top_p; req-seed : args.req.now.seed < (2 ^ 64); req-stops-facts : vec-Vec-facts (vec-Vec-Value ℕ alloc-Global-Value) alloc-Global-Value target (λ item. vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) item) (λ item. NoFact) args.req.now.stops; }
+      is_empty : { result : Bool; ensures : { value : ⟦result ≡ eqb (length self.now) 0⟧ where self = { now = args.req.now.definitions; }, result = is_empty.result; }; }
+      if-is_empty : { is : is_empty.result ≡ false; }
+      is_empty-2 : { result : Bool; ensures : { value : ⟦result ≡ eqb (length self.now) 0⟧ where self = { now = args.text.old; }, result = is_empty-2.result; }; }
+      if-not-is_empty : { text : vec-Vec-Value ℕ alloc-Global-Value; branch :
+      | inl way
+        if-not-is_empty : { is : is_empty-2.result ≡ false; }
+        borrow-extend_from_slice : { new : vec-Vec-Value ℕ alloc-Global-Value; }
+        extend_from_slice : { result : ⊤; ensures : { value : ⟦specs.clone.Appends T-Clone.is_clone self.old other.now self.new⟧ where self = { old = args.text.old; new = borrow-extend_from_slice.new; }, other = { now = (&chat-instructions-string-0).now; }; }; }
+        ranges-returned-text : { text-facts; }
+        text-is : if-not-is_empty.text ≡ borrow-extend_from_slice.new
+      | inr way
+        if-not-is_empty : { is : is_empty-2.result ≡ true; }
+        text-is : if-not-is_empty.text ≡ args.text.old
+      }
+      ranges-if-not-is_empty : { text-facts; }
+      borrow-extend_from_slice-2 : { new : vec-Vec-Value ℕ alloc-Global-Value; }
+      extend_from_slice-2 : { result : ⊤; ensures : { value : ⟦specs.clone.Appends T-Clone.is_clone self.old other.now self.new⟧ where self = { old = if-not-is_empty.text; new = borrow-extend_from_slice-2.new; }, other = { now = (&chat-instructions-string-1).now; }; }; }
+      ranges-returned-text : { text-facts; }
+      deref : { result : slice-RefSlice-Value ℕ; ensures : { value : ⟦has_elements self.now result.now⟧ where self = { now = args.req.now.definitions; }, result = deref.result; }; range-length : (2 * (length deref.result.now)) < (address_space target); range-items : EachItem ℕ (λ item. item < (2 ^ 8)) deref.result.now; }
+      len : { result : ℕ; ensures : { value : ⟦result ≡ length self.now⟧ where self = { now = args.req.now.definitions; }, result = len.result; }; range : len.result < (address_space target); }
+    goal in_bounds-value, line 94 : len.result < (length deref.result.now)
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.llama_server.crate.needs use chat-instructions-in_bounds-value-goal
+      pub chat-instructions-in_bounds-value {𝓁} : chat-instructions-in_bounds-value-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      chat-instructions-in_bounds-value known = grind_qf
+
+found 1 error
+Target //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/llama_server:llama_server.v3 failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 6.746s, Critical Path: 6.47s
+INFO: 4 processes: 2 internal, 2 linux-sandbox.
+ERROR: Build did NOT complete successfully

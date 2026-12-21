@@ -1,0 +1,973 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+// Byte-level BPE for Qwen 2.5 and Llama 3.2, with no regular-expression engine.
+//
+// The executable model is phase3_prep/bpe_pretokenizer.py, verified exactly against
+// Hugging Face tokenizers 0.21.4 and 1.0.0 (phase3_prep/BPE_VERIFICATION.json). Each
+// function here mirrors the function of the same name there.
+//
+//   encode = split_user_defined -> (per text fragment) decode_utf8 -> normalize_nfc
+//            (Qwen) -> classify -> piece_end -> encode_utf8 -> encode_piece
+//
+// The pre-tokenizer is the split pattern
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,K}
+//   | ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// run as a state machine (piece_end), with K = 1 for Qwen and 3 for Llama, over the
+// Unicode 16.0.0 tables in tables.rt.
+
+mod tables;
+
+use llama2_gguf::{Architecture, Fault, Gguf, ModelConfig, Reason, MAXIMUM_TOKENS};
+
+const CLASS_LETTER: u8 = 0;
+const CLASS_NUMBER: u8 = 1;
+const CLASS_SPACE: u8 = 2;
+const CLASS_OTHER: u8 = 3;
+
+const CARRIAGE_RETURN: u32 = 0x0d;
+const LINE_FEED: u32 = 0x0a;
+const SPACE: u32 = 0x20;
+const APOSTROPHE: u32 = 0x27;
+const LONG_S: u32 = 0x17f; // (?i) folds U+017F LATIN SMALL LETTER LONG S to 's'
+
+const TOKEN_TYPE_NORMAL: i32 = 1;
+const TOKEN_TYPE_USER_DEFINED: i32 = 4;
+const MAXIMUM_USER_DEFINED_TOKENS: usize = 64;
+const MAXIMUM_USER_DEFINED_LENGTH: usize = 256;
+
+const BUCKET_BITS: u32 = 18;
+const BUCKETS: usize = 1 << 18;
+
+// ---------------------------------------------------------------------------
+// UTF-8
+
+/// Strict decoding: refuses overlong forms, surrogates, values above U+10FFFF and
+/// truncated sequences. Appends to `output`; None if `data` is not UTF-8.
+pub fn decode_utf8(data: &[u8], output: &mut Vec<u32>) -> Option<()> {
+    let mut rest = data;
+    while let Some((&first, tail)) = rest.split_first() {
+        if first < 0x80 {
+            output.push(first as u32);
+            rest = tail;
+            continue;
+        }
+        let (size, initial, low, high) = if first >= 0xc2 && first <= 0xdf {
+            (2usize, (first & 0x1f) as u32, 0x80u8, 0xbfu8)
+        } else if first >= 0xe0 && first <= 0xef {
+            let low = if first == 0xe0 { 0xa0u8 } else { 0x80u8 };
+            let high = if first == 0xed { 0x9fu8 } else { 0xbfu8 };
+            (3usize, (first & 0x0f) as u32, low, high)
+        } else if first >= 0xf0 && first <= 0xf4 {
+            let low = if first == 0xf0 { 0x90u8 } else { 0x80u8 };
+            let high = if first == 0xf4 { 0x8fu8 } else { 0xbfu8 };
+            (4usize, (first & 0x07) as u32, low, high)
+        } else {
+            return None;
+        };
+        let (sequence, after) = rest.split_at_checked(size)?;
+        let (lead, continuation) = sequence.split_at_checked(2)?;
+        let second = *lead.get(1)?;
+        if second < low || second > high {
+            return None;
+        }
+        let mut value = (initial << 6) | (second & 0x3f) as u32;
+        for &byte in continuation {
+            if byte < 0x80 || byte > 0xbf {
+                return None;
+            }
+            value = (value << 6) | (byte & 0x3f) as u32;
+        }
+        output.push(value);
+        rest = after;
+    }
+    Some(())
+}
+
+/// Appends the UTF-8 form of one scalar value (from decode_utf8 or normalize_nfc).
+fn encode_utf8(code: u32, output: &mut Vec<u8>) {
+    if code < 0x80 {
+        output.push(code as u8);
+    } else if code < 0x800 {
+        output.push((0xc0 | (code >> 6)) as u8);
+        output.push((0x80 | (code & 0x3f)) as u8);
+    } else if code < 0x10000 {
+        output.push((0xe0 | (code >> 12)) as u8);
+        output.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+        output.push((0x80 | (code & 0x3f)) as u8);
+    } else {
+        output.push((0xf0 | ((code >> 18) & 0x07)) as u8);
+        output.push((0x80 | ((code >> 12) & 0x3f)) as u8);
+        output.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+        output.push((0x80 | (code & 0x3f)) as u8);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table lookups: the binary search of `run_of` in library/core/src/char/unicode.rt.
+
+/// The largest index whose start is <= `code`, or 0. `starts` is sorted and non-empty.
+fn range_index(code: u32, starts: &[u32]) -> usize {
+    let (mut first, mut count) = (0usize, starts.len());
+    while count > 1 {
+        let half = count / 2;
+        if starts[first + half] <= code { first += half; }
+        count -= half;
+    }
+    first
+}
+
+fn range_index_wide(key: u64, starts: &[u64]) -> usize {
+    let (mut first, mut count) = (0usize, starts.len());
+    while count > 1 {
+        let half = count / 2;
+        if starts[first + half] <= key { first += half; }
+        count -= half;
+    }
+    first
+}
+
+fn in_ranges(code: u32, starts: &[u32], ends: &[u32]) -> bool {
+    let index = range_index(code, starts);
+    match (starts.get(index), ends.get(index)) {
+        (Some(&start), Some(&end)) => start <= code && code <= end,
+        _ => false,
+    }
+}
+
+fn is_white_space(code: u32) -> bool {
+    for &item in tables::WHITE_SPACE {
+        if item == code {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify(code: u32) -> u8 {
+    if is_white_space(code) {
+        CLASS_SPACE
+    } else if in_ranges(code, tables::LETTER_STARTS, tables::LETTER_ENDS) {
+        CLASS_LETTER
+    } else if in_ranges(code, tables::NUMBER_STARTS, tables::NUMBER_ENDS) {
+        CLASS_NUMBER
+    } else {
+        CLASS_OTHER
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NFC (Unicode Standard Annex #15), table-driven.
+
+const HANGUL_S: u32 = 0xac00;
+const HANGUL_L: u32 = 0x1100;
+const HANGUL_V: u32 = 0x1161;
+const HANGUL_T: u32 = 0x11a7;
+const HANGUL_L_COUNT: u32 = 19;
+const HANGUL_V_COUNT: u32 = 21;
+const HANGUL_T_COUNT: u32 = 28;
+const HANGUL_N_COUNT: u32 = 588; // V_COUNT * T_COUNT
+const HANGUL_S_COUNT: u32 = 11172; // L_COUNT * N_COUNT
+
+fn combining_class(code: u32) -> u8 {
+    if code < 0x300 {
+        return 0;
+    }
+    let index = range_index(code, tables::COMBINING_STARTS);
+    match (tables::COMBINING_STARTS.get(index), tables::COMBINING_ENDS.get(index), tables::COMBINING_CLASSES.get(index)) {
+        (Some(&start), Some(&end), Some(&class)) => {
+            if start <= code && code <= end { class } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+fn decompose_into(code: u32, output: &mut Vec<u32>) -> Option<()> {
+    if code >= HANGUL_S && code < HANGUL_S + HANGUL_S_COUNT {
+        let index = code - HANGUL_S;
+        output.push(HANGUL_L + index / HANGUL_N_COUNT);
+        output.push(HANGUL_V + (index % HANGUL_N_COUNT) / HANGUL_T_COUNT);
+        let trailing = index % HANGUL_T_COUNT;
+        if trailing != 0 {
+            output.push(HANGUL_T + trailing);
+        }
+        return Some(());
+    }
+    let index = range_index(code, tables::DECOMPOSITION_KEYS);
+    if *tables::DECOMPOSITION_KEYS.get(index)? == code {
+        let start = *tables::DECOMPOSITION_OFFSETS.get(index)? as usize;
+        let count = *tables::DECOMPOSITION_LENGTHS.get(index)? as usize;
+        for offset in 0..count {
+            output.push(*tables::DECOMPOSITION_VALUES.get(start.checked_add(offset)?)?);
+        }
+        return Some(());
+    }
+    output.push(code);
+    Some(())
+}
+
+/// The primary composite of (first, second), if there is one.
+fn compose_pair(first: u32, second: u32) -> Option<u32> {
+    if first >= HANGUL_L && first < HANGUL_L + HANGUL_L_COUNT && second >= HANGUL_V && second < HANGUL_V + HANGUL_V_COUNT {
+        return Some(HANGUL_S + ((first - HANGUL_L) * HANGUL_V_COUNT + (second - HANGUL_V)) * HANGUL_T_COUNT);
+    }
+    if first >= HANGUL_S && first < HANGUL_S + HANGUL_S_COUNT && (first - HANGUL_S) % HANGUL_T_COUNT == 0
+        && second > HANGUL_T && second < HANGUL_T + HANGUL_T_COUNT
+    {
+        return Some(first + (second - HANGUL_T));
+    }
+    let key = ((first as u64) << 21) | second as u64;
+    let index = range_index_wide(key, tables::COMPOSITION_KEYS);
+    if *tables::COMPOSITION_KEYS.get(index)? == key {
+        return Some(*tables::COMPOSITION_RESULTS.get(index)?);
+    }
+    None
+}
+
+/// Appends the NFC form of `input` to `output`.
+fn normalize_nfc(input: &[u32], output: &mut Vec<u32>) -> Option<()> {
+    // Fast path: no code point below U+0300 changes, and none composes with a predecessor.
+    let mut all_low = true;
+    for &code in input {
+        if code >= 0x300 {
+            all_low = false;
+        }
+    }
+    if all_low {
+        output.extend_from_slice(input);
+        return Some(());
+    }
+    let mut decomposed: Vec<u32> = Vec::new();
+    decomposed.try_reserve_exact(input.len().checked_mul(4)?).ok()?;
+    for &code in input {
+        decompose_into(code, &mut decomposed)?;
+    }
+    // Canonical ordering: a stable insertion sort of each run of non-starters by class.
+    let mut index = 1usize;
+    while index < decomposed.len() {
+        let current = combining_class(decomposed[index]);
+        if current != 0 {
+            let mut position = index;
+            while position > 0 && position < decomposed.len() && combining_class(decomposed[position - 1]) > current {
+                decomposed.swap(position - 1, position);
+                position -= 1;
+            }
+        }
+        index += 1;
+    }
+    // Canonical composition.
+    let (&first, rest) = match decomposed.split_first() {
+        Some(parts) => parts,
+        None => return Some(()),
+    };
+    let base = output.len();
+    output.push(first);
+    let mut starter: Option<usize> = if combining_class(first) == 0 { Some(base) } else { None };
+    let mut last_class: u16 = if starter.is_some() { 0 } else { 256 };
+    for &code in rest {
+        let current = combining_class(code) as u16;
+        let mut composite = None;
+        if let Some(at) = starter {
+            if last_class < current || last_class == 0 {
+                composite = compose_pair(*output.get(at)?, code);
+            }
+        }
+        match (composite, starter) {
+            (Some(value), Some(at)) => {
+                *output.get_mut(at)? = value;
+            }
+            _ => {
+                if current == 0 {
+                    starter = Some(output.len());
+                }
+                last_class = current;
+                output.push(code);
+            }
+        }
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------------------
+// Pre-tokenizer state machine.
+
+fn ascii_lower(code: u32) -> u32 {
+    if code >= 0x41 && code <= 0x5a { code | 0x20 } else { code }
+}
+
+/// Alternative 1, (?i:'s|'t|'re|'ve|'m|'ll|'d): the match length at `index`, or 0.
+fn contraction_length(code_points: &[u32], index: usize) -> usize {
+    let (apostrophe, first, second) = match code_points.get(index..) {
+        Some(rest) => (rest.get(0).copied(), rest.get(1).copied(), rest.get(2).copied()),
+        None => return 0,
+    };
+    if apostrophe != Some(APOSTROPHE) {
+        return 0;
+    }
+    let first = match first {
+        Some(code) => code,
+        None => return 0,
+    };
+    if first == LONG_S {
+        return 2;
+    }
+    if first >= 0x80 {
+        return 0;
+    }
+    let first = ascii_lower(first);
+    if first == 0x73 || first == 0x74 || first == 0x6d || first == 0x64 {
+        return 2; // s t m d
+    }
+    if let Some(second) = second {
+        if second < 0x80 {
+            let second = ascii_lower(second);
+            if (first == 0x72 || first == 0x76) && second == 0x65 {
+                return 3; // re ve
+            }
+            if first == 0x6c && second == 0x6c {
+                return 3; // ll
+            }
+        }
+    }
+    0
+}
+
+fn is_line_break(code: u32) -> bool {
+    code == CARRIAGE_RETURN || code == LINE_FEED
+}
+
+/// The end (exclusive) of the leftmost-first match at `index`. `classes` has one class
+/// per code point and `index < code_points.len()`. The result is greater than `index`.
+fn piece_end(code_points: &[u32], classes: &[u8], index: usize, number_limit: usize) -> usize {
+    let length = code_points.len();
+    if index >= length || classes.len() != length { return index; }
+    let current = code_points[index];
+    let kind = classes[index];
+    let next_kind = classes.get(index + 1).copied();
+
+    // 1. contractions
+    let matched = contraction_length(code_points, index);
+    if matched != 0 {
+        return index.saturating_add(matched);
+    }
+
+    // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+    let letters = if kind == CLASS_LETTER {
+        Some(index)
+    } else if kind != CLASS_NUMBER && !is_line_break(current) && next_kind == Some(CLASS_LETTER) {
+        Some(index + 1)
+    } else {
+        None
+    };
+    if let Some(start) = letters {
+        let mut end = start.saturating_add(1);
+        while end < length && classes[end] == CLASS_LETTER {
+            end += 1;
+        }
+        return end;
+    }
+
+    // 3. \p{N}{1,K}
+    if kind == CLASS_NUMBER {
+        let mut end = index + 1;
+        while end < length && end.saturating_sub(index) < number_limit && classes[end] == CLASS_NUMBER {
+            end += 1;
+        }
+        return end;
+    }
+
+    // 4. ' '?[^\s\p{L}\p{N}]+[\r\n]*
+    let others = if kind == CLASS_OTHER {
+        Some(index)
+    } else if current == SPACE && next_kind == Some(CLASS_OTHER) {
+        Some(index + 1)
+    } else {
+        None
+    };
+    if let Some(start) = others {
+        let mut end = start.saturating_add(1);
+        while end < length && classes[end] == CLASS_OTHER {
+            end += 1;
+        }
+        while end < length && is_line_break(code_points[end]) {
+            end += 1;
+        }
+        return end;
+    }
+
+    // Only white space remains. Find the maximal run and its last line break.
+    let mut end = index;
+    let mut last_break: Option<usize> = None;
+    while end < length && classes[end] == CLASS_SPACE {
+        if is_line_break(code_points[end]) {
+            last_break = Some(end);
+        }
+        end += 1;
+    }
+    // 5. \s*[\r\n]+ (the greedy \s* backtracks to the run's last line break)
+    if let Some(position) = last_break {
+        return position.saturating_add(1);
+    }
+    // 6. \s+(?!\S)
+    if end == length {
+        return end;
+    }
+    if end >= index + 2 {
+        return end - 1;
+    }
+    // 7. \s+
+    end
+}
+
+// ---------------------------------------------------------------------------
+// Byte-level alphabet (GPT-2 bytes_to_unicode). Tokens are stored as raw bytes.
+
+/// The byte that `symbol` stands for. Bytes 0x21..0x7e, 0xa1..0xac and 0xae..0xff
+/// stand for themselves; the other 68 map in order to U+0100..U+0143.
+fn byte_of_symbol(symbol: u32) -> Option<u8> {
+    if (symbol >= 0x21 && symbol <= 0x7e) || (symbol >= 0xa1 && symbol <= 0xac) || (symbol >= 0xae && symbol <= 0xff) {
+        return Some(symbol as u8);
+    }
+    if symbol >= 0x100 && symbol <= 0x120 {
+        return Some((symbol - 0x100) as u8);
+    }
+    if symbol >= 0x121 && symbol <= 0x142 {
+        return Some((symbol - 0x121 + 0x7f) as u8);
+    }
+    if symbol == 0x143 {
+        return Some(0xad);
+    }
+    None
+}
+
+/// Appends the raw bytes a byte-level token string stands for.
+fn symbols_to_bytes(text: &[u8], scratch: &mut Vec<u32>, output: &mut Vec<u8>) -> Option<()> {
+    scratch.clear();
+    decode_utf8(text, scratch)?;
+    for &code in scratch.iter() {
+        output.push(byte_of_symbol(code)?);
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------------------
+// Vocabulary.
+
+#[derive(Clone, Copy)]
+struct Token {
+    start: usize,
+    length: usize,
+    // The previous token in this hash bucket: always a lower id.
+    next: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct Merge {
+    left: u32,
+    right: u32,
+    rank: usize,
+    merged: u32,
+    // The previous merge in this hash bucket: always a lower index.
+    next: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct UserDefined<'a> {
+    text: &'a [u8],
+    id: u32,
+}
+
+#[derive(Drop)]
+pub struct Vocabulary<'a> {
+    // Raw bytes of the normal tokens, back to back; `tokens[id]` spans its own.
+    arena: Vec<u8>,
+    tokens: Vec<Token>,
+    token_buckets: Vec<Option<u32>>,
+    merges: Vec<Merge>,
+    merge_buckets: Vec<Option<usize>>,
+    byte_tokens: Vec<u32>,
+    // Longest first, then lowest id.
+    pub tool_marker: Option<u32>,
+    user_defined: Vec<UserDefined<'a>>,
+    number_limit: usize,
+    normalize: bool,
+    ignore_merges: bool,
+}
+
+fn hash_bytes(bytes: &[u8]) -> usize {
+    let mut value = 0xcbf29ce484222325u64;
+    for &byte in bytes {
+        value = (value ^ byte as u64).wrapping_mul(0x100000001b3);
+    }
+    (value >> (64 - BUCKET_BITS)) as usize
+}
+
+fn hash_pair(left: u32, right: u32) -> usize {
+    let key = ((left as u64) << 32) | right as u64;
+    (key.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - BUCKET_BITS)) as usize
+}
+
+impl<'a> Vocabulary<'a> {
+    /// Only normal tokens have nonempty byte slices here.
+    pub fn token_text(&self, id: usize) -> Option<&[u8]> {
+        let token = self.tokens.get(id)?;
+        self.arena.get(token.start..token.start.checked_add(token.length)?)
+    }
+
+    fn lookup(&self, text: &[u8]) -> Option<u32> {
+        let mut next = *self.token_buckets.get(hash_bytes(text))?;
+        while let Some(id) = next {
+            if self.token_text(id as usize)? == text {
+                return Some(id);
+            }
+            next = self.tokens.get(id as usize)?.next;
+        }
+        None
+    }
+
+    fn merge(&self, left: u32, right: u32) -> Option<(usize, u32)> {
+        let mut next = *self.merge_buckets.get(hash_pair(left, right))?;
+        while let Some(index) = next {
+            let merge = self.merges.get(index)?;
+            if merge.left == left && merge.right == right {
+                return Some((merge.rank, merge.merged));
+            }
+            next = merge.next;
+        }
+        None
+    }
+
+    /// The bytes token `id` stands for in output text: a normal token's raw bytes, a
+    /// user-defined token's text, and nothing for control and other tokens.
+    pub fn token_bytes(&self, id: u32) -> Option<&[u8]> {
+        for entry in &self.user_defined {
+            if entry.id == id {
+                return Some(entry.text);
+            }
+        }
+        self.token_text(id as usize)
+    }
+}
+
+// The pre-tokenizer settings of each model: (digits per number piece, NFC, ignore_merges).
+fn settings(architecture: Architecture) -> (usize, bool, bool) {
+    match architecture {
+        Architecture::Qwen3 => (1, true, false),
+        Architecture::Qwen2 => (1, true, false),
+        Architecture::Llama => (3, false, true),
+    }
+}
+
+fn invalid() -> Fault {
+    Fault { reason: Reason::InvalidTokenizer, offset: None }
+}
+
+/// Builds the vocabulary from the GGUF metadata that `extract_config` accepted. Every
+/// normal token must be a nonempty byte-level string, unique, every byte must have a
+/// token, and every merge must name two tokens whose join is a token.
+pub fn from_gguf<'a>(gguf: &Gguf<'a>, config: &ModelConfig) -> Result<Vocabulary<'a>, Fault> {
+    build(gguf, config).ok_or(invalid())
+}
+
+fn build<'a>(gguf: &Gguf<'a>, config: &ModelConfig) -> Option<Vocabulary<'a>> {
+    let mut texts = gguf.string_array(b"tokenizer.ggml.tokens").ok()??;
+    let kinds = gguf.int32_array(b"tokenizer.ggml.token_type").ok()??;
+    let mut merge_texts = gguf.string_array(b"tokenizer.ggml.merges").ok()??;
+    // extract_config refused more than MAXIMUM_TOKENS; checking again here keeps the
+    // `as u32` casts below provable from this function alone.
+    let token_count = texts.count();
+    if token_count > MAXIMUM_TOKENS || kinds.count() != token_count {
+        return None;
+    }
+    let count = token_count as usize;
+    let (number_limit, normalize, ignore_merges) = settings(config.architecture);
+    let mut vocabulary = Vocabulary {
+        arena: Vec::new(),
+        tokens: Vec::new(),
+        token_buckets: Vec::new(),
+        merges: Vec::new(),
+        merge_buckets: Vec::new(),
+        byte_tokens: Vec::new(),
+        tool_marker: None,
+        user_defined: Vec::new(),
+        number_limit,
+        normalize,
+        ignore_merges,
+    };
+    vocabulary.tokens.try_reserve_exact(count).ok()?;
+    // A token's raw bytes are never longer than its symbol string, so the strings'
+    // total length bounds the arena.
+    vocabulary.arena.try_reserve_exact(texts.byte_length()).ok()?;
+    vocabulary.token_buckets.try_resize(BUCKETS, None).ok()?;
+    vocabulary.merge_buckets.try_resize(BUCKETS, None).ok()?;
+    let mut scratch: Vec<u32> = Vec::new();
+    let mut raw: Vec<u8> = Vec::new();
+
+    for id in 0..count {
+        let text = texts.next_string()?;
+        let kind = kinds.get(id)?;
+        let start = vocabulary.arena.len();
+        if kind == TOKEN_TYPE_NORMAL {
+            raw.clear();
+            symbols_to_bytes(text, &mut scratch, &mut raw)?;
+            if raw.len() == 0 || vocabulary.lookup(&raw).is_some() {
+                return None;
+            }
+            vocabulary.arena.extend_from_slice(&raw);
+            let bucket = vocabulary.token_buckets.get_mut(hash_bytes(&raw))?;
+            let next = *bucket;
+            *bucket = Some(id as u32);
+            vocabulary.tokens.push(Token { start, length: raw.len(), next });
+        } else {
+            // Control tokens have no output bytes. Identify the native tool
+            // marker by spelling in this vocabulary, without assuming an ID.
+            let marker: &[u8] = match config.architecture {
+                Architecture::Llama => b"<|python_tag|>",
+                _ => b"<tool_call>",
+            };
+            if text == marker { vocabulary.tool_marker = Some(id as u32); }
+            if kind == TOKEN_TYPE_USER_DEFINED {
+                scratch.clear();
+                if text.len() == 0 || text.len() > MAXIMUM_USER_DEFINED_LENGTH {
+                    return None;
+                }
+                decode_utf8(text, &mut scratch)?;
+                if vocabulary.user_defined.len() == MAXIMUM_USER_DEFINED_TOKENS {
+                    return None;
+                }
+                vocabulary.user_defined.push(UserDefined { text, id: id as u32 });
+            }
+            vocabulary.tokens.push(Token { start, length: 0, next: None });
+        }
+    }
+
+    vocabulary.byte_tokens.try_reserve_exact(256).ok()?;
+    for byte in 0..=255u8 {
+        let id = vocabulary.lookup(&[byte])?;
+        vocabulary.byte_tokens.push(id);
+    }
+
+    let merge_count = merge_texts.count() as usize;
+    vocabulary.merges.try_reserve_exact(merge_count).ok()?;
+    let mut joined: Vec<u8> = Vec::new();
+    for rank in 0..merge_count {
+        let text = merge_texts.next_string()?;
+        // Exactly one space, not first: "left right".
+        let mut separator: Option<usize> = None;
+        for position in 0..text.len() {
+            if text[position] == b' ' {
+                if separator.is_some() {
+                    return None;
+                }
+                separator = Some(position);
+            }
+        }
+        let separator = separator?;
+        if separator == 0 {
+            return None;
+        }
+        let (left_text, right_with_space) = text.split_at_checked(separator)?;
+        let right_text = right_with_space.get(1..)?;
+        raw.clear();
+        symbols_to_bytes(left_text, &mut scratch, &mut raw)?;
+        let left = vocabulary.lookup(&raw)?;
+        raw.clear();
+        symbols_to_bytes(right_text, &mut scratch, &mut raw)?;
+        let right = vocabulary.lookup(&raw)?;
+        joined.clear();
+        joined.extend_from_slice(vocabulary.token_text(left as usize)?);
+        joined.extend_from_slice(vocabulary.token_text(right as usize)?);
+        let merged = vocabulary.lookup(&joined)?;
+        // The first rank of a repeated pair wins.
+        if vocabulary.merge(left, right).is_none() {
+            let index = vocabulary.merges.len();
+            let bucket = vocabulary.merge_buckets.get_mut(hash_pair(left, right))?;
+            let next = *bucket;
+            *bucket = Some(index);
+            vocabulary.merges.push(Merge { left, right, rank, merged, next });
+        }
+    }
+
+    // Longest first, then lowest id: llama.cpp's order (it leaves equal lengths unordered).
+    let user_defined = &mut vocabulary.user_defined;
+    let mut index = 1usize;
+    while index < user_defined.len() {
+        let mut position = index;
+        while position > 0 && position < user_defined.len() && comes_before(&user_defined[position], &user_defined[position - 1]) {
+            user_defined.swap(position - 1, position);
+            position -= 1;
+        }
+        index += 1;
+    }
+    Some(vocabulary)
+}
+
+fn comes_before(first: &UserDefined<'_>, second: &UserDefined<'_>) -> bool {
+    first.text.len() > second.text.len() || (first.text.len() == second.text.len() && first.id < second.id)
+}
+
+// ---------------------------------------------------------------------------
+// Encoding.
+
+/// (position, merged id) of the lowest-rank adjacent pair, leftmost on ties.
+fn best_pair(vocabulary: &Vocabulary<'_>, symbols: &[u32]) -> Option<(usize, u32)> {
+    let mut best: Option<(usize, u32)> = None;
+    let mut best_rank = 0usize;
+    for position in 1..symbols.len() {
+        if let Some((rank, merged)) = vocabulary.merge(symbols[position - 1], symbols[position]) {
+            if best.is_none() || rank < best_rank {
+                best = Some((position, merged));
+                best_rank = rank;
+            }
+        }
+    }
+    best
+}
+
+fn encode_piece(vocabulary: &Vocabulary<'_>, piece: &[u8], symbols: &mut Vec<u32>, output: &mut Vec<u32>) -> Option<()> {
+    if vocabulary.ignore_merges {
+        if let Some(whole) = vocabulary.lookup(piece) {
+            output.push(whole);
+            return Some(());
+        }
+    }
+    symbols.clear();
+    for &byte in piece {
+        symbols.push(*vocabulary.byte_tokens.get(byte as usize)?);
+    }
+    // Each merge removes one symbol, so this runs at most piece.len() - 1 times.
+    while let Some((position, merged)) = best_pair(vocabulary, symbols) {
+        if position == 0 || position >= symbols.len() {
+            return None;
+        }
+        symbols[position - 1] = merged;
+        symbols.remove(position);
+    }
+    output.extend_from_slice(symbols);
+    Some(())
+}
+
+#[derive(Clone, Copy)]
+enum Fragment {
+    Text { start: usize, end: usize },
+    Token(u32),
+}
+
+/// The first occurrence of `needle` in `haystack` at or after `from`.
+fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let mut position = from;
+    while position.checked_add(needle.len())? <= haystack.len() {
+        if haystack.get(position..position + needle.len())? == needle {
+            return Some(position);
+        }
+        position += 1;
+    }
+    None
+}
+
+/// Cuts user-defined tokens out of the raw text, before normalization: each token,
+/// longest first, splits every remaining text fragment at each occurrence, left to
+/// right, as tokenizer_st_partition in llama-vocab.cpp does.
+fn split_user_defined(vocabulary: &Vocabulary<'_>, text: &[u8], fragments: &mut Vec<Fragment>) -> Option<()> {
+    fragments.clear();
+    if text.len() > 0 {
+        fragments.push(Fragment::Text { start: 0, end: text.len() });
+    }
+    let mut following: Vec<Fragment> = Vec::new();
+    for entry in &vocabulary.user_defined {
+        following.clear();
+        for &fragment in fragments.iter() {
+            match fragment {
+                Fragment::Token(id) => following.push(Fragment::Token(id)),
+                Fragment::Text { start, end } => {
+                    let region = text.get(..end)?;
+                    let mut from = start;
+                    while let Some(found) = find(region, entry.text, from) {
+                        if found > from {
+                            following.push(Fragment::Text { start: from, end: found });
+                        }
+                        following.push(Fragment::Token(entry.id));
+                        from = found.checked_add(entry.text.len())?;
+                    }
+                    if from < end {
+                        following.push(Fragment::Text { start: from, end });
+                    }
+                }
+            }
+        }
+        fragments.clear();
+        fragments.extend_from_slice(&following);
+    }
+    Some(())
+}
+
+/// Token ids for UTF-8 `text`, appended to `output`; None for invalid UTF-8. No BOS is
+/// added, and control tokens written in the text stay text.
+pub fn encode(vocabulary: &Vocabulary<'_>, text: &[u8], output: &mut Vec<u32>) -> Option<()> {
+    let mut code_points: Vec<u32> = Vec::new();
+    decode_utf8(text, &mut code_points)?;
+    let mut fragments: Vec<Fragment> = Vec::new();
+    split_user_defined(vocabulary, text, &mut fragments)?;
+    let mut normalized: Vec<u32> = Vec::new();
+    let mut classes: Vec<u8> = Vec::new();
+    let mut piece: Vec<u8> = Vec::new();
+    let mut symbols: Vec<u32> = Vec::new();
+    for &fragment in fragments.iter() {
+        let (start, end) = match fragment {
+            Fragment::Token(id) => {
+                output.push(id);
+                continue;
+            }
+            Fragment::Text { start, end } => (start, end),
+        };
+        code_points.clear();
+        decode_utf8(text.get(start..end)?, &mut code_points)?;
+        normalized.clear();
+        if vocabulary.normalize {
+            normalize_nfc(&code_points, &mut normalized)?;
+        } else {
+            normalized.extend_from_slice(&code_points);
+        }
+        classes.clear();
+        for &code in normalized.iter() {
+            classes.push(classify(code));
+        }
+        let mut index = 0usize;
+        while index < normalized.len() {
+            let end = piece_end(&normalized, &classes, index, vocabulary.number_limit);
+            if end <= index || end > normalized.len() {
+                return None;
+            }
+            piece.clear();
+            for &code in normalized.get(index..end)? {
+                encode_utf8(code, &mut piece);
+            }
+            encode_piece(vocabulary, &piece, &mut symbols, output)?;
+            index = end;
+        }
+    }
+    Some(())
+}
+
+/// The prompt as the model sees it: BOS first when the GGUF asks for it.
+pub fn encode_prompt(vocabulary: &Vocabulary<'_>, config: &ModelConfig, text: &[u8]) -> Option<Vec<u32>> {
+    let mut output: Vec<u32> = Vec::new();
+    output.try_reserve_exact(text.len().checked_add(1)?).ok()?;
+    if config.add_bos {
+        output.push(config.bos?);
+    }
+    encode(vocabulary, text, &mut output)?;
+    Some(output)
+}
+
+// Gemma 4 uses raw UTF-8 pieces with a metaspace marker and explicit byte tokens.
+fn unescape(mut text: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    while !text.is_empty() {
+        if text.get(..3) == Some(b"\xe2\x96\x81".as_slice()) {
+            out.push(32);
+            text = text.get(3..)?;
+        } else {
+            out.push(*text.first()?);
+            text = text.get(1..)?;
+        }
+    }
+    Some(())
+}
+
+pub fn gemma_table<'a>(gguf: &Gguf<'a>) -> Option<Vocabulary<'a>> {
+    let mut texts = gguf.string_array(b"tokenizer.ggml.tokens").ok()??;
+    let types = gguf.int32_array(b"tokenizer.ggml.token_type").ok()??;
+    let mut merges = gguf.string_array(b"tokenizer.ggml.merges").ok()??;
+    if texts.count() != 262144 || types.count() != texts.count() { return None; }
+    let mut table = Vocabulary {
+        arena: Vec::new(), tokens: Vec::new(), token_buckets: Vec::new(),
+        merges: Vec::new(), merge_buckets: Vec::new(), byte_tokens: Vec::new(),
+        tool_marker: None,
+        user_defined: Vec::new(), number_limit: 1, normalize: false, ignore_merges: false,
+    };
+    table.token_buckets.try_resize(BUCKETS, None).ok()?;
+    table.merge_buckets.try_resize(BUCKETS, None).ok()?;
+    table.tokens.try_reserve_exact(262144).ok()?;
+    table.arena.try_reserve_exact(texts.byte_length()).ok()?;
+    table.merges.try_reserve_exact(merges.count() as usize).ok()?;
+    let mut raw = Vec::new();
+    for id in 0..262144usize {
+        let text = texts.next_string()?;
+        let kind = types.get(id)?;
+        if kind == 6 {
+            let n = table.byte_tokens.len();
+            if n > 255 || text.len() != 6 || !text.starts_with(b"<0x") || text[5] != 62 { return None; }
+            let hex = b"0123456789ABCDEF";
+            if text[3] != hex[n / 16] || text[4] != hex[n % 16] { return None; }
+            table.byte_tokens.push(id as u32);
+        }
+        raw.clear();
+        unescape(text, &mut raw)?;
+        if raw.is_empty() || table.lookup(&raw).is_some() { return None; }
+        let start = table.arena.len();
+        table.arena.extend_from_slice(&raw);
+        let bucket = table.token_buckets.get_mut(hash_bytes(&raw))?;
+        let next = *bucket;
+        *bucket = Some(id as u32);
+        table.tokens.push(Token { start, length: raw.len(), next });
+    }
+    if table.byte_tokens.len() != 256 { return None; }
+    for rank in 0..merges.count() as usize {
+        let text = merges.next_string()?;
+        let mut split = 0usize;
+        while split < text.len() && text[split] != 32 { split = split.checked_add(1)?; }
+        if split == 0 || split >= text.len() { return None; }
+        raw.clear();
+        unescape(&text[..split], &mut raw)?;
+        let left = table.lookup(&raw)?;
+        let boundary = raw.len();
+        unescape(text.get(split.checked_add(1)?..)?, &mut raw)?;
+        let right = table.lookup(raw.get(boundary..)?)?;
+        let merged = table.lookup(&raw)?;
+        if table.merge(left, right).is_none() {
+            let index = table.merges.len();
+            let bucket = table.merge_buckets.get_mut(hash_pair(left, right))?;
+            let next = *bucket;
+            *bucket = Some(index);
+            table.merges.push(Merge { left, right, rank, merged, next });
+        }
+    }
+    Some(table)
+}
+
+pub fn gemma_prompt(table: &Vocabulary<'_>, text: &[u8]) -> Option<Vec<u32>> {
+    let mut output = Vec::new();
+    output.push(2);
+    let mut symbols = Vec::new();
+    let mut points = Vec::new();
+    let mut raw = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let newline = text[start] == 10;
+        let mut end = start;
+        while end < text.len() && (text[end] == 10) == newline { end = end.checked_add(1)?; }
+        let part = text.get(start..end)?;
+        start = end;
+        if newline {
+            if let Some(id) = table.lookup(part) { output.push(id); continue; }
+        }
+        symbols.clear();
+        points.clear();
+        decode_utf8(part, &mut points)?;
+        for &code in &points {
+            raw.clear();
+            encode_utf8(code, &mut raw);
+            if let Some(id) = table.lookup(&raw) { symbols.push(id); }
+            else {
+                for &byte in &raw { symbols.push(*table.byte_tokens.get(byte as usize)?); }
+            }
+        }
+        while let Some((position, merged)) = best_pair(table, &symbols) {
+            if position == 0 || position >= symbols.len() { return None; }
+            symbols[position - 1] = merged;
+            symbols.remove(position);
+        }
+        output.extend_from_slice(&symbols);
+    }
+    Some(output)
+}

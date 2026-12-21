@@ -1,0 +1,30 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm:attn_zmm (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm:attn_zmm (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 1] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[7 / 9] [Prepa] Checking the theorem of //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm:attn_zmm
+[7 / 9] Checking the theorem of //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm:attn_zmm; 1s linux-sandbox
+ERROR: /home/boxes/run29_box1/tmp62svu4jz/llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm/BUILD.bazel:2:15: Checking the theorem of //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm:attn_zmm failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm:attn_zmm) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name attn_zmm --output bazel-out/k8-fastbuild/bin/llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm/attn_zmm.theorem ... (remaining 120 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `omega`: the part `.0` of the goal does not follow from what it read. All of that holds, and the part fails, at `entry.general rdi` = 0, `(entry.general rdi + 4 + 0) / 18446744073709551616` = 0, `wrap size64 (entry.general rdi + 4 + 0)` = 4, `length to` = 384, `entry.general rsi` = 384. By "the goal" is meant that part, `wrap size64 (entry.general rdi + 4 + 0) ≡ entry.general rdi + 0`
+   --> llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm/proofs/Pv.antt:551:20
+    |
+551 |         within 0 0 omega (
+    |                    ^^^^^
+      (what `p.0` proves if `p` proves the goal). It read 44 hypotheses about numbers, 37 of them from the fields of hypotheses that are records. 33 of them have no atom in common with the goal, directly or through others, and are not absurd by themselves. It passed over 9 in reach that it does not read. Of what it read, 7 fact(s) are what lemmas of the list, or hypotheses that are functions, say of
+        its atoms. That part is statement 1 of the 3 that the whole goal comes to. A fact that it needs may stand in no hypothesis: hand it over in the list, `omega h`
+      `omega` is an argument here, so it takes nothing after it: if `(within 0 16 omega (…)` was meant for it, write `(omega (within 0 16 omega (…))`
+      `grind` with the same list may prove it: it also splits on the premise of a hypothesis, opens more records and compares products by their factors
+      long terms are shown computed here, as a hole's goal is
+      (to paste this, add: from RattleAssembly.Operands use wrap; from RattleAssembly.State use rsi, size64)
+
+found 1 error
+Target //llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24/kernels/attn_zmm:attn_zmm failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 3.713s, Critical Path: 3.53s
+INFO: 7 processes: 1 action cache hit, 2 internal, 5 linux-sandbox.
+ERROR: Build did NOT complete successfully

@@ -1,0 +1,730 @@
+use json_grammar::Schema;
+
+#[derive(Drop)]
+struct Tool { name:Vec<u8>, index:usize, definition:Vec<u8> }
+
+#[derive(Drop)]
+enum Choice { Disabled, Automatic, Required, Named(Vec<u8>) }
+
+#[derive(Drop)]
+pub struct Invocation { pub id:Vec<u8>, pub name:Vec<u8>, pub arguments:Vec<u8> }
+
+fn copy(bytes:&[u8])->Vec<u8> {
+    let mut result=Vec::new();
+    result.extend_from_slice(bytes);
+    result
+}
+
+#[derive(Drop)]
+pub struct Message {
+    pub calls:Vec<Invocation>,
+    pub reasoning:Vec<u8>,
+    pub role:Vec<u8>,
+    pub text:Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct Request {
+    pub definitions:Vec<u8>,
+    pub tools_enabled:bool,
+    pub automatic:bool,
+    pub parallel:bool,
+    pub schema:Vec<Schema>,
+    pub chat:bool,
+    pub stream:bool,
+    pub usage:bool,
+    pub tokens:bool,
+    pub model:Vec<u8>,
+    pub prompt:Vec<u8>,
+    pub messages:Vec<Message>,
+    pub limit:usize,
+    pub temperature:f32,
+    pub top_p:f32,
+    pub seed:u64,
+    pub cache:bool,
+    pub stops:Vec<Vec<u8>>,
+}
+
+#[derive(Drop)]
+struct Parser<'a> { bytes:&'a [u8], at:usize }
+
+impl<'a> Parser<'a> {
+    fn peek(&self)->u8 { self.bytes.get(self.at).copied().unwrap_or(0) }
+    fn byte(&mut self)->Option<u8> {
+        let v=*self.bytes.get(self.at)?;
+        self.at=self.at.checked_add(1)?;
+        Some(v)
+    }
+    fn space(&mut self)->Option<()> {
+        loop {
+            let c=self.peek();
+            if c!=32 && c!=9 && c!=10 && c!=13 { return Some(()); }
+            self.byte()?;
+        }
+    }
+    fn take(&mut self,c:u8)->Option<()> {
+        self.space()?;
+        if self.byte()?!=c { return None; }
+        Some(())
+    }
+    fn literal(&mut self,s:&[u8])->Option<()> {
+        for &b in s { if self.byte()?!=b { return None; } }
+        Some(())
+    }
+    fn boolean(&mut self)->Option<bool> {
+        if self.peek()==116 { self.literal(b"true")?; Some(true) }
+        else { self.literal(b"false")?; Some(false) }
+    }
+    fn hex(&mut self)->Option<u32> {
+        let mut n=0u32;
+        for _ in 0..4usize {
+            let b=self.byte()?;
+            let v=if b>=48 && b<=57 { b-48 }
+                else if b>=97 && b<=102 { b-87 }
+                else if b>=65 && b<=70 { b-55 } else { return None; };
+            n=(n<<4)|(v as u32);
+        }
+        Some(n)
+    }
+    fn string(&mut self)->Option<Vec<u8>> {
+        self.take(34)?;
+        let mut out=Vec::new();
+        loop {
+            let c=self.byte()?;
+            if c==34 { return Some(out); }
+            if c<32 { return None; }
+            if c!=92 { out.push(c); continue; }
+            let escape=self.byte()?;
+            match escape {
+                34 => out.push(34), 47 => out.push(47), 92 => out.push(92),
+                98 => out.push(8), 102 => out.push(12), 110 => out.push(10),
+                114 => out.push(13), 116 => out.push(9),
+                117 => {
+                    let mut code=self.hex()?;
+                    if code>=0xd800 && code<0xdc00 {
+                        self.literal(b"\\u")?;
+                        let lo=self.hex()?;
+                        if lo<0xdc00 || lo>=0xe000 { return None; }
+                        code=0x10000+((code-0xd800)<<10)+(lo-0xdc00);
+                    } else if code>=0xdc00 && code<0xe000 { return None; }
+                    encode_utf8(code,&mut out);
+                }
+                _ => return None,
+            }
+        }
+    }
+    fn digits(&mut self)->Option<()> {
+        let first=self.at;
+        while self.peek()>=48 && self.peek()<=57 { self.byte()?; }
+        if self.at==first { return None; }
+        Some(())
+    }
+    fn number_text(&mut self)->Option<&'a str> {
+        let start=self.at;
+        if self.peek()==45 { self.byte()?; }
+        if self.peek()==48 { self.byte()?; } else { self.digits()?; }
+        if self.peek()==46 { self.byte()?; self.digits()?; }
+        if self.peek()==101 || self.peek()==69 {
+            self.byte()?;
+            if self.peek()==43 || self.peek()==45 { self.byte()?; }
+            self.digits()?;
+        }
+        let raw=self.bytes.get(start..self.at)?;
+        std::str::from_utf8(raw).ok()
+    }
+    fn number(&mut self)->Option<&'a str> {
+        let number=self.number_text()?;
+        if number.len()>64 { return None; }
+        Some(number)
+    }
+    fn field(&mut self)->Option<Vec<u8>> {
+        let key=self.string()?;
+        self.take(58)?;
+        self.space()?;
+        Some(key)
+    }
+    fn skip(&mut self,depth:usize)->Option<()> {
+        if depth>=16 { return None; }
+        self.space()?;
+        let c=self.peek();
+        if c==34 { self.string()?; }
+        else if c==110 { self.literal(b"null")?; }
+        else if c==116 || c==102 { self.boolean()?; }
+        else if c==91 || c==123 {
+            self.byte()?;
+            let end=if c==91 {93u8} else {125u8};
+            self.space()?;
+            if self.peek()==end { self.byte()?; return Some(()); }
+            loop {
+                if c==123 { self.field()?; }
+                self.skip(depth+1)?;
+                self.space()?;
+                if self.peek()==end { self.byte()?; break; }
+                self.take(44)?;
+            }
+        } else { self.number_text()?; }
+        Some(())
+    }
+    fn names(&mut self)->Option<Vec<Vec<u8>>> {
+        self.take(91)?;
+        self.space()?;
+        let mut values=Vec::new();
+        if self.peek()==93 { self.byte()?; return Some(values); }
+        loop {
+            let value=self.string()?;
+            if values.len()>=128 || value.len()>512 { return None; }
+            for old in &values { if old==&value { return None; } }
+            values.push(value);
+            self.space()?;
+            if self.peek()==93 { self.byte()?; return Some(values); }
+            self.take(44)?;
+        }
+    }
+
+    fn properties(&mut self,nodes:&mut Vec<Schema>,depth:usize)->Option<Vec<(Vec<u8>,usize)>> {
+        self.take(123)?;
+        self.space()?;
+        let mut fields=Vec::new();
+        if self.peek()==125 { self.byte()?; return Some(fields); }
+        loop {
+            let name=self.field()?;
+            if fields.len()>=128 || name.len()>512 { return None; }
+            for (old,_) in &fields { if old==&name { return None; } }
+            let child=self.schema(nodes,depth)?;
+            fields.push((name,child));
+            self.space()?;
+            if self.peek()==125 { self.byte()?; return Some(fields); }
+            self.take(44)?;
+        }
+    }
+
+    fn schema(&mut self,nodes:&mut Vec<Schema>,depth:usize)->Option<usize> {
+        if depth>=12 { return None; }
+        self.take(123)?;
+        let mut union_node=None;
+        let mut kind=None;
+        let mut fields=None;
+        let mut required=None;
+        let mut choices=None;
+        let mut items=None;
+        let mut closed=false;
+        let mut description=false;
+        let mut title=false;
+        loop {
+            let name=self.field()?;
+            let k=name.as_slice();
+            if (k==b"oneOf" || k==b"anyOf") && union_node.is_none() {
+                union_node=Some(Schema::Union(self.alternatives(nodes,depth+1)?,k==b"oneOf"));
+            }
+            else if k==b"type" && kind.is_none() { kind=Some(self.string()?); }
+            else if k==b"properties" && fields.is_none() { fields=Some(self.properties(nodes,depth+1)?); }
+            else if k==b"required" && required.is_none() { required=Some(self.names()?); }
+            else if k==b"additionalProperties" && !closed && !self.boolean()? { closed=true; }
+            else if k==b"items" && items.is_none() { items=Some(self.schema(nodes,depth+1)?); }
+            else if k==b"enum" && choices.is_none() { choices=Some(self.names()?); }
+            else if k==b"const" && choices.is_none() {
+                let value=self.string()?;
+                if value.len()>512 { return None; }
+                let mut values=Vec::new();
+                values.push(value);
+                choices=Some(values);
+            }
+            else if k==b"description" && !description { self.string()?; description=true; }
+            else if k==b"title" && !title { self.string()?; title=true; }
+            else { return None; }
+            self.space()?;
+            if self.peek()==125 { self.byte()?; break; }
+            self.take(44)?;
+        }
+        if let Some(node)=union_node {
+            if kind.is_some() || fields.is_some() || required.is_some() || choices.is_some() || items.is_some() || closed { return None; }
+            let index=nodes.len();
+            if index>=256 { return None; }
+            nodes.push(node);
+            return Some(index);
+        }
+        let value=if let Some(value)=kind { value } else {
+            if choices.is_none() { return None; }
+            copy(b"string")
+        };
+        let t=value.as_slice();
+        let node=if t==b"object" {
+            if items.is_some() || choices.is_some() { return None; }
+            let mut members=Vec::new();
+            let names=required.unwrap_or(Vec::new());
+            let mut matched=0usize;
+            for (key,child) in fields.unwrap_or(Vec::new()) {
+                let mut needed=false;
+                for name in &names { if &key==name { needed=true; } }
+                if needed { matched=matched.checked_add(1)?; }
+                members.push((key,child,needed));
+            }
+            if matched!=names.len() { return None; }
+            Schema::Object(members)
+        } else {
+            if fields.is_some() || required.is_some() || closed { return None; }
+            if t==b"array" {
+                if choices.is_some() { return None; }
+                Schema::Array(items?)
+            } else {
+                if items.is_some() || (t!=b"string" && choices.is_some()) { return None; }
+                if t==b"string" {
+                    if let Some(values)=choices { Schema::Choices(values) } else { Schema::Text }
+                } else if t==b"number" { Schema::Number }
+                else if t==b"integer" { Schema::Integer }
+                else if t==b"boolean" { Schema::Boolean }
+                else if t==b"null" { Schema::Null }
+                else { return None; }
+            }
+        };
+        let index=nodes.len();
+        if index>=256 { return None; }
+        nodes.push(node);
+        Some(index)
+    }
+
+    fn specification(&mut self,nodes:&mut Vec<Schema>)->Option<()> {
+        self.take(123)?;
+        let mut named=false;
+        let mut strict=false;
+        let mut description=false;
+        loop {
+            let key=self.field()?;
+            let k=key.as_slice();
+            if k==b"name" && !named {
+                let name=self.string()?;
+                if name.is_empty() || name.len()>64 { return None; }
+                named=true;
+            } else if k==b"strict" && !strict && self.boolean()? { strict=true; }
+            else if k==b"description" && !description { self.string()?; description=true; }
+            else if k==b"schema" && nodes.is_empty() { self.schema(nodes,0)?; }
+            else { return None; }
+            self.space()?;
+            if self.peek()==125 { self.byte()?; break; }
+            self.take(44)?;
+        }
+        if !named || nodes.is_empty() { return None; }
+        Some(())
+    }
+
+    fn format(&mut self,nodes:&mut Vec<Schema>)->Option<()> {
+        self.take(123)?;
+        let mut typed=false;
+        loop {
+            let key=self.field()?;
+            if key.as_slice()==b"type" && !typed && self.string()?.as_slice()==b"json_schema" { typed=true; }
+            else if key.as_slice()==b"json_schema" && nodes.is_empty() { self.specification(nodes)?; }
+            else { return None; }
+            self.space()?;
+            if self.peek()==125 { self.byte()?; break; }
+            self.take(44)?;
+        }
+        if !typed || nodes.is_empty() { return None; }
+        Some(())
+    }
+
+    fn alternatives(&mut self,nodes:&mut Vec<Schema>,depth:usize)->Option<Vec<usize>> {
+        let mut children=Vec::new();
+        self.take(91)?;
+        loop {
+            if children.len()>=16 { return None; }
+            children.push(self.schema(nodes,depth)?);
+            self.space()?;
+            if self.peek()==93 { self.byte()?; return Some(children); }
+            self.take(44)?;
+        }
+    }
+
+    fn function_name(&mut self)->Option<Vec<u8>> {
+        let name=self.string()?;
+        if name.is_empty() || name.len()>64 { return None; }
+        for &b in &name {
+            if !(b>=65 && b<=90 || b>=97 && b<=122 || b>=48 && b<=57 || b==45 || b==95) { return None; }
+        }
+        Some(name)
+    }
+
+    fn declaration(&mut self,nodes:&mut Vec<Schema>)->Option<(Vec<u8>,usize)> {
+        self.take(123)?;
+        let mut name=None;
+        let mut parameters=None;
+        let mut description=false;
+        let mut strict=false;
+        loop {
+            let field=self.field()?;
+            let k=field.as_slice();
+            if k==b"name" && name.is_none() { name=Some(self.function_name()?); }
+            else if k==b"description" && !description { self.string()?; description=true; }
+            else if k==b"parameters" && parameters.is_none() {
+                let index=self.schema(nodes,2)?;
+                let Schema::Object(_)=nodes.get(index)? else { return None; };
+                parameters=Some(index);
+            }
+            else if k==b"strict" && !strict { self.boolean()?; strict=true; }
+            else { return None; }
+            self.space()?;
+            if self.peek()==125 { self.byte()?; break; }
+            self.take(44)?;
+        }
+        let index=if let Some(value)=parameters { value } else {
+            let value=nodes.len();
+            nodes.push(Schema::Object(Vec::new()));
+            value
+        };
+        Some((name?,index))
+    }
+
+    fn tools(&mut self,nodes:&mut Vec<Schema>,tools:&mut Vec<Tool>)->Option<()> {
+        self.take(91)?;
+        loop {
+            self.space()?;
+            let start=self.at;
+            if tools.len()>=16 { return None; }
+            self.take(123)?;
+            let mut typed=false;
+            let mut function=None;
+            loop {
+                let key=self.field()?;
+                if key.as_slice()==b"type" && !typed && self.string()?.as_slice()==b"function" { typed=true; }
+                else if key.as_slice()==b"function" && function.is_none() { function=Some(self.declaration(nodes)?); }
+                else { return None; }
+                self.space()?;
+                if self.peek()==125 { self.byte()?; break; }
+                self.take(44)?;
+            }
+            if !typed { return None; }
+            let (name,index)=function?;
+            for tool in &*tools { if tool.name==name { return None; } }
+            tools.push(Tool {name,index,definition:copy(self.bytes.get(start..self.at)?)});
+            self.space()?;
+            if self.peek()==93 { self.byte()?; return Some(()); }
+            self.take(44)?;
+        }
+    }
+
+    fn choice(&mut self)->Option<Choice> {
+        if self.peek()==34 {
+            let value=self.string()?;
+            if value.as_slice()==b"none" { return Some(Choice::Disabled); }
+            if value.as_slice()==b"auto" { return Some(Choice::Automatic); }
+            if value.as_slice()==b"required" { return Some(Choice::Required); }
+            return None;
+        }
+        self.take(123)?;
+        let mut typed=false;
+        let mut name=None;
+        loop {
+            let key=self.field()?;
+            if key.as_slice()==b"type" && !typed && self.string()?.as_slice()==b"function" { typed=true; }
+            else if key.as_slice()==b"function" && name.is_none() {
+                self.take(123)?;
+                if self.field()?.as_slice()!=b"name" { return None; }
+                name=Some(self.function_name()?);
+                self.take(125)?;
+            } else { return None; }
+            self.space()?;
+            if self.peek()==125 { self.byte()?; break; }
+            self.take(44)?;
+        }
+        if !typed { return None; }
+        Some(Choice::Named(name?))
+    }
+
+    fn previous_function(&mut self)->Option<(Vec<u8>,Vec<u8>)> {
+        self.take(123)?;
+        let mut name=None;
+        let mut arguments=None;
+        loop {
+            let key=self.field()?;
+            if key.as_slice()==b"name" && name.is_none() { name=Some(self.function_name()?); }
+            else if key.as_slice()==b"arguments" && arguments.is_none() {
+                let bytes=self.string()?;
+                let mut parser=Parser {bytes:&bytes,at:0};
+                parser.space()?;
+                if parser.peek()!=123 { return None; }
+                parser.skip(0)?;
+                parser.space()?;
+                if parser.at!=bytes.len() { return None; }
+                arguments=Some(bytes);
+            } else { return None; }
+            self.space()?;
+            if self.peek()==125 { self.byte()?; break; }
+            self.take(44)?;
+        }
+        Some((name?,arguments?))
+    }
+
+    fn previous_calls(&mut self)->Option<Vec<Invocation>> {
+        let mut calls=Vec::new();
+        self.take(91)?;
+        self.space()?;
+        if self.peek()==93 { self.byte()?; return Some(calls); }
+        loop {
+            if calls.len()>=16 { return None; }
+            self.take(123)?;
+            let mut typed=false;
+            let mut id=None;
+            let mut function=None;
+            let mut indexed=false;
+            loop {
+                let key=self.field()?;
+                if key.as_slice()==b"type" && !typed && self.string()?.as_slice()==b"function" { typed=true; }
+                else if key.as_slice()==b"index" && !indexed {
+                    if self.number()?.parse::<usize>().ok()?!=calls.len() { return None; }
+                    indexed=true;
+                }
+                else if key.as_slice()==b"id" && id.is_none() { id=Some(self.string()?); }
+                else if key.as_slice()==b"function" && function.is_none() { function=Some(self.previous_function()?); }
+                else { return None; }
+                self.space()?;
+                if self.peek()==125 { self.byte()?; break; }
+                self.take(44)?;
+            }
+            let identifier=id?;
+            if !typed || identifier.is_empty() || identifier.len()>128 { return None; }
+            let (name,arguments)=function?;
+            calls.push(Invocation {id:identifier,name,arguments});
+            self.space()?;
+            if self.peek()==93 { self.byte()?; return Some(calls); }
+            self.take(44)?;
+        }
+    }
+
+    fn messages(&mut self,out:&mut Vec<Message>)->Option<()> {
+        self.take(91)?;
+        let mut pending:Vec<(Vec<u8>,Vec<u8>,Option<Message>)>=Vec::new();
+        let mut received=0usize;
+        loop {
+            if out.len().checked_add(received)? >=128 { return None; }
+            self.take(123)?;
+            let mut role=None;
+            let mut text=None;
+            let mut null=false;
+            let mut calls=None;
+            let mut identifier=None;
+            let mut name=None;
+            let mut reasoning=None;
+            loop {
+                let key=self.field()?;
+                let k=key.as_slice();
+                if k==b"role" && role.is_none() { role=Some(self.string()?); }
+                else if k==b"content" && text.is_none() && !null {
+                    if self.peek()==110 { self.literal(b"null")?; null=true; }
+                    else { text=Some(self.string()?); }
+                }
+                else if k==b"reasoning_content" && reasoning.is_none() {
+                    if self.peek()==110 { self.literal(b"null")?; reasoning=Some(Vec::new()); }
+                    else { reasoning=Some(self.string()?); }
+                }
+                else if (k==b"refusal" || k==b"audio" || k==b"function_call" || k==b"annotations") && self.peek()==110 {
+                    self.literal(b"null")?;
+                }
+                else if k==b"tool_calls" && calls.is_none() { calls=Some(self.previous_calls()?); }
+                else if k==b"tool_call_id" && identifier.is_none() { identifier=Some(self.string()?); }
+                else if k==b"name" && name.is_none() { name=Some(self.function_name()?); }
+                else { return None; }
+                self.space()?;
+                if self.peek()==125 { self.byte()?; break; }
+                self.take(44)?;
+            }
+            let who=role?;
+            let assistant=who.as_slice()==b"assistant";
+            let tool=who.as_slice()==b"tool";
+            if !assistant && !tool && who.as_slice()!=b"user" && who.as_slice()!=b"system" { return None; }
+            if who.as_slice()==b"system" && !out.is_empty() { return None; }
+            if !assistant && (reasoning.is_some() || calls.is_some()) { return None; }
+            if text.is_none() && calls.as_ref()?.is_empty() { return None; }
+            let message=Message { role:who,text:text.unwrap_or(Vec::new()),calls:calls.unwrap_or(Vec::new()),reasoning:reasoning.unwrap_or(Vec::new()) };
+            if tool {
+                let id=identifier?;
+                let mut found=None;
+                for i in 0..pending.len() {
+                    let (previous,function,response)=pending.get(i)?;
+                    if previous==&id {
+                        if response.is_some() { return None; }
+                        if let Some(expected)=&name { if expected!=function { return None; } }
+                        found=Some(i);
+                    }
+                }
+                let entry=pending.get_mut(found?)?;
+                entry.2=Some(message);
+                received=received.checked_add(1)?;
+                // Neither native history template renders IDs. Restore the
+                // assistant's call order before rendering parallel results.
+                if received==pending.len() {
+                    for (_,_,response) in &mut pending { out.push(response.take()?); }
+                    pending.clear();
+                    received=0;
+                }
+            } else {
+                if !pending.is_empty() || identifier.is_some() || name.is_some() { return None; }
+                for call in &message.calls {
+                    for (old,_,_) in &pending { if old==&call.id { return None; } }
+                    pending.push((copy(&call.id),copy(&call.name),None));
+                }
+                out.push(message);
+            }
+            self.space()?;
+            if self.peek()==93 {
+                self.byte()?;
+                if !pending.is_empty() { return None; }
+                return Some(());
+            }
+            self.take(44)?;
+        }
+    }
+}
+
+// Recover the original object slices, including nested arrays and escaped
+// strings, using the same bounded parser as assistant history.
+pub fn generated_calls(bytes:&[u8])->Option<Vec<Invocation>> {
+    let mut parser=Parser {bytes,at:0};
+    let mut calls=Vec::new();
+    let batch=parser.peek()==91;
+    if batch { parser.byte()?; }
+    loop {
+        if calls.len()>=4 { return None; }
+        parser.take(123)?;
+        if parser.field()?.as_slice()!=b"name" { return None; }
+        let name=parser.function_name()?;
+        parser.take(44)?;
+        if parser.field()?.as_slice()!=b"arguments" || parser.peek()!=123 { return None; }
+        let start=parser.at;
+        parser.skip(0)?;
+        let arguments=copy(bytes.get(start..parser.at)?);
+        calls.push(Invocation {id:Vec::new(),name,arguments});
+        parser.take(125)?;
+        if !batch { break; }
+        if parser.peek()==93 { parser.byte()?; break; }
+        parser.take(44)?;
+    }
+    if parser.at!=bytes.len() { return None; }
+    Some(calls)
+}
+
+fn configure(request:&mut Request,mut nodes:Vec<Schema>,tools:Vec<Tool>,choice:Choice)->Option<()> {
+    for tool in &tools {
+        request.definitions.extend_from_slice(&tool.definition);
+        request.definitions.push(10);
+    }
+    let mut selected=None;
+    match choice {
+        Choice::Disabled=>return Some(()),
+        Choice::Automatic=>request.automatic=true,
+        Choice::Required=>{},
+        Choice::Named(name)=>selected=Some(name),
+    }
+    if tools.is_empty() || !request.schema.is_empty() { return None; }
+    let mut branches=Vec::new();
+    for tool in &tools {
+        if let Some(name)=&selected { if name!=&tool.name { continue; } }
+        let mut names=Vec::new();
+        names.push(copy(&tool.name));
+        let mut fields=Vec::new();
+        fields.push((copy(b"name"),nodes.len(),true));
+        nodes.push(Schema::Choices(names));
+        fields.push((copy(b"arguments"),tool.index,true));
+        branches.push(nodes.len());
+        nodes.push(Schema::Object(fields));
+    }
+    if branches.is_empty() || nodes.len()>=256 { return None; }
+    nodes.push(Schema::Union(branches,true));
+    request.tools_enabled=true;
+    request.schema=nodes;
+    Some(())
+}
+
+pub fn parse(bytes:&[u8],chat:bool)->Option<Request> {
+    std::str::from_utf8(bytes).ok()?;
+    let mut parser=Parser { bytes,at:0 };
+    let mut tools=Vec::new();
+    let mut nodes=Vec::new();
+    let mut choice=None;
+    let mut parallel=true;
+    let mut request=Request { definitions:Vec::new(),tools_enabled:false,automatic:false,parallel:false,schema:Vec::new(),cache:true,stops:Vec::new(),chat,stream:false,usage:false,tokens:false,model:Vec::new(),prompt:Vec::new(),
+        messages:Vec::new(),limit:128,temperature:0.0,top_p:1.0,seed:1 };
+    let mut seen=Vec::new();
+    let mut has_limit=false;
+    parser.take(123)?;
+    loop {
+        let key=parser.field()?;
+        for previous in &seen { if previous==&key { return None; } }
+        let k=key.as_slice();
+        if k==b"messages" && chat { parser.messages(&mut request.messages)?; }
+        else if k==b"prompt" && !chat { request.prompt=parser.string()?; }
+        else if k==b"model" { request.model=parser.string()?; }
+        else if k==b"stream" { request.stream=parser.boolean()?; }
+        else if k==b"return_tokens" { request.tokens=parser.boolean()?; }
+        else if k==b"stream_options" {
+            parser.take(123)?;
+            if parser.field()?.as_slice()!=b"include_usage" { return None; }
+            request.usage=parser.boolean()?;
+            parser.take(125)?;
+        }
+        else if k==b"max_tokens" || k==b"max_completion_tokens" {
+            if has_limit { return None; }
+            has_limit=true;
+            request.limit=parser.number()?.parse::<usize>().ok()?;
+        }
+        else if k==b"temperature" { request.temperature=parser.number()?.parse::<f32>().ok()?; }
+        else if k==b"top_p" { request.top_p=parser.number()?.parse::<f32>().ok()?; }
+        else if k==b"seed" { request.seed=parser.number()?.parse::<u64>().ok()?; }
+        else if k==b"n" { if parser.number()? != "1" { return None; } }
+        else if k==b"cache_prompt" { request.cache=parser.boolean()?; }
+        else if k==b"stop" {
+            if parser.peek()==110 { parser.literal(b"null")?; }
+            else {
+                let array=parser.peek()==91;
+                if array { parser.byte()?; }
+                loop {
+                    let stop=parser.string()?;
+                    if stop.is_empty() || stop.len()>256 || request.stops.len()>=8 { return None; }
+                    request.stops.push(stop);
+                    if !array { break; }
+                    parser.space()?;
+                    if parser.peek()==93 { parser.byte()?; break; }
+                    parser.take(44)?;
+                }
+            }
+        }
+        else if k==b"response_format" { parser.format(&mut request.schema)?; }
+        else if chat && k==b"tools" { parser.tools(&mut nodes,&mut tools)?; }
+        else if chat && k==b"tool_choice" { choice=Some(parser.choice()?); }
+        else if chat && k==b"parallel_tool_calls" { parallel=parser.boolean()?; }
+        else if k==b"json_schema" || k==b"tools" || k==b"grammar" || k==b"tool_choice" { return None; }
+        else { parser.skip(0)?; }
+        if seen.len()>=128 { return None; }
+        seen.push(key);
+        parser.space()?;
+        if parser.peek()==125 { parser.byte()?; break; }
+        parser.take(44)?;
+    }
+    parser.space()?;
+    if parser.at!=bytes.len() || request.limit==0 || request.limit>32768 ||
+        !request.temperature.is_finite() || request.temperature<0.0 || request.temperature>10.0 ||
+        !request.top_p.is_finite() || request.top_p<=0.0 || request.top_p>1.0 ||
+        (request.messages.is_empty() && request.prompt.is_empty()) { return None; }
+    if !tools.is_empty() || choice.is_some() {
+        configure(&mut request,nodes,tools,choice.unwrap_or(Choice::Automatic))?;
+        request.parallel=parallel && request.tools_enabled;
+    }
+    if !request.schema.is_empty() && !request.stops.is_empty() { return None; }
+    Some(request)
+}
+fn encode_utf8(code: u32, output: &mut Vec<u8>) {
+    if code < 0x80 {
+        output.push(code as u8);
+    } else if code < 0x800 {
+        output.push((0xc0 | (code >> 6)) as u8);
+        output.push((0x80 | (code & 0x3f)) as u8);
+    } else if code < 0x10000 {
+        output.push((0xe0 | (code >> 12)) as u8);
+        output.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+        output.push((0x80 | (code & 0x3f)) as u8);
+    } else {
+        output.push((0xf0 | ((code >> 18) & 0x07)) as u8);
+        output.push((0x80 | ((code >> 12) & 0x3f)) as u8);
+        output.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+        output.push((0x80 | (code & 0x3f)) as u8);
+    }
+}

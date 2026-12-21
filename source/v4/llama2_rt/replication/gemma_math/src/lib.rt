@@ -1,0 +1,56 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+use llama2_kernels::{scalar, number};
+use llama2_quantized_format::Matrix;
+use std::num::casts::FloatCast;
+
+pub fn hyperbolic(value: f32) -> f32 {
+    let tail = number(scalar(number(-2.0) * number(value.abs())).exp());
+    let magnitude = (number(1.0) - tail) / (number(1.0) + tail);
+    if value < 0.0 { scalar(-magnitude) } else { scalar(magnitude) }
+}
+
+pub fn geglu(gate: &mut [f32], up: &[f32]) -> Option<()> {
+    if gate.len() != up.len() { return None; }
+    for index in 0..gate.len() {
+        let v = number(gate[index]);
+        let arg = number(0.7978845608) * v * (number(1.0) + number(0.044715) * v * v);
+        let gelu = number(0.5) * v * (number(1.0) + number(hyperbolic(scalar(arg))));
+        gate[index] = scalar(gelu * number(up[index]));
+    }
+    Some(())
+}
+pub fn quantize(input: &[f32], result: &mut Matrix) -> Option<()> {
+    result.codes.clear();
+    result.scales.clear();
+    if input.len() % 32 != 0 { return None; }
+    result.codes.try_reserve(input.len()).ok()?;
+    result.scales.try_reserve(input.len() / 32).ok()?;
+    let mut remaining = input;
+    while remaining.len() >= 32 {
+        let (group, rest) = remaining.split_at(32);
+        let mut maximum = 0.0f32;
+        for &value in group { maximum = maximum.max(value.abs()); }
+        let scale = number(maximum) / number(127.0);
+        let multiplier = number(127.0) / number(maximum);
+        result.scales.push(half_scale(scalar(scale)));
+        for &value in group {
+            let code: i8 = if maximum == 0.0 { 0 } else { FloatCast::cast(scalar(number(value) * multiplier).round_ties_even()) };
+            result.codes.push(code.max(-127));
+        }
+        remaining = rest;
+    }
+    Some(())
+}
+
+// Round a nonnegative activation scale through binary16, including subnormals.
+fn half_scale(value: f32) -> f32 {
+    let bits = value.to_bits();
+    if bits < 0x38800000 {
+        let units = scalar(number(value) * number(16777216.0)).round_ties_even();
+        return scalar(number(units) / number(16777216.0));
+    }
+    if bits >= 0x477ff000 { return f32::INFINITY; }
+    f32::from_bits(bits.wrapping_add(4095).wrapping_add((bits >> 13) & 1) & 0xffffe000)
+}
+

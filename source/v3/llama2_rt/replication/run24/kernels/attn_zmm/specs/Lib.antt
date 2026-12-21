@@ -1,0 +1,90 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleAssembly.Floats use first_nan, fused, on_floats, roles231, sum, value
+from RattleAssembly.Operands use width32
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use binary32, is_nan
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub is_nan_f32 : ℕ → Bool
+is_nan_f32 a = is_nan (value width32 a)
+
+abbrev pub quiet_bits : ℕ → ℕ
+quiet_bits a = to_bits binary32 (first_nan [ value width32 a ]) % 4294967296
+
+unfoldable pub add32 : ℕ → ℕ → ℕ
+add32 a b = on_floats sum width32 0 a b % 4294967296
+
+unfoldable pub fma32 : ℕ → ℕ → ℕ → ℕ
+fma32 old a b = on_floats (fused false false roles231) width32 old a b % 4294967296
+
+unfoldable pub pv_step : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+pv_step v scores t q c k s =
+    fma32 s (get_or scores (t * 3 + q) 0) (get_or v (t * 128 + c * 16 + k) 0)
+
+unfoldable pub pv_run : List ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+pv_run to v scores zero q c k = get_or to (q * 128 + c * 16 + k) 0
+pv_run to v scores (suc t) q c k = pv_step v scores t q c k (pv_run to v scores t q c k)
+
+abbrev pub pv_out : List ℕ → List ℕ → List ℕ → ℕ → ℕ
+pv_out to v scores i =
+    pv_run to v scores (length scores / 3) (i / 128) (i % 128 / 16) (i % 16)
+
+abbrev pub PvTriple : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+PvTriple to v scores result = (i : ℕ) → i < length to → get_or result i 0 ≡ pv_out to v scores i
+
+abbrev pub rot8 : ℕ → ℕ
+rot8 k = cond (ltb (8 + k) 16) (8 + k) (8 + k - 16)
+
+unfoldable pub qk_ab_lane : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ
+qk_ab_lane q k_tile t p k =
+    let qb = p * 128 in
+    let kb = t * 128 in
+    let a0 = fma32 0 (get_or q (qb + 0 + k) 0) (get_or k_tile (kb + 0 + k) 0) in
+    let a1 = fma32 a0 (get_or q (qb + 32 + k) 0) (get_or k_tile (kb + 32 + k) 0) in
+    let a2 = fma32 a1 (get_or q (qb + 64 + k) 0) (get_or k_tile (kb + 64 + k) 0) in
+    fma32 a2 (get_or q (qb + 96 + k) 0) (get_or k_tile (kb + 96 + k) 0)
+
+unfoldable pub qk_cd_lane : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ
+qk_cd_lane q k_tile t p k =
+    let qb = p * 128 in
+    let kb = t * 128 in
+    let a0 = fma32 0 (get_or q (qb + 16 + k) 0) (get_or k_tile (kb + 16 + k) 0) in
+    let a1 = fma32 a0 (get_or q (qb + 48 + k) 0) (get_or k_tile (kb + 48 + k) 0) in
+    let a2 = fma32 a1 (get_or q (qb + 80 + k) 0) (get_or k_tile (kb + 80 + k) 0) in
+    fma32 a2 (get_or q (qb + 112 + k) 0) (get_or k_tile (kb + 112 + k) 0)
+
+unfoldable pub qk_out_lane : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ
+qk_out_lane q k_tile t p k =
+    let k2 = rot8 k in
+    let s_ab = add32 (qk_ab_lane q k_tile t p k) (qk_ab_lane q k_tile t p k2) in
+    let s_cd = add32 (qk_cd_lane q k_tile t p k) (qk_cd_lane q k_tile t p k2) in
+    add32 s_ab s_cd
+
+abbrev pub qk_out : List ℕ → List ℕ → ℕ → ℕ
+qk_out q k_tile i = qk_out_lane q k_tile (i / 48) (i % 48 / 16) (i % 16)
+
+abbrev pub QkTriple : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+QkTriple to q k_tile result = (i : ℕ) → i < length to → get_or result i 0 ≡ qk_out q k_tile i
+
+abbrev pub pv_loop : ℕ
+pv_loop = 0
+abbrev pub pv_lo : ℕ
+pv_lo = 1
+abbrev pub pv_hi : ℕ
+pv_hi = 2
+abbrev pub pv_done : ℕ
+pv_done = 3
+abbrev pub qk_loop : ℕ
+qk_loop = 4
+abbrev pub qk_a : ℕ
+qk_a = 5
+abbrev pub qk_b : ℕ
+qk_b = 6
+abbrev pub qk_reduce : ℕ
+qk_reduce = 7
+abbrev pub qk_done : ℕ
+qk_done = 8

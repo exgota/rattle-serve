@@ -1,0 +1,114 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub dim: usize,
+    pub hidden: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub vocab: usize,
+    pub sequence: usize,
+    pub head_size: usize,
+    pub kv_dim: usize,
+    pub group_size: usize,
+    pub shared: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Layout {
+    pub attention_norm: usize,
+    pub query: usize,
+    pub key: usize,
+    pub value: usize,
+    pub projection: usize,
+    pub feed_norm: usize,
+    pub gate: usize,
+    pub down: usize,
+    pub up: usize,
+    pub final_norm: usize,
+    pub classifier: usize,
+    pub count: usize,
+}
+
+pub fn word(bytes: &[u8], start: usize) -> Option<u32> {
+    if start > bytes.len() || bytes.len() - start < 4 { return None; }
+    Some(u32::from_le_bytes([bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]]))
+}
+
+fn positive(bytes: &[u8], start: usize) -> Option<usize> {
+    let value = word(bytes, start)?;
+    if value == 0 || value > 0x7fffffff { return None; }
+    Some(value as usize)
+}
+
+fn header(bytes: &[u8]) -> Option<Config> {
+    let dim = positive(bytes, 0)?;
+    let hidden = positive(bytes, 4)?;
+    let layers = positive(bytes, 8)?;
+    let heads = positive(bytes, 12)?;
+    let kv_heads = positive(bytes, 16)?;
+    let signed_vocab = word(bytes, 20)?;
+    let sequence = positive(bytes, 24)?;
+    if signed_vocab == 0x80000000 { return None; }
+    let shared = signed_vocab < 0x80000000;
+    let vocab = if shared { signed_vocab } else { 0u32.wrapping_sub(signed_vocab) } as usize;
+    if vocab < 259 || heads == 0 || kv_heads == 0 { return None; }
+    if dim % heads != 0 || heads % kv_heads != 0 { return None; }
+    let head_size = dim / heads;
+    if head_size == 0 || head_size % 2 != 0 { return None; }
+    let kv_dim = head_size.checked_mul(kv_heads)?;
+    let group_size = heads / kv_heads;
+    Some(Config { dim, hidden, layers, heads, kv_heads, vocab, sequence,
+        head_size, kv_dim, group_size, shared })
+}
+
+fn layout(config: Config) -> Option<Layout> {
+    let embeddings = config.vocab.checked_mul(config.dim)?;
+    let norms = config.layers.checked_mul(config.dim)?;
+    let square = norms.checked_mul(config.dim)?;
+    let rectangular = norms.checked_mul(config.kv_dim)?;
+    let feed = norms.checked_mul(config.hidden)?;
+    let rotation = config.sequence.checked_mul(config.head_size)?;
+    let attention_norm = embeddings;
+    let query = attention_norm.checked_add(norms)?;
+    let key = query.checked_add(square)?;
+    let value = key.checked_add(rectangular)?;
+    let projection = value.checked_add(rectangular)?;
+    let feed_norm = projection.checked_add(square)?;
+    let gate = feed_norm.checked_add(norms)?;
+    let down = gate.checked_add(feed)?;
+    let up = down.checked_add(feed)?;
+    let final_norm = up.checked_add(feed)?;
+    let end = final_norm.checked_add(config.dim)?.checked_add(rotation)?;
+    let classifier = if config.shared { 0 } else { end };
+    let count = if config.shared { end } else { end.checked_add(embeddings)? };
+    Some(Layout { attention_norm, query, key, value, projection, feed_norm, gate,
+        down, up, final_norm, classifier, count })
+}
+
+#[derive(Drop)]
+pub struct Checkpoint {
+    pub config: Config,
+    pub layout: Layout,
+    pub weights: Vec<f32>,
+}
+
+pub fn parse(bytes: &[u8]) -> Option<Checkpoint> {
+    let config = header(bytes)?;
+    let layout = layout(config)?;
+    let expected = layout.count.checked_mul(4)?.checked_add(28)?;
+    if bytes.len() != expected || bytes.len() < 28 { return None; }
+    let mut weights = Vec::new();
+    weights.try_reserve_exact(layout.count).ok()?;
+    let mut remaining = bytes.split_at(28).1;
+    while remaining.len() >= 4 {
+        let (chunk, tail) = remaining.split_first_chunk::<4>()?;
+        let value = f32::from_le_bytes(*chunk);
+        if !value.is_finite() { return None; }
+        weights.push(value);
+        remaining = tail;
+    }
+    Some(Checkpoint { config, layout, weights })
+}

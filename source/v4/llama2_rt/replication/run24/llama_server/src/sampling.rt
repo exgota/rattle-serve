@@ -1,0 +1,135 @@
+use llama2_kernels::{number, rounded, scalar, softmax};
+
+fn random(state: &mut u64) -> f32 {
+    let mut value = *state;
+    value ^= value >> 12;
+    value ^= value << 25;
+    value ^= value >> 27;
+    *state = value;
+    let bits = value.wrapping_mul(0x2545f4914f6cdd1d) >> 40;
+    scalar(rounded(bits as usize) / number(16777216.0))
+}
+
+fn sample_all(values: &[f32], coin: f32) -> Option<usize> {
+    let mut cumulative = number(0.0);
+    for index in 0..values.len() {
+        cumulative += number(values[index]);
+        if coin < scalar(cumulative) { return Some(index); }
+    }
+    values.len().checked_sub(1)
+}
+
+fn nucleus(values: &[f32], top_p: f32, coin: f32) -> Option<usize> {
+    let cutoff = scalar((number(1.0) - number(top_p)) / rounded(values.len().checked_sub(1)?));
+    let mut candidates = Vec::new();
+    for index in 0..values.len() {
+        if values[index] >= cutoff {
+            candidates.push((!values[index].to_bits(), index));
+        }
+    }
+    candidates.sort_unstable();
+    if candidates.is_empty() { return llama2_model::argmax(values); }
+    let mut total = number(0.0);
+    let mut last = 0;
+    for &(_, index) in &candidates {
+        total += number(*values.get(index)?);
+        last = index;
+        if scalar(total) > top_p { break; }
+    }
+    let target = scalar(number(coin) * total);
+    let mut cumulative = number(0.0);
+    for &(_, index) in &candidates {
+        cumulative += number(*values.get(index)?);
+        if target < scalar(cumulative) || index == last { return Some(index); }
+    }
+    Some(last)
+}
+
+use json_grammar::Transfer;
+
+pub fn choose(logits:&mut [f32],temperature:f32,top_p:f32,seed:&mut u64,
+              decoder:&mut Option<json_grammar::Decoder>,table:&llama2_bpe::Vocabulary<'_>,
+              index:Option<&json_grammar::VocabIndex>,config:&llama2_gguf::ModelConfig,remaining:usize)->Option<(usize,bool,Transfer)> {
+    let mut restart=false;
+    if let Some(machine)=decoder.as_mut() {
+        if machine.automatic {
+            // Greedy sampling does not mutate the logits. For a stochastic
+            // draw keep the originals until a standalone tag is ruled out.
+            let mut trial=*seed;
+            let first=if temperature==0.0 { llama2_model::argmax(logits)? } else {
+                let mut scores=Vec::new();
+                scores.extend_from_slice(logits);
+                sample(&mut scores,temperature,top_p,&mut trial)?
+            };
+            if first>0xffffffff { return None; }
+            let token=first as u32;
+            if llama2_gguf::end_token(config,token) {
+                *seed=trial;
+                return Some((first,false,Transfer::Text(0)));
+            }
+            let marker:&[u8]=match config.architecture {
+                llama2_gguf::Architecture::Llama=>b"<|python_tag|>",
+                _=>b"<tool_call>",
+            };
+            let piece=table.token_bytes(token)?;
+            if table.tool_marker==Some(token) || piece==marker {
+                // Replace an entire tag with the first constrained token
+                // on these logits. No extra forward pass or seed advance.
+                if !machine.can_start(remaining)? {
+                    return Some((first,false,Transfer::Length(piece.len())));
+                }
+                machine.automatic=false;
+                restart=true;
+            } else {
+                let (transfer,accepted)=machine.scan(piece,marker,remaining)?;
+                *seed=trial;
+                return Some((first,accepted,transfer));
+            }
+        }
+    }
+    if let Some(machine)=decoder.as_mut() {
+        let id=if temperature==0.0 {
+            if let Some(vocab_index)=index {
+                machine.choose_greedy(table,config,vocab_index,logits,remaining)?
+            } else {
+                machine.mask(table,config,logits,remaining)?;
+                let pick=sample(logits,temperature,top_p,seed)?;
+                if !logits.get(pick)?.is_finite() { return None; }
+                pick
+            }
+        } else {
+            if let Some(vocab_index)=index {
+                machine.mask_indexed(table,config,vocab_index,logits,remaining)?;
+            } else {
+                machine.mask(table,config,logits,remaining)?;
+            }
+            let mut pick=sample(logits,temperature,top_p,seed)?;
+            // The original full sampler falls back to the last vocabulary id
+            // on rounding shortfall. Choose the last positive mass instead.
+            if temperature>0.0 && top_p>=1.0 && *logits.get(pick)?==0.0 {
+                for i in 0..logits.len() { if logits[i]>0.0 { pick=i; } }
+            }
+            let selected=*logits.get(pick)?;
+            if !selected.is_finite() || (temperature>0.0 && selected<=0.0) { return None; }
+            pick
+        };
+        let transfer=if restart {
+            let length=table.token_text(id)?.len();
+            Transfer::Start(length,0,length)
+        } else { Transfer::Text(0) };
+        return Some((id,machine.advance(table,config,id,remaining)?,transfer));
+    }
+    let id=sample(logits,temperature,top_p,seed)?;
+    Some((id,false,Transfer::Text(0)))
+}
+
+pub fn sample(logits: &mut [f32], temperature: f32, top_p: f32, state: &mut u64) -> Option<usize> {
+    if temperature == 0.0 { return llama2_model::argmax(logits); }
+    for index in 0..logits.len() {
+        logits[index] = scalar(number(logits[index]) / number(temperature));
+    }
+    softmax(logits);
+    let coin = random(state);
+    if top_p <= 0.0 || top_p >= 1.0 { return sample_all(logits, coin); }
+    nucleus(logits, top_p, coin)
+}

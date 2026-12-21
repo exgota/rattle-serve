@@ -1,0 +1,609 @@
+-- Formally verified proof for attn_zmm::pv_triple_128 (AVX-512 512-bit ZMM P*V).
+from RattleGenerated.Prelude use ThisTarget
+mod Pv {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, passed, shared_slice, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, lane, r9, r10, r11, r8, rax, rdi, rdx, size32
+use Rattle.attn_zmm.crate.assembly as assembly
+from Rattle.attn_zmm.specs use
+    fma32, pv_step, pv_run, pv_out, pv_loop, pv_lo, pv_hi, pv_done
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt, mod-lt, mod-mod
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub first_word : (x : ℕ) → lane size32 0 x ≡ x % 4294967296
+first_word x = lane-first size32 0 x omega
+
+mod _ (to v_tile scores : List ℕ) where
+  abbrev pub wanted : ℕ → ℕ
+  wanted = pv_out to v_tile scores
+
+  abbrev pub arguments : List Argument
+  arguments = [ unique_slice (unsigned size32) to, shared_slice (unsigned size32) v_tile,
+      shared_slice (unsigned size32) scores ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated (length to) wanted, tt)
+
+  record FpAcc (fp : ℕ → ℕ → ℕ → ℕ) (s : Registers) : Type 0 where
+    v0_0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 0) ≡ fp 0 0 k
+    v0_1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 1) ≡ fp 0 1 k
+    v0_2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 2) ≡ fp 0 2 k
+    v0_3 : (k : ℕ) → k < 16 → lane size32 k (s.vector 3) ≡ fp 0 3 k
+    v0_4 : (k : ℕ) → k < 16 → lane size32 k (s.vector 4) ≡ fp 0 4 k
+    v0_5 : (k : ℕ) → k < 16 → lane size32 k (s.vector 5) ≡ fp 0 5 k
+    v0_6 : (k : ℕ) → k < 16 → lane size32 k (s.vector 6) ≡ fp 0 6 k
+    v0_7 : (k : ℕ) → k < 16 → lane size32 k (s.vector 7) ≡ fp 0 7 k
+    v1_0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 8) ≡ fp 1 0 k
+    v1_1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 9) ≡ fp 1 1 k
+    v1_2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 10) ≡ fp 1 2 k
+    v1_3 : (k : ℕ) → k < 16 → lane size32 k (s.vector 11) ≡ fp 1 3 k
+    v1_4 : (k : ℕ) → k < 16 → lane size32 k (s.vector 12) ≡ fp 1 4 k
+    v1_5 : (k : ℕ) → k < 16 → lane size32 k (s.vector 13) ≡ fp 1 5 k
+    v1_6 : (k : ℕ) → k < 16 → lane size32 k (s.vector 14) ≡ fp 1 6 k
+    v1_7 : (k : ℕ) → k < 16 → lane size32 k (s.vector 15) ≡ fp 1 7 k
+    v2_0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 16) ≡ fp 2 0 k
+    v2_1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 17) ≡ fp 2 1 k
+    v2_2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 18) ≡ fp 2 2 k
+    v2_3 : (k : ℕ) → k < 16 → lane size32 k (s.vector 19) ≡ fp 2 3 k
+    v2_4 : (k : ℕ) → k < 16 → lane size32 k (s.vector 20) ≡ fp 2 4 k
+    v2_5 : (k : ℕ) → k < 16 → lane size32 k (s.vector 21) ≡ fp 2 5 k
+    v2_6 : (k : ℕ) → k < 16 → lane size32 k (s.vector 22) ≡ fp 2 6 k
+    v2_7 : (k : ℕ) → k < 16 → lane size32 k (s.vector 23) ≡ fp 2 7 k
+
+  record FpMid (t : ℕ) (s : Registers) : Type 0 where
+    v0_0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 0) ≡ pv_run to v_tile scores (suc t) 0 0 k
+    v0_1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 1) ≡ pv_run to v_tile scores (suc t) 0 1 k
+    v0_2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 2) ≡ pv_run to v_tile scores (suc t) 0 2 k
+    v0_3 : (k : ℕ) → k < 16 → lane size32 k (s.vector 3) ≡ pv_run to v_tile scores (suc t) 0 3 k
+    v0_4 : (k : ℕ) → k < 16 → lane size32 k (s.vector 4) ≡ pv_run to v_tile scores t 0 4 k
+    v0_5 : (k : ℕ) → k < 16 → lane size32 k (s.vector 5) ≡ pv_run to v_tile scores t 0 5 k
+    v0_6 : (k : ℕ) → k < 16 → lane size32 k (s.vector 6) ≡ pv_run to v_tile scores t 0 6 k
+    v0_7 : (k : ℕ) → k < 16 → lane size32 k (s.vector 7) ≡ pv_run to v_tile scores t 0 7 k
+    v1_0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 8) ≡ pv_run to v_tile scores (suc t) 1 0 k
+    v1_1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 9) ≡ pv_run to v_tile scores (suc t) 1 1 k
+    v1_2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 10) ≡ pv_run to v_tile scores (suc t) 1 2 k
+    v1_3 : (k : ℕ) → k < 16 → lane size32 k (s.vector 11) ≡ pv_run to v_tile scores (suc t) 1 3 k
+    v1_4 : (k : ℕ) → k < 16 → lane size32 k (s.vector 12) ≡ pv_run to v_tile scores t 1 4 k
+    v1_5 : (k : ℕ) → k < 16 → lane size32 k (s.vector 13) ≡ pv_run to v_tile scores t 1 5 k
+    v1_6 : (k : ℕ) → k < 16 → lane size32 k (s.vector 14) ≡ pv_run to v_tile scores t 1 6 k
+    v1_7 : (k : ℕ) → k < 16 → lane size32 k (s.vector 15) ≡ pv_run to v_tile scores t 1 7 k
+    v2_0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 16) ≡ pv_run to v_tile scores (suc t) 2 0 k
+    v2_1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 17) ≡ pv_run to v_tile scores (suc t) 2 1 k
+    v2_2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 18) ≡ pv_run to v_tile scores (suc t) 2 2 k
+    v2_3 : (k : ℕ) → k < 16 → lane size32 k (s.vector 19) ≡ pv_run to v_tile scores (suc t) 2 3 k
+    v2_4 : (k : ℕ) → k < 16 → lane size32 k (s.vector 20) ≡ pv_run to v_tile scores t 2 4 k
+    v2_5 : (k : ℕ) → k < 16 → lane size32 k (s.vector 21) ≡ pv_run to v_tile scores t 2 5 k
+    v2_6 : (k : ℕ) → k < 16 → lane size32 k (s.vector 22) ≡ pv_run to v_tile scores t 2 6 k
+    v2_7 : (k : ℕ) → k < 16 → lane size32 k (s.vector 23) ≡ pv_run to v_tile scores t 2 7 k
+
+  record Progress (entry : Entry) (t : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general r8 ≡ entry.general r8)
+        × (s.general r9 ≡ length scores)
+        × (s.general r10 ≡ t * 3)
+        × (s.general r11 ≡ t * 128)
+        × t ≤ length scores / 3
+    has_to : (j : ℕ) → c 0 j ≡ get_or to j 0
+    has_v : (j : ℕ) → c 1 j ≡ get_or v_tile j 0
+    has_scores : (j : ℕ) → c 2 j ≡ get_or scores j 0
+    fp : FpAcc (pv_run to v_tile scores t) s
+
+  record ProgressMid (entry : Entry) (t : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general r8 ≡ entry.general r8)
+        × (s.general r9 ≡ length scores)
+        × (s.general r10 ≡ t * 3)
+        × (s.general r11 ≡ t * 128)
+        × t ≤ length scores / 3
+    has_to : (j : ℕ) → c 0 j ≡ get_or to j 0
+    has_v : (j : ℕ) → c 1 j ≡ get_or v_tile j 0
+    has_scores : (j : ℕ) → c 2 j ≡ get_or scores j 0
+    s0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 24) ≡ get_or scores (t * 3 + 0) 0
+    s1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 25) ≡ get_or scores (t * 3 + 1) 0
+    s2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 26) ≡ get_or scores (t * 3 + 2) 0
+    fp : FpMid t s
+
+  mod _ (valid : AreValid arguments) (entry : Entry)
+      (bounds : ((length to ≡ 384) × (3 * length v_tile ≡ 128 * length scores) × (length scores % 3 ≡ 0))
+        × entry.general rdi + 4 * length to < 2 ^ 64
+        × entry.general rdx + 4 * length v_tile < 2 ^ 64
+        × entry.general r8 + 4 * length scores < 2 ^ 64) where
+    abbrev this : Job
+    this = job (assembly.pv_triple_128-body {𝓁}).code call none entry
+
+    by_done : (s : Registers) (c : Contents)
+        → Progress entry (length scores / 3) s c
+        → From this pv_done s c
+    by_done s c now =
+        let registers = now.registers in
+        let done_fill : IsFilled 0 (λ j. get_or to j 0) wanted (c 0) =
+            record {
+              below = λ j is_lt. absurd (omega is_lt);
+              above = λ j _. now.has_to j;
+            } in
+        run (
+          within 0 0 omega (
+          within 0 16 omega (
+          within 0 32 omega (
+          within 0 48 omega (
+          within 0 64 omega (
+          within 0 80 omega (
+          within 0 96 omega (
+          within 0 112 omega (
+          within 0 128 omega (
+          within 0 144 omega (
+          within 0 160 omega (
+          within 0 176 omega (
+          within 0 192 omega (
+          within 0 208 omega (
+          within 0 224 omega (
+          within 0 240 omega (
+          within 0 256 omega (
+          within 0 272 omega (
+          within 0 288 omega (
+          within 0 304 omega (
+          within 0 320 omega (
+          within 0 336 omega (
+          within 0 352 omega (
+          within 0 368 omega (
+            let fin_filled : IsFilled 384 (λ j. get_or to j 0) wanted _ =
+                (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills (fills done_fill (λ k is_in_k.
+                let q1 : (0 + k) / 128 ≡ 0 = omega in
+                let c1 : (0 + k) % 128 / 16 ≡ 0 = omega in
+                let r1 : (0 + k) % 16 ≡ k = omega in
+                now.fp.v0_0 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((0 + 16) + k) / 128 ≡ 0 = omega in
+                let c1 : ((0 + 16) + k) % 128 / 16 ≡ 1 = omega in
+                let r1 : ((0 + 16) + k) % 16 ≡ k = omega in
+                now.fp.v0_1 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((0 + 16) + 16) + k) / 128 ≡ 0 = omega in
+                let c1 : (((0 + 16) + 16) + k) % 128 / 16 ≡ 2 = omega in
+                let r1 : (((0 + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v0_2 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((0 + 16) + 16) + 16) + k) / 128 ≡ 0 = omega in
+                let c1 : ((((0 + 16) + 16) + 16) + k) % 128 / 16 ≡ 3 = omega in
+                let r1 : ((((0 + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v0_3 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((0 + 16) + 16) + 16) + 16) + k) / 128 ≡ 0 = omega in
+                let c1 : (((((0 + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 4 = omega in
+                let r1 : (((((0 + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v0_4 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((0 + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 0 = omega in
+                let c1 : ((((((0 + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 5 = omega in
+                let r1 : ((((((0 + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v0_5 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 0 = omega in
+                let c1 : (((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 6 = omega in
+                let r1 : (((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v0_6 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 0 = omega in
+                let c1 : ((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 7 = omega in
+                let r1 : ((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v0_7 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 1 = omega in
+                let c1 : (((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 0 = omega in
+                let r1 : (((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v1_0 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 1 = omega in
+                let c1 : ((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 1 = omega in
+                let r1 : ((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v1_1 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 1 = omega in
+                let c1 : (((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 2 = omega in
+                let r1 : (((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v1_2 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 1 = omega in
+                let c1 : ((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 3 = omega in
+                let r1 : ((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v1_3 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 1 = omega in
+                let c1 : (((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 4 = omega in
+                let r1 : (((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v1_4 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 1 = omega in
+                let c1 : ((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 5 = omega in
+                let r1 : ((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v1_5 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 1 = omega in
+                let c1 : (((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 6 = omega in
+                let r1 : (((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v1_6 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 1 = omega in
+                let c1 : ((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 7 = omega in
+                let r1 : ((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v1_7 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 2 = omega in
+                let c1 : (((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 0 = omega in
+                let r1 : (((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v2_0 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 2 = omega in
+                let c1 : ((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 1 = omega in
+                let r1 : ((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v2_1 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 2 = omega in
+                let c1 : (((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 2 = omega in
+                let r1 : (((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v2_2 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 2 = omega in
+                let c1 : ((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 3 = omega in
+                let r1 : ((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v2_3 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 2 = omega in
+                let c1 : (((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 4 = omega in
+                let r1 : (((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v2_4 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 2 = omega in
+                let c1 : ((((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 5 = omega in
+                let r1 : ((((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v2_5 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : (((((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 2 = omega in
+                let c1 : (((((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 6 = omega in
+                let r1 : (((((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v2_6 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) (λ k is_in_k.
+                let q1 : ((((((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) / 128 ≡ 2 = omega in
+                let c1 : ((((((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 128 / 16 ≡ 7 = omega in
+                let r1 : ((((((((((((((((((((((((0 + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + 16) + k) % 16 ≡ k = omega in
+                now.fp.v2_7 k is_in_k ∙ sym (grind_qf only (q1, c1, r1)))) in
+            (now.kept, tt,
+              (λ j is_in. fin_filled.below j (omega is_in) ∙ sym (get_or-tabulated _ wanted j is_in),
+              tt)))))))))))))))))))))))))))
+
+    by_hi : (t : ℕ) (s : Registers) (c : Contents)
+        → t < length scores / 3
+        → ProgressMid entry t s c
+        → ((s' : Registers) (c' : Contents) → Progress entry (suc t) s' c' → From this pv_loop s' c')
+        → From this pv_hi s c
+    unfolding pv_run pv_step fma32
+    by_hi t s c fits now onward =
+        let registers = now.registers in
+        run (
+          within 1 (t * 128 + 64) omega (
+          within 1 (t * 128 + 80) omega (
+          within 1 (t * 128 + 96) omega (
+          within 1 (t * 128 + 112) omega (
+            onward _ _ (record {
+              kept = now.kept;
+              registers = omega;
+              has_to = now.has_to;
+              has_v = now.has_v;
+              has_scores = now.has_scores;
+              fp = record {
+                v0_0 = now.fp.v0_0;
+                v0_1 = now.fp.v0_1;
+                v0_2 = now.fp.v0_2;
+                v0_3 = now.fp.v0_3;
+                v0_4 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 64 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 4 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 64 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v0_4 k is_in, now.s0 k is_in, vv) refl);
+                v0_5 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 80 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 5 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 80 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v0_5 k is_in, now.s0 k is_in, vv) refl);
+                v0_6 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 96 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 6 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 96 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v0_6 k is_in, now.s0 k is_in, vv) refl);
+                v0_7 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 112 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 7 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 112 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v0_7 k is_in, now.s0 k is_in, vv) refl);
+                v1_0 = now.fp.v1_0;
+                v1_1 = now.fp.v1_1;
+                v1_2 = now.fp.v1_2;
+                v1_3 = now.fp.v1_3;
+                v1_4 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 64 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 4 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 64 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v1_4 k is_in, now.s1 k is_in, vv) refl);
+                v1_5 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 80 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 5 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 80 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v1_5 k is_in, now.s1 k is_in, vv) refl);
+                v1_6 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 96 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 6 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 96 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v1_6 k is_in, now.s1 k is_in, vv) refl);
+                v1_7 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 112 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 7 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 112 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v1_7 k is_in, now.s1 k is_in, vv) refl);
+                v2_0 = now.fp.v2_0;
+                v2_1 = now.fp.v2_1;
+                v2_2 = now.fp.v2_2;
+                v2_3 = now.fp.v2_3;
+                v2_4 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 64 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 4 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 64 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v2_4 k is_in, now.s2 k is_in, vv) refl);
+                v2_5 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 80 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 5 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 80 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v2_5 k is_in, now.s2 k is_in, vv) refl);
+                v2_6 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 96 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 6 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 96 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v2_6 k is_in, now.s2 k is_in, vv) refl);
+                v2_7 = λ k is_in.
+                    let vv : get_or v_tile (t * 128 + 112 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 7 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 112 + k) omega) in
+                    simp (lane-joined, now.has_v)
+                      (simp (now.fp.v2_7 k is_in, now.s2 k is_in, vv) refl);
+              };
+            }))))))
+
+    by_lo : (t : ℕ) (s : Registers) (c : Contents)
+        → t < length scores / 3
+        → Progress entry t s c
+        → ((k : ℕ) → k < 16 → lane size32 k (s.vector 24) ≡ get_or scores (t * 3 + 0) 0)
+        → ((k : ℕ) → k < 16 → lane size32 k (s.vector 25) ≡ get_or scores (t * 3 + 1) 0)
+        → ((k : ℕ) → k < 16 → lane size32 k (s.vector 26) ≡ get_or scores (t * 3 + 2) 0)
+        → ((s' : Registers) (c' : Contents) → Progress entry (suc t) s' c' → From this pv_loop s' c')
+        → From this pv_lo s c
+    unfolding pv_run pv_step fma32
+    by_lo t s c fits now hs0 hs1 hs2 onward =
+        let registers = now.registers in
+        run (
+          within 1 (t * 128 + 0) omega (
+          within 1 (t * 128 + 16) omega (
+          within 1 (t * 128 + 32) omega (
+          within 1 (t * 128 + 48) omega (
+            by_hi t _ _ fits
+              (record {
+                kept = now.kept;
+                registers = now.registers;
+                has_to = now.has_to;
+                has_v = now.has_v;
+                has_scores = now.has_scores;
+                s0 = hs0;
+                s1 = hs1;
+                s2 = hs2;
+                fp = record {
+                  v0_0 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 0 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 0 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 0 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v0_0 k is_in, hs0 k is_in, vv) refl);
+                  v0_1 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 16 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 1 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 16 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v0_1 k is_in, hs0 k is_in, vv) refl);
+                  v0_2 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 32 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 2 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 32 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v0_2 k is_in, hs0 k is_in, vv) refl);
+                  v0_3 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 48 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 3 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 48 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v0_3 k is_in, hs0 k is_in, vv) refl);
+                  v0_4 = now.fp.v0_4;
+                  v0_5 = now.fp.v0_5;
+                  v0_6 = now.fp.v0_6;
+                  v0_7 = now.fp.v0_7;
+                  v1_0 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 0 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 0 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 0 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v1_0 k is_in, hs1 k is_in, vv) refl);
+                  v1_1 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 16 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 1 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 16 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v1_1 k is_in, hs1 k is_in, vv) refl);
+                  v1_2 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 32 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 2 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 32 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v1_2 k is_in, hs1 k is_in, vv) refl);
+                  v1_3 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 48 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 3 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 48 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v1_3 k is_in, hs1 k is_in, vv) refl);
+                  v1_4 = now.fp.v1_4;
+                  v1_5 = now.fp.v1_5;
+                  v1_6 = now.fp.v1_6;
+                  v1_7 = now.fp.v1_7;
+                  v2_0 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 0 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 0 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 0 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v2_0 k is_in, hs2 k is_in, vv) refl);
+                  v2_1 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 16 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 1 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 16 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v2_1 k is_in, hs2 k is_in, vv) refl);
+                  v2_2 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 32 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 2 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 32 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v2_2 k is_in, hs2 k is_in, vv) refl);
+                  v2_3 = λ k is_in.
+                      let vv : get_or v_tile (t * 128 + 48 + k) 0 % 4294967296 ≡ get_or v_tile (t * 128 + 3 * 16 + k) 0 = grind_qf only (valid.1.0.1 (t * 128 + 48 + k) omega) in
+                      simp (lane-joined, now.has_v)
+                        (simp (now.fp.v2_3 k is_in, hs2 k is_in, vv) refl);
+                  v2_4 = now.fp.v2_4;
+                  v2_5 = now.fp.v2_5;
+                  v2_6 = now.fp.v2_6;
+                  v2_7 = now.fp.v2_7;
+                };
+              })
+              onward)))))
+
+    by_loop : (left t : ℕ) (s : Registers) (c : Contents)
+        → length scores / 3 < t + left
+        → Progress entry t s c
+        → From this pv_loop s c
+    by_loop zero t s c is_enough now = absurd (omega now.registers)
+    by_loop (suc left) t s c is_enough now =
+        let registers = now.registers in
+        run
+          (λ is_done.
+              let eqT : t ≡ length scores / 3 = grind_qf in
+              by_done _ c (record {
+                kept = now.kept;
+                registers = omega;
+                has_to = now.has_to;
+                has_v = now.has_v;
+                has_scores = now.has_scores;
+                fp = record {
+                  v0_0 = λ k is_in. now.fp.v0_0 k is_in ∙ ap (λ n. pv_run to v_tile scores n 0 0 k) eqT;
+                  v0_1 = λ k is_in. now.fp.v0_1 k is_in ∙ ap (λ n. pv_run to v_tile scores n 0 1 k) eqT;
+                  v0_2 = λ k is_in. now.fp.v0_2 k is_in ∙ ap (λ n. pv_run to v_tile scores n 0 2 k) eqT;
+                  v0_3 = λ k is_in. now.fp.v0_3 k is_in ∙ ap (λ n. pv_run to v_tile scores n 0 3 k) eqT;
+                  v0_4 = λ k is_in. now.fp.v0_4 k is_in ∙ ap (λ n. pv_run to v_tile scores n 0 4 k) eqT;
+                  v0_5 = λ k is_in. now.fp.v0_5 k is_in ∙ ap (λ n. pv_run to v_tile scores n 0 5 k) eqT;
+                  v0_6 = λ k is_in. now.fp.v0_6 k is_in ∙ ap (λ n. pv_run to v_tile scores n 0 6 k) eqT;
+                  v0_7 = λ k is_in. now.fp.v0_7 k is_in ∙ ap (λ n. pv_run to v_tile scores n 0 7 k) eqT;
+                  v1_0 = λ k is_in. now.fp.v1_0 k is_in ∙ ap (λ n. pv_run to v_tile scores n 1 0 k) eqT;
+                  v1_1 = λ k is_in. now.fp.v1_1 k is_in ∙ ap (λ n. pv_run to v_tile scores n 1 1 k) eqT;
+                  v1_2 = λ k is_in. now.fp.v1_2 k is_in ∙ ap (λ n. pv_run to v_tile scores n 1 2 k) eqT;
+                  v1_3 = λ k is_in. now.fp.v1_3 k is_in ∙ ap (λ n. pv_run to v_tile scores n 1 3 k) eqT;
+                  v1_4 = λ k is_in. now.fp.v1_4 k is_in ∙ ap (λ n. pv_run to v_tile scores n 1 4 k) eqT;
+                  v1_5 = λ k is_in. now.fp.v1_5 k is_in ∙ ap (λ n. pv_run to v_tile scores n 1 5 k) eqT;
+                  v1_6 = λ k is_in. now.fp.v1_6 k is_in ∙ ap (λ n. pv_run to v_tile scores n 1 6 k) eqT;
+                  v1_7 = λ k is_in. now.fp.v1_7 k is_in ∙ ap (λ n. pv_run to v_tile scores n 1 7 k) eqT;
+                  v2_0 = λ k is_in. now.fp.v2_0 k is_in ∙ ap (λ n. pv_run to v_tile scores n 2 0 k) eqT;
+                  v2_1 = λ k is_in. now.fp.v2_1 k is_in ∙ ap (λ n. pv_run to v_tile scores n 2 1 k) eqT;
+                  v2_2 = λ k is_in. now.fp.v2_2 k is_in ∙ ap (λ n. pv_run to v_tile scores n 2 2 k) eqT;
+                  v2_3 = λ k is_in. now.fp.v2_3 k is_in ∙ ap (λ n. pv_run to v_tile scores n 2 3 k) eqT;
+                  v2_4 = λ k is_in. now.fp.v2_4 k is_in ∙ ap (λ n. pv_run to v_tile scores n 2 4 k) eqT;
+                  v2_5 = λ k is_in. now.fp.v2_5 k is_in ∙ ap (λ n. pv_run to v_tile scores n 2 5 k) eqT;
+                  v2_6 = λ k is_in. now.fp.v2_6 k is_in ∙ ap (λ n. pv_run to v_tile scores n 2 6 k) eqT;
+                  v2_7 = λ k is_in. now.fp.v2_7 k is_in ∙ ap (λ n. pv_run to v_tile scores n 2 7 k) eqT;
+                };
+              }),
+            λ has_more.
+              let fits : t < length scores / 3 = grind_qf in
+              within 2 (t * 3 + 0) omega (
+              within 2 (t * 3 + 1) omega (
+              within 2 (t * 3 + 2) omega (
+                by_lo t _ _ fits
+                  (record {
+                    kept = now.kept;
+                    registers = now.registers;
+                    has_to = now.has_to;
+                    has_v = now.has_v;
+                    has_scores = now.has_scores;
+                    fp = record {
+                      v0_0 = now.fp.v0_0;
+                      v0_1 = now.fp.v0_1;
+                      v0_2 = now.fp.v0_2;
+                      v0_3 = now.fp.v0_3;
+                      v0_4 = now.fp.v0_4;
+                      v0_5 = now.fp.v0_5;
+                      v0_6 = now.fp.v0_6;
+                      v0_7 = now.fp.v0_7;
+                      v1_0 = now.fp.v1_0;
+                      v1_1 = now.fp.v1_1;
+                      v1_2 = now.fp.v1_2;
+                      v1_3 = now.fp.v1_3;
+                      v1_4 = now.fp.v1_4;
+                      v1_5 = now.fp.v1_5;
+                      v1_6 = now.fp.v1_6;
+                      v1_7 = now.fp.v1_7;
+                      v2_0 = now.fp.v2_0;
+                      v2_1 = now.fp.v2_1;
+                      v2_2 = now.fp.v2_2;
+                      v2_3 = now.fp.v2_3;
+                      v2_4 = now.fp.v2_4;
+                      v2_5 = now.fp.v2_5;
+                      v2_6 = now.fp.v2_6;
+                      v2_7 = now.fp.v2_7;
+                    };
+                  })
+                  (λ k is_in. let x0 : (get_or scores (t * 3 + 0) 0 % 4294967296) % 4294967296 ≡ get_or scores (t * 3 + 0) 0 = grind_qf only (valid.1.1.0.1 (t * 3 + 0) omega) in simp (lane-joined, now.has_scores) (simp first_word x0))
+                  (λ k is_in. let x0 : (get_or scores (t * 3 + 1) 0 % 4294967296) % 4294967296 ≡ get_or scores (t * 3 + 1) 0 = grind_qf only (valid.1.1.0.1 (t * 3 + 1) omega) in simp (lane-joined, now.has_scores) (simp first_word x0))
+                  (λ k is_in. let x0 : (get_or scores (t * 3 + 2) 0 % 4294967296) % 4294967296 ≡ get_or scores (t * 3 + 2) 0 = grind_qf only (valid.1.1.0.1 (t * 3 + 2) omega) in simp (lane-joined, now.has_scores) (simp first_word x0))
+                  (λ s' c' next. by_loop left (suc t) s' c' omega next)))))
+
+  pv_run_lt : AreValid arguments → length to ≡ 384 → (n q c k : ℕ) → q * 128 + c * 16 + k < 384 → pv_run to v_tile scores n q c k < 4294967296
+  unfolding pv_run pv_step fma32
+  pv_run_lt valid eq384 zero q c k is_in = valid.0.1 (q * 128 + c * 16 + k) omega
+  pv_run_lt valid eq384 (suc n) q c k is_in = let pos32 : 0 < 4294967296 = omega in mod-lt _ pos32
+
+  pub implements :
+      AreValid arguments
+      → (length to ≡ 384) × (3 * length v_tile ≡ 128 * length scores) × (length scores % 3 ≡ 0)
+      → Implements (assembly.pv_triple_128-body {𝓁}) arguments none
+          λ _ left. (i : ℕ) → i < length to → get_or left.0 i 0 ≡ wanted i
+  unfolding pv_run
+  implements valid same_length = record {
+    result = tt;
+    left = (tabulated (length to) wanted, tt);
+    is_valid =
+        (tt, ((length-tabulated _ _,
+          λ i is_in.
+              rw (get_or-tabulated _ wanted i is_in)
+                (pv_run_lt valid same_length.0 (length scores / 3) (i / 128) (i % 128 / 16) (i % 16) omega)), tt));
+    is_allowed = get_or-tabulated _ wanted;
+    is_only = λ _ others fit each.
+        let same = is_tabulated _ wanted others.0 fit.1.0.0 each in (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        within 0 0 omega (
+        within 0 16 omega (
+        within 0 32 omega (
+        within 0 48 omega (
+        within 0 64 omega (
+        within 0 80 omega (
+        within 0 96 omega (
+        within 0 112 omega (
+        within 0 128 omega (
+        within 0 144 omega (
+        within 0 160 omega (
+        within 0 176 omega (
+        within 0 192 omega (
+        within 0 208 omega (
+        within 0 224 omega (
+        within 0 240 omega (
+        within 0 256 omega (
+        within 0 272 omega (
+        within 0 288 omega (
+        within 0 304 omega (
+        within 0 320 omega (
+        within 0 336 omega (
+        within 0 352 omega (
+        within 0 368 omega (
+          by_loop valid entry omega (suc (length scores / 3)) 0 _ _ omega
+            (record {
+              kept = refl;
+              registers = omega;
+              has_to = λ _. refl;
+              has_v = λ _. refl;
+              has_scores = λ _. refl;
+              fp = record {
+                v0_0 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (0 + k) omega));
+                v0_1 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (16 + k) omega));
+                v0_2 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (32 + k) omega));
+                v0_3 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (48 + k) omega));
+                v0_4 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (64 + k) omega));
+                v0_5 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (80 + k) omega));
+                v0_6 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (96 + k) omega));
+                v0_7 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (112 + k) omega));
+                v1_0 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (128 + k) omega));
+                v1_1 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (144 + k) omega));
+                v1_2 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (160 + k) omega));
+                v1_3 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (176 + k) omega));
+                v1_4 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (192 + k) omega));
+                v1_5 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (208 + k) omega));
+                v1_6 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (224 + k) omega));
+                v1_7 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (240 + k) omega));
+                v2_0 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (256 + k) omega));
+                v2_1 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (272 + k) omega));
+                v2_2 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (288 + k) omega));
+                v2_3 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (304 + k) omega));
+                v2_4 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (320 + k) omega));
+                v2_5 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (336 + k) omega));
+                v2_6 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (352 + k) omega));
+                v2_7 = λ k is_in. simp lane-joined (grind_qf only (valid.0.1 (368 + k) omega));
+              };
+            })))))))))))))))))))))))));
+  }

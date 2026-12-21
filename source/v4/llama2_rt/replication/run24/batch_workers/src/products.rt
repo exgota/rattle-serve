@@ -1,0 +1,428 @@
+use llama2_quantized_format::Matrix;
+use qwen_weights::Matrix as Weights;
+use std::simd::{u32x16, f32x16, StdFloat};
+use crate::single::convert;
+
+pub fn five(mut output: &mut [f32], input: &Matrix, weights: &Weights, start: usize) -> Option<()> {
+    if output.len() % 80 != 0 || start % 80 != 0 || input.codes.len() % 160 != 0 { return None; }
+    if qwen_weights::uses_superblocks(weights.kind) {
+        return crate::superblocks::apply(output,input,weights,start,5);
+    }
+    if weights.kind == 3 {
+        // Mixed auxiliary projections use the same dequantization as standalone.
+        let width = input.codes.len() / 5;
+        let height = output.len() / 5;
+        let mut temp = Vec::new();
+        temp.try_resize(height, 0.0f32).ok()?;
+        for position in 0..5usize {
+            let at = position.checked_mul(width)?;
+            let end = at.checked_add(width)?;
+            let mut sub = Matrix { codes: Vec::new(), scales: Vec::new() };
+            sub.codes.extend_from_slice(input.codes.get(at..end)?);
+            sub.scales.extend_from_slice(input.scales.get(at / 32..end / 32)?);
+            crate::single::rows(&mut temp, &sub, weights, start / 5)?;
+            for lane in 0..height {
+                *output.get_mut(lane.checked_mul(5)?.checked_add(position)?)? = *temp.get(lane)?;
+            }
+        }
+        return Some(());
+    }
+    let groups = input.codes.len() / 160;
+    let narrow = weights.scales.len().checked_mul(4)? == weights.codes.len();
+    let stride = if narrow { 4usize } else { 8usize };
+    let bias_factor = if narrow { 8i32 } else { 128i32 };
+    let mut expanded = Vec::new();
+    if narrow { expanded.try_resize(groups.checked_mul(128)?, 0u32).ok()?; }
+    let mut activation = Vec::new();
+    let mut offsets = Vec::new();
+    let mut factors = Vec::new();
+    activation.try_reserve_exact(input.codes.len() / 4).ok()?;
+    for group in 0..groups {
+        for position in 0..5usize {
+            let index = position.checked_mul(groups)?.checked_add(group)?;
+            factors.push(*input.scales.get(index)?);
+            let mut bytes = input.codes.get(index.checked_mul(32)?..)?;
+            let mut correction = 0x4b400000u32;
+            for _ in 0..8usize {
+                let (chunk, tail) = bytes.split_first_chunk::<4>()?;
+                let sum = (chunk[0] as i32) + (chunk[1] as i32) + (chunk[2] as i32) + (chunk[3] as i32);
+                correction = correction.wrapping_sub(u32::from_le_bytes((sum * bias_factor).to_le_bytes()));
+                activation.push(u32::from_le_bytes([chunk[0].to_le_bytes()[0],chunk[1].to_le_bytes()[0],
+                    chunk[2].to_le_bytes()[0],chunk[3].to_le_bytes()[0]]));
+                bytes = tail;
+            }
+            offsets.push(correction);
+        }
+    }
+    let mut sums = Vec::new();
+    sums.try_resize(groups.checked_mul(80)?, 0u32).ok()?;
+    let mut scales = weights.scales.get((start / 5).checked_mul(groups)?..)?;
+    let mut codes = weights.codes.get((start / 5).checked_mul(groups)?.checked_mul(stride)?..)?;
+    while let Some((out, rest)) = output.split_first_chunk_mut::<80>() {
+        let (source, next) = codes.split_at_checked(groups.checked_mul(16)?.checked_mul(stride)?)?;
+        let panel = if narrow { crate::single::unpack(source, &mut expanded)?; expanded.as_slice() } else { source };
+        let (mut rates, more) = scales.split_at_checked(groups.checked_mul(16)?)?;
+        if sums.len().checked_mul(8)? != panel.len().checked_mul(5)? ||
+           sums.len() != activation.len().checked_mul(2)? || sums.len() % 80 != 0 { return None; }
+        panel_tiles_5::products(&mut sums, panel, &activation);
+        let mut result = [f32x16::splat(0.0); 5];
+        let mut partial = sums.as_slice();
+        let mut adjustments = offsets.as_slice();
+        let mut coefficients = factors.as_slice();
+        for _ in 0..groups {
+            let (words, tail) = partial.split_first_chunk::<80>()?;
+            let (block, later) = rates.split_first_chunk::<16>()?;
+            let (bias, after) = adjustments.split_first_chunk::<5>()?;
+            let (scale, remaining) = coefficients.split_first_chunk::<5>()?;
+            let weight = f32x16::from_array(*block);
+            for pos in 0..5usize {
+                let data = words.split_at(pos * 16).1.split_first_chunk::<16>()?.0;
+                let dot = convert(u32x16::from_array(*data), bias[pos]);
+                result[pos] = dot.mul_add(weight * f32x16::splat(scale[pos]), result[pos]);
+            }
+            coefficients = remaining;
+            adjustments = after;
+            partial = tail;
+            rates = later;
+        }
+        for pos in 0..5usize {
+            let values = result[pos].to_array();
+            for lane in 0..16usize { out[lane * 5 + pos] = values[lane]; }
+        }
+        output = rest;
+        codes = next;
+        scales = more;
+    }
+    Some(())
+}
+
+pub fn twenty_eight(output: &mut [f32], input: &Matrix, weights: &Weights, start: usize) -> Option<()> {
+    if output.len() % 448 != 0 || start % 448 != 0 || input.codes.len() % 896 != 0 { return None; }
+    if qwen_weights::uses_superblocks(weights.kind) {
+        return crate::superblocks::apply(output,input,weights,start,28);
+    }
+    if weights.kind == 3 {
+        // Mixed auxiliary projections use the same dequantization as standalone.
+        let width = input.codes.len() / 28;
+        let height = output.len() / 28;
+        let mut temp = Vec::new();
+        temp.try_resize(height, 0.0f32).ok()?;
+        for position in 0..28usize {
+            let at = position.checked_mul(width)?;
+            let end = at.checked_add(width)?;
+            let mut sub = Matrix { codes: Vec::new(), scales: Vec::new() };
+            sub.codes.extend_from_slice(input.codes.get(at..end)?);
+            sub.scales.extend_from_slice(input.scales.get(at / 32..end / 32)?);
+            crate::single::rows(&mut temp, &sub, weights, start / 28)?;
+            for lane in 0..height {
+                *output.get_mut(position.checked_mul(height)?.checked_add(lane)?)? = *temp.get(lane)?;
+            }
+        }
+        return Some(());
+    }
+    let groups = input.codes.len() / 896;
+    let narrow = weights.scales.len().checked_mul(4)? == weights.codes.len();
+    let stride = if narrow { 4usize } else { 8usize };
+    let bias_factor = if narrow { 8i32 } else { 128i32 };
+    let mut expanded = Vec::new();
+    if narrow { expanded.try_resize(groups.checked_mul(128)?, 0u32).ok()?; }
+    let mut activation = Vec::new();
+    let mut offsets = Vec::new();
+    let mut factors = Vec::new();
+    activation.try_reserve_exact(input.codes.len() / 4).ok()?;
+    for group in 0..groups {
+        for position in 0..28usize {
+            let index = position.checked_mul(groups)?.checked_add(group)?;
+            factors.push(*input.scales.get(index)?);
+            let mut bytes = input.codes.get(index.checked_mul(32)?..)?;
+            let mut correction = 0x4b400000u32;
+            for _ in 0..8usize {
+                let (chunk, tail) = bytes.split_first_chunk::<4>()?;
+                let sum = (chunk[0] as i32) + (chunk[1] as i32) + (chunk[2] as i32) + (chunk[3] as i32);
+                correction = correction.wrapping_sub(u32::from_le_bytes((sum * bias_factor).to_le_bytes()));
+                activation.push(u32::from_le_bytes([chunk[0].to_le_bytes()[0],chunk[1].to_le_bytes()[0],
+                    chunk[2].to_le_bytes()[0],chunk[3].to_le_bytes()[0]]));
+                bytes = tail;
+            }
+            offsets.push(correction);
+        }
+    }
+    let mut sums = Vec::new();
+    sums.try_resize(448 * 8, 0u32).ok()?;
+    let mut scales = weights.scales.get((start / 28).checked_mul(groups)?..)?;
+    let mut codes = weights.codes.get((start / 28).checked_mul(groups)?.checked_mul(stride)?..)?;
+    let height = output.len() / 28;
+    let mut row = 0usize;
+    while row < height {
+        let (source, next) = codes.split_at_checked(groups.checked_mul(16)?.checked_mul(stride)?)?;
+        let panel = if narrow { crate::single::unpack(source, &mut expanded)?; expanded.as_slice() } else { source };
+        let (rates, more) = scales.split_at_checked(groups.checked_mul(16)?)?;
+        let mut result = [f32x16::splat(0.0); 28];
+        let mut first = 0usize;
+        while first < groups {
+            let count = (groups - first).min(8);
+            let last = first.checked_add(count)?;
+            let tile = panel.get(first.checked_mul(128)?..last.checked_mul(128)?)?;
+            let block_rates = rates.get(first.checked_mul(16)?..last.checked_mul(16)?)?;
+            let destination = sums.get_mut(..count.checked_mul(448)?)?;
+            let base = first.checked_mul(28)?;
+            let end = last.checked_mul(28)?;
+            let input_words = activation.get(base.checked_mul(8)?..end.checked_mul(8)?)?;
+            if destination.len().checked_mul(8)? != tile.len().checked_mul(28)? ||
+               destination.len() != input_words.len().checked_mul(2)? || destination.len() % 448 != 0 { return None; }
+            panel_tiles_28::products(destination, tile, input_words);
+            let mut partial = sums.as_slice();
+            let mut adjustments = offsets.get(base..end)?;
+            let mut coefficients = factors.get(base..end)?;
+            let mut group_rates = block_rates;
+            for _ in 0..count {
+            let (words, tail) = partial.split_first_chunk::<448>()?;
+            let (block, later) = group_rates.split_first_chunk::<16>()?;
+            let (bias, after) = adjustments.split_first_chunk::<28>()?;
+            let (scale, remaining) = coefficients.split_first_chunk::<28>()?;
+            let weight = f32x16::from_array(*block);
+            for pos in 0..28usize {
+                let data = words.split_at(pos * 16).1.split_first_chunk::<16>()?.0;
+                let dot = convert(u32x16::from_array(*data), bias[pos]);
+                result[pos] = dot.mul_add(weight * f32x16::splat(scale[pos]), result[pos]);
+            }
+            coefficients = remaining;
+            adjustments = after;
+            partial = tail;
+            group_rates = later;
+            }
+            first = last;
+        }
+        for pos in 0..28usize {
+            let values = result[pos].to_array();
+            let start = pos.checked_mul(height)?.checked_add(row)?;
+            let (dest, _) = output.get_mut(start..)?.split_first_chunk_mut::<16>()?;
+            *dest = values;
+        }
+        row = row.checked_add(16)?;
+        codes = next;
+        scales = more;
+    }
+    Some(())
+}
+
+pub fn sixteen(output: &mut [f32], input: &Matrix, weights: &Weights, start: usize) -> Option<()> {
+    if output.len() % 256 != 0 || start % 256 != 0 || input.codes.len() % 512 != 0 { return None; }
+    if qwen_weights::uses_superblocks(weights.kind) {
+        return crate::superblocks::apply(output,input,weights,start,16);
+    }
+    if weights.kind == 3 {
+        // Mixed auxiliary projections use the same dequantization as standalone.
+        let width = input.codes.len() / 16;
+        let height = output.len() / 16;
+        let mut temp = Vec::new();
+        temp.try_resize(height, 0.0f32).ok()?;
+        for position in 0..16usize {
+            let at = position.checked_mul(width)?;
+            let end = at.checked_add(width)?;
+            let mut sub = Matrix { codes: Vec::new(), scales: Vec::new() };
+            sub.codes.extend_from_slice(input.codes.get(at..end)?);
+            sub.scales.extend_from_slice(input.scales.get(at / 32..end / 32)?);
+            crate::single::rows(&mut temp, &sub, weights, start / 16)?;
+            for lane in 0..height {
+                *output.get_mut(position.checked_mul(height)?.checked_add(lane)?)? = *temp.get(lane)?;
+            }
+        }
+        return Some(());
+    }
+    let groups = input.codes.len() / 512;
+    let narrow = weights.scales.len().checked_mul(4)? == weights.codes.len();
+    let stride = if narrow { 4usize } else { 8usize };
+    let bias_factor = if narrow { 8i32 } else { 128i32 };
+    let mut expanded = Vec::new();
+    if narrow { expanded.try_resize(groups.checked_mul(128)?, 0u32).ok()?; }
+    let mut activation = Vec::new();
+    let mut offsets = Vec::new();
+    let mut factors = Vec::new();
+    activation.try_reserve_exact(input.codes.len() / 4).ok()?;
+    for group in 0..groups {
+        for position in 0..16usize {
+            let index = position.checked_mul(groups)?.checked_add(group)?;
+            factors.push(*input.scales.get(index)?);
+            let mut bytes = input.codes.get(index.checked_mul(32)?..)?;
+            let mut correction = 0x4b400000u32;
+            for _ in 0..8usize {
+                let (chunk, tail) = bytes.split_first_chunk::<4>()?;
+                let sum = (chunk[0] as i32) + (chunk[1] as i32) + (chunk[2] as i32) + (chunk[3] as i32);
+                correction = correction.wrapping_sub(u32::from_le_bytes((sum * bias_factor).to_le_bytes()));
+                activation.push(u32::from_le_bytes([chunk[0].to_le_bytes()[0],chunk[1].to_le_bytes()[0],
+                    chunk[2].to_le_bytes()[0],chunk[3].to_le_bytes()[0]]));
+                bytes = tail;
+            }
+            offsets.push(correction);
+        }
+    }
+    let mut sums = Vec::new();
+    sums.try_resize(256 * 8, 0u32).ok()?;
+    let mut scales = weights.scales.get((start / 16).checked_mul(groups)?..)?;
+    let mut codes = weights.codes.get((start / 16).checked_mul(groups)?.checked_mul(stride)?..)?;
+    let height = output.len() / 16;
+    let mut row = 0usize;
+    while row < height {
+        let (source, next) = codes.split_at_checked(groups.checked_mul(16)?.checked_mul(stride)?)?;
+        let panel = if narrow { crate::single::unpack(source, &mut expanded)?; expanded.as_slice() } else { source };
+        let (rates, more) = scales.split_at_checked(groups.checked_mul(16)?)?;
+        let mut result = [f32x16::splat(0.0); 16];
+        let mut first = 0usize;
+        while first < groups {
+            let count = (groups - first).min(8);
+            let last = first.checked_add(count)?;
+            let tile = panel.get(first.checked_mul(128)?..last.checked_mul(128)?)?;
+            let block_rates = rates.get(first.checked_mul(16)?..last.checked_mul(16)?)?;
+            let destination = sums.get_mut(..count.checked_mul(256)?)?;
+            let base = first.checked_mul(16)?;
+            let end = last.checked_mul(16)?;
+            let input_words = activation.get(base.checked_mul(8)?..end.checked_mul(8)?)?;
+            if destination.len().checked_mul(8)? != tile.len().checked_mul(16)? ||
+               destination.len() != input_words.len().checked_mul(2)? || destination.len() % 256 != 0 { return None; }
+            panel_tiles_16::products(destination, tile, input_words);
+            let mut partial = sums.as_slice();
+            let mut adjustments = offsets.get(base..end)?;
+            let mut coefficients = factors.get(base..end)?;
+            let mut group_rates = block_rates;
+            for _ in 0..count {
+            let (words, tail) = partial.split_first_chunk::<256>()?;
+            let (block, later) = group_rates.split_first_chunk::<16>()?;
+            let (bias, after) = adjustments.split_first_chunk::<16>()?;
+            let (scale, remaining) = coefficients.split_first_chunk::<16>()?;
+            let weight = f32x16::from_array(*block);
+            for pos in 0..16usize {
+                let data = words.split_at(pos * 16).1.split_first_chunk::<16>()?.0;
+                let dot = convert(u32x16::from_array(*data), bias[pos]);
+                result[pos] = dot.mul_add(weight * f32x16::splat(scale[pos]), result[pos]);
+            }
+            coefficients = remaining;
+            adjustments = after;
+            partial = tail;
+            group_rates = later;
+            }
+            first = last;
+        }
+        for pos in 0..16usize {
+            let values = result[pos].to_array();
+            let start = pos.checked_mul(height)?.checked_add(row)?;
+            let (dest, _) = output.get_mut(start..)?.split_first_chunk_mut::<16>()?;
+            *dest = values;
+        }
+        row = row.checked_add(16)?;
+        codes = next;
+        scales = more;
+    }
+    Some(())
+}
+
+pub fn eight(output: &mut [f32], input: &Matrix, weights: &Weights, start: usize) -> Option<()> {
+    if output.len() % 128 != 0 || start % 128 != 0 || input.codes.len() % 256 != 0 { return None; }
+    if qwen_weights::uses_superblocks(weights.kind) {
+        return crate::superblocks::apply(output,input,weights,start,8);
+    }
+    if weights.kind == 3 {
+        // Mixed auxiliary projections use the same dequantization as standalone.
+        let width = input.codes.len() / 8;
+        let height = output.len() / 8;
+        let mut temp = Vec::new();
+        temp.try_resize(height, 0.0f32).ok()?;
+        for position in 0..8usize {
+            let at = position.checked_mul(width)?;
+            let end = at.checked_add(width)?;
+            let mut sub = Matrix { codes: Vec::new(), scales: Vec::new() };
+            sub.codes.extend_from_slice(input.codes.get(at..end)?);
+            sub.scales.extend_from_slice(input.scales.get(at / 32..end / 32)?);
+            crate::single::rows(&mut temp, &sub, weights, start / 8)?;
+            for lane in 0..height {
+                *output.get_mut(position.checked_mul(height)?.checked_add(lane)?)? = *temp.get(lane)?;
+            }
+        }
+        return Some(());
+    }
+    let groups = input.codes.len() / 256;
+    let narrow = weights.scales.len().checked_mul(4)? == weights.codes.len();
+    let stride = if narrow { 4usize } else { 8usize };
+    let bias_factor = if narrow { 8i32 } else { 128i32 };
+    let mut expanded = Vec::new();
+    if narrow { expanded.try_resize(groups.checked_mul(128)?, 0u32).ok()?; }
+    let mut activation = Vec::new();
+    let mut offsets = Vec::new();
+    let mut factors = Vec::new();
+    activation.try_reserve_exact(input.codes.len() / 4).ok()?;
+    for group in 0..groups {
+        for position in 0..8usize {
+            let index = position.checked_mul(groups)?.checked_add(group)?;
+            factors.push(*input.scales.get(index)?);
+            let mut bytes = input.codes.get(index.checked_mul(32)?..)?;
+            let mut correction = 0x4b400000u32;
+            for _ in 0..8usize {
+                let (chunk, tail) = bytes.split_first_chunk::<4>()?;
+                let sum = (chunk[0] as i32) + (chunk[1] as i32) + (chunk[2] as i32) + (chunk[3] as i32);
+                correction = correction.wrapping_sub(u32::from_le_bytes((sum * bias_factor).to_le_bytes()));
+                activation.push(u32::from_le_bytes([chunk[0].to_le_bytes()[0],chunk[1].to_le_bytes()[0],
+                    chunk[2].to_le_bytes()[0],chunk[3].to_le_bytes()[0]]));
+                bytes = tail;
+            }
+            offsets.push(correction);
+        }
+    }
+    let mut sums = Vec::new();
+    sums.try_resize(128 * 8, 0u32).ok()?;
+    let mut scales = weights.scales.get((start / 8).checked_mul(groups)?..)?;
+    let mut codes = weights.codes.get((start / 8).checked_mul(groups)?.checked_mul(stride)?..)?;
+    let height = output.len() / 8;
+    let mut row = 0usize;
+    while row < height {
+        let (source, next) = codes.split_at_checked(groups.checked_mul(16)?.checked_mul(stride)?)?;
+        let panel = if narrow { crate::single::unpack(source, &mut expanded)?; expanded.as_slice() } else { source };
+        let (rates, more) = scales.split_at_checked(groups.checked_mul(16)?)?;
+        let mut result = [f32x16::splat(0.0); 8];
+        let mut first = 0usize;
+        while first < groups {
+            let count = (groups - first).min(8);
+            let last = first.checked_add(count)?;
+            let tile = panel.get(first.checked_mul(128)?..last.checked_mul(128)?)?;
+            let block_rates = rates.get(first.checked_mul(16)?..last.checked_mul(16)?)?;
+            let destination = sums.get_mut(..count.checked_mul(128)?)?;
+            let base = first.checked_mul(8)?;
+            let end = last.checked_mul(8)?;
+            let input_words = activation.get(base.checked_mul(8)?..end.checked_mul(8)?)?;
+            if destination.len().checked_mul(8)? != tile.len().checked_mul(8)? ||
+               destination.len() != input_words.len().checked_mul(2)? || destination.len() % 128 != 0 { return None; }
+            panel_tiles_8::products(destination, tile, input_words);
+            let mut partial = sums.as_slice();
+            let mut adjustments = offsets.get(base..end)?;
+            let mut coefficients = factors.get(base..end)?;
+            let mut group_rates = block_rates;
+            for _ in 0..count {
+            let (words, tail) = partial.split_first_chunk::<128>()?;
+            let (block, later) = group_rates.split_first_chunk::<16>()?;
+            let (bias, after) = adjustments.split_first_chunk::<8>()?;
+            let (scale, remaining) = coefficients.split_first_chunk::<8>()?;
+            let weight = f32x16::from_array(*block);
+            for pos in 0..8usize {
+                let data = words.split_at(pos * 16).1.split_first_chunk::<16>()?.0;
+                let dot = convert(u32x16::from_array(*data), bias[pos]);
+                result[pos] = dot.mul_add(weight * f32x16::splat(scale[pos]), result[pos]);
+            }
+            coefficients = remaining;
+            adjustments = after;
+            partial = tail;
+            group_rates = later;
+            }
+            first = last;
+        }
+        for pos in 0..8usize {
+            let values = result[pos].to_array();
+            let start = pos.checked_mul(height)?.checked_add(row)?;
+            let (dest, _) = output.get_mut(start..)?.split_first_chunk_mut::<16>()?;
+            *dest = values;
+        }
+        row = row.checked_add(16)?;
+        codes = next;
+        scales = more;
+    }
+    Some(())
+}
+

@@ -1,0 +1,21 @@
+from Prim.Native.Nat use suc, ◌≤◌
+from RattleIntegers.Integer use ℤ, magnitude, pos, negsuc, negative, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from RattleFloats.Ieee use Float, of_int, binary32
+from RattleFloats.Proofs.Whole use int
+from RattleFloats.Value use HasVal
+from RattleFloats.Proofs.FloatOps use HasVal-of_HasValue
+from RattleSep.Proofs.Ieee.Exact use round_whole
+from std.Bool use true, false
+
+abbrev pub Represents : ℤ → Float → Type 0
+Represents z a = HasVal a (int z)
+
+pub exact : (z : ℤ) → magnitude z ≤ 524288 → Represents z (of_int binary32 z)
+exact (pos n) h = HasVal-of_HasValue _ false n 1 omega (round_whole binary32 false n omega)
+exact (negsuc n) h = HasVal-of_HasValue _ true (suc n) 1 omega (round_whole binary32 true (suc n) omega)
+
+pub interval : (z : ℤ) → (negative 524288 ≤ℤ z) × (z ≤ℤ pos 524288)
+    → Represents z (of_int binary32 z)
+interval (pos n) bounds = exact (pos n) (grind integers)
+interval (negsuc n) bounds = exact (negsuc n) (grind integers)

@@ -1,0 +1,131 @@
+use Prim.Native.Nat as Nat
+from Rattle.lemmas.specs.Prelude use
+    Float, ℕ, ℝ, ℝ_field, ℝ_archimedean, ℝ_complete, In, 𝟘, 𝟙, binary32, binary64,
+    rounded, whole, atom, follows, linear, of_≡, multiple, ≤±_cancel, ℝ_algebra, sqrt,
+    sqrt_nonneg, sqrt-mul-sqrt_of_nonneg, ◌+◌, ◌/◌, ◌-◌, ◌*◌, ◌≤◌, ◌≤±◌,
+    ◌≡◌, ◌≺◌, ◌&◌, ◌✕◌
+from Rattle.lemmas.specs.Floats use
+    IsFinite, real, huge, tiny, rounding_error, div_rounds, sqrt_rounds, add_rounds, cast_rounds
+from Rattle.lemmas.specs.Reals use bit, up_to, root_between
+use RattleIeee.Arithmetic as F
+from Rattle.transformer_math.specs.Squares use Good, wide_round, Sample, accumulate, sum, ideal
+
+abbrev pub mean : Float → Float → Float
+mean sum count = rounded binary32 (F.div binary64 sum count)
+
+abbrev pub adjusted : Float → Float → Float → Float
+adjusted sum count eps = F.add binary32 (mean sum count) eps
+
+mod _ where
+  unfolding follows
+  pub mean_error : (n : ℕ) → n Nat.≤ 8192
+      → (sum count : Float) (m : ℝ)
+      → IsFinite count → real count ≡ whole n → 𝟙 ≤ real count
+      → In 𝟘 huge m → Good n sum (whole n * m)
+      → IsFinite (mean sum count) ×
+        (real (mean sum count) - m ≤± whole 2 * bit 24 * m + bit 35 * m + bit 142)
+  mean_error n bound sum count m cf value positive range h =
+      let (k, inverse, division) = div_rounds binary64 sum count h.0 cf λ zero.
+            linear (positive & of_≡ zero) (reify atom) in
+      let count_bounds = up_to 8192 n bound in
+      let scaled : real sum * k - m ≤± (bit 24 + bit 37) * m + bit 145 =
+            ≤±_cancel (whole n) _ _ (linear (positive & of_≡ value) (reify atom))
+              (linear (h.2 & multiple (real sum) (of_≡ inverse)
+                & multiple (real sum * k) (of_≡ value)
+                & count_bounds.1 ✕ (count_bounds.0 ✕ range.0)) (reify atom)) in
+      let (finite, rounding) = wide_round division (whole 2 * m + bit 144)
+            (linear (range & scaled) (reify atom)) in
+      let (valid, cast) = rounding_error (cast_rounds binary32 (F.div binary64 sum count) finite)
+            ((𝟙 + whole 2 * bit 24) * m + bit 143)
+            (linear (range & scaled & rounding) (reify atom)) in
+      (valid, linear (range & scaled & rounding & cast) (reify atom))
+
+  pub add_epsilon : (a eps : Float) (m : ℝ)
+      → IsFinite eps → In (bit 24) 𝟙 (real eps) → In 𝟘 huge m
+      → IsFinite a × (real a - m ≤± whole 2 * bit 24 * m + bit 35 * m + bit 142)
+      → IsFinite (F.add binary32 a eps) ×
+        (real (F.add binary32 a eps) - (m + real eps) ≤± whole 4 * bit 24 * (m + real eps))
+  add_epsilon a eps m ef e range h =
+      let (finite, error) = rounding_error (add_rounds binary32 a eps h.0 ef)
+           ((𝟙 + whole 3 * bit 24) * (m + real eps)) (linear (e & range & h.1) (reify atom)) in
+      (finite, linear (e & range & h.1 & error) (reify atom))
+
+  pub denominator : (a : Float) (s : ℝ)
+      → In (bit 12) (whole (2 Nat.^ 61)) s
+      → IsFinite a × (real a - s * s ≤± whole 4 * bit 24 * (s * s))
+      → IsFinite (F.sqrt binary32 a) × (real (F.sqrt binary32 a) - s ≤± whole 4 * bit 24 * s)
+  denominator a s bounds h =
+      let pos : 𝟘 ≺ s = linear bounds (reify atom) in
+      let square : 𝟘 ≤ s * s = linear (bounds.0 ✕ bounds.0 & bounds) (reify atom) in
+      let nonnegative : 𝟘 ≤ real a = linear (h.1 & square) (reify atom) in
+      let r = sqrt (real a) in
+      let eq = of_≡ (sqrt-mul-sqrt_of_nonneg (real a) nonnegative) in
+      let r_ok = sqrt_nonneg (real a) in
+      let coarse : r - s ≤± whole 4 * bit 24 * s =
+          ≤±_cancel (r + s) _ _ (linear (r_ok & bounds) (reify atom))
+            (linear (eq & h.1 & r_ok ✕ bounds.0 & r_ok) (reify atom)) in
+      let bigger : s ≤ whole 2 * r = linear (coarse & bounds) (reify atom) in
+      let precise : r - s ≤± whole 11 * bit 26 * s =
+          ≤±_cancel (r + s) _ _ (linear (r_ok & bounds) (reify atom))
+            (linear (eq & h.1 & bigger ✕ bounds.0 & bigger & square) (reify atom)) in
+      let (approx, cut, step) = sqrt_rounds binary32 a h.0 nonnegative in
+      let (valid, rounded_error) = rounding_error step ((𝟙 + bit 20) * s)
+            (linear (precise & cut & bounds) (reify atom)) in
+      (valid, linear (precise & rounded_error & cut & bounds) (reify atom))
+
+  pub reciprocal : (a one : Float) (s t : ℝ)
+      → IsFinite one → real one ≡ 𝟙
+      → In (bit 12) (whole (2 Nat.^ 61)) s → In (bit 61) (whole 4096) t
+      → s * t ≡ 𝟙
+      → IsFinite a × (real a - s ≤± whole 4 * bit 24 * s)
+      → IsFinite (F.div binary32 one a) × (real (F.div binary32 one a) - t ≤± whole 6 * bit 24 * t)
+  reciprocal a one s t finite unit sb tb inverse h =
+      let (k, identity, division) = div_rounds binary32 one a finite h.0 λ z.
+            linear (sb & h.1 & of_≡ z) (reify atom) in
+      let product : real a * t - 𝟙 ≤± whole 4 * bit 24 =
+            linear (h.1 ✕ tb.0 & h.1 & of_≡ inverse) (reify atom) in
+      let difference : real one * k - t ≤± whole 9 * bit 25 * t =
+            ≤±_cancel (real a) _ _ (linear (h.1 & sb) (reify atom))
+              (linear (multiple (real one) (of_≡ identity) & of_≡ unit & product) (reify atom)) in
+      let (valid, rounded_error) = rounding_error division ((𝟙 + bit 20) * t)
+            (linear (tb & difference) (reify atom)) in
+      (valid, linear (tb & difference & rounded_error) (reify atom))
+
+abbrev pub scale : Float → Float → Float → Float → Float
+scale total count epsilon unit =
+    F.div binary32 unit (F.sqrt binary32 (adjusted total count epsilon))
+
+abbrev pub Accurate : Float → Float → Float → Float → Float → Type 1
+Accurate total count epsilon unit result =
+    (values : ℕ → Sample) (n : ℕ) (m t : ℝ) → n Nat.≤ 8192
+    → total ≡ sum values n → IsFinite count → real count ≡ whole n → 𝟙 ≤ real count
+    → IsFinite epsilon → In (bit 24) 𝟙 (real epsilon)
+    → IsFinite unit → real unit ≡ 𝟙
+    → whole n * m ≡ ideal values n → sqrt (m + real epsilon) * t ≡ 𝟙
+    → IsFinite result × In (bit 61) (whole 4096) t
+        × (real result - t ≤± whole 6 * bit 24 * t)
+
+mod _ where
+  unfolding follows
+  pub accurate : (total count epsilon unit : Float)
+      → Accurate total count epsilon unit (scale total count epsilon unit)
+  accurate total count epsilon unit values n m t limit exact cf count_value positive ef ep one unit_value mass inverse =
+      let squares : Good n total (whole n * m) = rw (exact, mass) (accumulate values n limit) in
+      let magnitude = ≤±_cancel (whole n) (whole 2 * m - huge) huge
+            (linear (positive & of_≡ count_value) (reify atom))
+            (linear squares.1 (reify atom)) in
+      let range : In 𝟘 huge m = linear magnitude (reify atom) in
+      let mean_ok = mean_error n limit total count m cf count_value positive range squares in
+      let added = add_epsilon (mean total count) epsilon m ef ep range mean_ok in
+      let s = sqrt (m + real epsilon) in
+      let (roots, square) = root_between (bit 12) (whole (2 Nat.^ 61)) (m + real epsilon)
+            (linear (range & ep) (reify atom)) in
+      let bounds = ≤±_cancel s (whole 2 * t - (whole 4096 + bit 61)) (whole 4096 - bit 61)
+            (linear roots (reify atom))
+            (linear (roots & of_≡ inverse) (reify atom)) in
+      let reciprocal_range : In (bit 61) (whole 4096) t = linear bounds (reify atom) in
+      let root = denominator (adjusted total count epsilon) s roots
+            (added.0, linear (square & added.1) (reify atom)) in
+      let (finite, error) = reciprocal (F.sqrt binary32 (adjusted total count epsilon))
+            unit s t one unit_value roots reciprocal_range inverse root in
+      (finite, reciprocal_range, error)

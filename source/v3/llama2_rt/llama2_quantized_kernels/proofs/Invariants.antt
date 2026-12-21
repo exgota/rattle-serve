@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.llama2_quantized_kernels.crate.given use block-given
+from RattleGenerated.Prelude use pos, ◌*◌, ◌≤ℤ◌
+from RattleIntegers.Integer use negative
+
+abbrev pub block {𝓁} : block-given {𝓁, _}
+block = record {
+  loop-index = λ now. (negative (16384 * now.index) ≤ℤ now.sum) × (now.sum ≤ℤ pos (16384 * now.index));
+}

@@ -1,0 +1,151 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+use std::fs::File;
+use llama2_gguf::{shape, integer, positive, Gguf, TENSOR_F32, TENSOR_Q4_0, TENSOR_Q6_K};
+use qwen_weights::{name, vector, matrix, Matrix};
+
+#[derive(Drop)]
+pub struct Experts {
+    pub router: Vec<f32>,
+    pub router_scale: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub post_shared: Vec<f32>,
+    pub post_routed: Vec<f32>,
+    pub gate_up: Matrix,
+    pub down: Matrix,
+    pub scale: Vec<f32>,
+}
+
+#[derive(Drop)]
+pub struct Layer {
+    pub local: bool,
+    pub size: usize,
+    pub kv_heads: usize,
+    pub attention_norm: Vec<f32>,
+    pub query: Matrix,
+    pub key: Matrix,
+    pub value: Option<Matrix>,
+    pub query_norm: Vec<f32>,
+    pub key_norm: Vec<f32>,
+    pub output: Matrix,
+    pub post_attention: Vec<f32>,
+    pub feed_norm: Vec<f32>,
+    pub gate: Matrix,
+    pub up: Matrix,
+    pub down: Matrix,
+    pub post_feed: Vec<f32>,
+    pub factor: f32,
+    pub experts: Option<Experts>,
+}
+
+#[derive(Drop)]
+pub struct Model {
+    pub dim: usize,
+    pub context: usize,
+    pub hidden: usize,
+    pub epsilon: f32,
+    pub cap: f32,
+    pub window: usize,
+    pub local_base: f32,
+    pub full_base: f32,
+    pub frequencies: Option<Vec<f32>>,
+    pub layers: Vec<Layer>,
+    pub embedding: Matrix,
+    pub final_norm: Vec<f32>,
+}
+
+#[unconfined]
+fn parameter(source: &File, file: &Gguf<'_>, layer: usize, suffix: &[u8], dims: &[usize]) -> Option<Vec<f32>> {
+    let label = name(layer, suffix);
+    shape(file, &label, TENSOR_F32, dims)?;
+    vector(source, file, &label)
+}
+#[unconfined]
+fn weights(source: &File, file: &Gguf<'_>, layer: usize, suffix: &[u8], dims: &[usize]) -> Option<Matrix> {
+    let label = name(layer, suffix);
+    shape(file, &label, TENSOR_Q4_0, dims)?;
+    matrix(source, file, &label)
+}
+
+#[unconfined]
+fn layer(source: &File, file: &Gguf<'_>, i: usize, dim: usize, hidden: usize, count: usize, routed: bool) -> Option<Layer> {
+    let local = file.boolean_at(b"gemma4.attention.sliding_window_pattern", i, count)?;
+    let sizes = file.int32_array(b"gemma4.attention.head_count_kv").ok()??;
+    if sizes.count() != count as u64 { return None; }
+    let size = if local { 256usize } else { 512usize };
+    let kv_heads = if local { 8usize } else if routed { 2usize } else { 1usize };
+    if sizes.get(i)? != kv_heads as i32 { return None; }
+    let kv = size.checked_mul(kv_heads)?;
+    let query = size.checked_mul(16)?;
+    let experts = if routed {
+        Some(Experts {
+            router: parameter(source,file,i,b"ffn_gate_inp.weight",&[dim,128])?,
+            router_scale: parameter(source,file,i,b"ffn_gate_inp.scale",&[dim])?,
+            norm: parameter(source,file,i,b"pre_ffw_norm_2.weight",&[dim])?,
+            post_shared: parameter(source,file,i,b"post_ffw_norm_1.weight",&[dim])?,
+            post_routed: parameter(source,file,i,b"post_ffw_norm_2.weight",&[dim])?,
+            gate_up: weights(source,file,i,b"ffn_gate_up_exps.weight",&[dim,1408,128])?,
+            down: weights(source,file,i,b"ffn_down_exps.weight",&[704,dim,128])?,
+            scale: parameter(source,file,i,b"ffn_down_exps.scale",&[128])?,
+        })
+    } else { None };
+    Some(Layer {
+        local, size, kv_heads, experts,
+        attention_norm: parameter(source,file,i,b"attn_norm.weight",&[dim])?,
+        query: weights(source,file,i,b"attn_q.weight",&[dim,query])?,
+        key: weights(source,file,i,b"attn_k.weight",&[dim,kv])?,
+        value: if local { Some(weights(source,file,i,b"attn_v.weight",&[dim,kv])?) } else { None },
+        query_norm: parameter(source,file,i,b"attn_q_norm.weight",&[size])?,
+        key_norm: parameter(source,file,i,b"attn_k_norm.weight",&[size])?,
+        output: weights(source,file,i,b"attn_output.weight",&[query,dim])?,
+        post_attention: parameter(source,file,i,b"post_attention_norm.weight",&[dim])?,
+        feed_norm: parameter(source,file,i,b"ffn_norm.weight",&[dim])?,
+        gate: weights(source,file,i,b"ffn_gate.weight",&[dim,hidden])?,
+        up: weights(source,file,i,b"ffn_up.weight",&[dim,hidden])?,
+        down: weights(source,file,i,b"ffn_down.weight",&[hidden,dim])?,
+        post_feed: parameter(source,file,i,b"post_ffw_norm.weight",&[dim])?,
+        factor: *parameter(source,file,i,b"layer_output_scale.weight",&[1])?.first()?,
+    })
+}
+
+#[unconfined]
+fn span(source: &File, file: &Gguf<'_>, dim: usize, hidden: usize, count: usize,
+        start: usize, end: usize, workers: usize) -> Option<Vec<Layer>> {
+    if end < start { return None; }
+    if workers <= 1 || end - start < 2 {
+        let mut layers = Vec::new();
+        for i in start..end { layers.push(layer(source, file, i, dim, hidden, count, count == 30)?); }
+        return Some(layers);
+    }
+    let middle = start.checked_add((end - start) / 2)?;
+    let (lower, upper) = std::thread::join(
+        move || span(source,file,dim,hidden,count,start,middle,workers/2),
+        move || span(source,file,dim,hidden,count,middle,end,workers/2),
+    );
+    let mut a = lower?;
+    let mut b = upper?;
+    a.append(&mut b);
+    Some(a)
+}
+
+#[unconfined]
+pub fn load(source: &File, file: &Gguf<'_>) -> Option<Model> {
+    let (dim,hidden,count) = llama2_gguf::gemma_layout(file)?;
+    let divisors = vector(source,file,b"rope_freqs.weight")?;
+    for &v in &divisors { if v <= 0.0 { return None; } }
+    let window = integer(file,b"gemma4.attention.sliding_window")?;
+    if window == 0 { return None; }
+    Some(Model {
+        dim, hidden, window,
+        context: integer(file,b"gemma4.context_length")?,
+        epsilon: positive(file,b"gemma4.attention.layer_norm_rms_epsilon")?,
+        cap: positive(file,b"gemma4.final_logit_softcapping")?,
+        local_base: positive(file,b"gemma4.rope.freq_base_swa")?,
+        full_base: positive(file,b"gemma4.rope.freq_base")?,
+        frequencies: Some(divisors),
+        layers: span(source,file,dim,hidden,count,0,count,4)?,
+        embedding: matrix(source,file,b"token_embd.weight")?,
+        final_norm: vector(source,file,b"output_norm.weight")?,
+    })
+}
+

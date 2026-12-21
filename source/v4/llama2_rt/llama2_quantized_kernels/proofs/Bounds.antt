@@ -1,0 +1,19 @@
+-- Absolute error-free integer ranges for the SIMD path. These are arithmetic
+-- lemmas, separate from the generated safety obligations of the kernel.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+
+pub product_bound : (x y : ℕ) → x ≤ 128 → y ≤ 128 → x * y ≤ 16384
+product_bound x y left right =
+    omega (mul-le-mul_right y left, mul-le-mul_left 128 right)
+
+pub product_fits : (x y : ℕ) → x ≤ 128 → y ≤ 128 → x * y < 32768
+product_fits x y left right = omega (product_bound x y left right)
+
+pub addition_bound : (a b m n : ℕ)
+    → a ≤ 16384 * m → b ≤ 16384 * n → a + b ≤ 16384 * (m + n)
+addition_bound a b m n first second = omega
+
+pub block_fits : (magnitude count : ℕ)
+    → count ≤ 32 → magnitude ≤ 16384 * count → magnitude < 2147483648
+block_fits magnitude count width bounded = omega

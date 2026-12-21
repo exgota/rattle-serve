@@ -1,0 +1,347 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use std::num::{MaybeNan, casts::FloatCast};
+
+ghost { from Rattle.fused_q6_7.specs use subloop, epilogue, lo01, lo23, hi01, hi23, fp_step };
+ghost {
+    from RattleAssembly.Mnemonics use
+        add, cmp, imm, indexed, jae, jmp, label, machine_code, mov, r9, r10, r8, rax, rcx,
+        rdi, rdx, ret, vcvtdq2ps, vfmadd231ps, vmovdqu32, vmulps, vpbroadcastd, vpdpbusd,
+        vzeroupper, zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, zmm8, zmm9, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, zmm16, zmm17, zmm18, zmm19, zmm20, zmm29, zmm30, zmm31
+};
+
+// Fused Q6_K section kernel (8 subgroups x 7 positions x 16 rows) in zmm0..zmm31.
+// to[0..112]: in-place FP32 accumulator bits; to[112..240]: ms[0..8]; to[240..368]: bs[0..8].
+// weights[0..1024]: 8 subgroups x (64 lo + 64 hi) Q6 byte words (zero repacking).
+// input[0..616]: 8 subgroups x (28 lo + 28 hi + 7 neg32_lo + 7 neg32_hi + 7 scales).
+#[total]
+pub asm fn fuse(to: &mut [u32], weights: &[u32], input: &[u32])
+    requires { (length to.old ≡ 368) × (length weights.now ≡ 1024) × (length input.now ≡ 616) }
+    ensures { specs.Fused to.old weights.now input.now to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            mov rax (imm 0),
+            vmovdqu32 zmm0 (indexed rdi rax 4 0),
+            vmovdqu32 zmm1 (indexed rdi rax 4 64),
+            vmovdqu32 zmm2 (indexed rdi rax 4 128),
+            vmovdqu32 zmm3 (indexed rdi rax 4 192),
+            vmovdqu32 zmm4 (indexed rdi rax 4 256),
+            vmovdqu32 zmm5 (indexed rdi rax 4 320),
+            vmovdqu32 zmm6 (indexed rdi rax 4 384),
+            mov r9 (imm 0),
+            mov r10 (imm 0),
+            mov rcx (imm 112),
+            label subloop,
+            cmp rax (imm 8),
+            jae epilogue,
+            vpbroadcastd zmm7 (indexed r8 r9 4 224),
+            vpbroadcastd zmm8 (indexed r8 r9 4 228),
+            vpbroadcastd zmm9 (indexed r8 r9 4 232),
+            vpbroadcastd zmm10 (indexed r8 r9 4 236),
+            vpbroadcastd zmm11 (indexed r8 r9 4 240),
+            vpbroadcastd zmm12 (indexed r8 r9 4 244),
+            vpbroadcastd zmm13 (indexed r8 r9 4 248),
+            vpbroadcastd zmm14 (indexed r8 r9 4 252),
+            vpbroadcastd zmm15 (indexed r8 r9 4 256),
+            vpbroadcastd zmm16 (indexed r8 r9 4 260),
+            vpbroadcastd zmm17 (indexed r8 r9 4 264),
+            vpbroadcastd zmm18 (indexed r8 r9 4 268),
+            vpbroadcastd zmm19 (indexed r8 r9 4 272),
+            vpbroadcastd zmm20 (indexed r8 r9 4 276),
+            label lo01,
+            vmovdqu32 zmm29 (indexed rdx r10 4 0),
+            vpbroadcastd zmm31 (indexed r8 r9 4 0),
+            vpdpbusd zmm7 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 16),
+            vpdpbusd zmm8 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 32),
+            vpdpbusd zmm9 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 48),
+            vpdpbusd zmm10 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 64),
+            vpdpbusd zmm11 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 80),
+            vpdpbusd zmm12 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 96),
+            vpdpbusd zmm13 zmm29 zmm31,
+            vmovdqu32 zmm29 (indexed rdx r10 4 64),
+            vpbroadcastd zmm31 (indexed r8 r9 4 4),
+            vpdpbusd zmm7 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 20),
+            vpdpbusd zmm8 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 36),
+            vpdpbusd zmm9 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 52),
+            vpdpbusd zmm10 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 68),
+            vpdpbusd zmm11 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 84),
+            vpdpbusd zmm12 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 100),
+            vpdpbusd zmm13 zmm29 zmm31,
+            label lo23,
+            vmovdqu32 zmm29 (indexed rdx r10 4 128),
+            vpbroadcastd zmm31 (indexed r8 r9 4 8),
+            vpdpbusd zmm7 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 24),
+            vpdpbusd zmm8 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 40),
+            vpdpbusd zmm9 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 56),
+            vpdpbusd zmm10 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 72),
+            vpdpbusd zmm11 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 88),
+            vpdpbusd zmm12 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 104),
+            vpdpbusd zmm13 zmm29 zmm31,
+            vmovdqu32 zmm29 (indexed rdx r10 4 192),
+            vpbroadcastd zmm31 (indexed r8 r9 4 12),
+            vpdpbusd zmm7 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 28),
+            vpdpbusd zmm8 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 44),
+            vpdpbusd zmm9 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 60),
+            vpdpbusd zmm10 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 76),
+            vpdpbusd zmm11 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 92),
+            vpdpbusd zmm12 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 108),
+            vpdpbusd zmm13 zmm29 zmm31,
+            label hi01,
+            vmovdqu32 zmm29 (indexed rdx r10 4 256),
+            vpbroadcastd zmm31 (indexed r8 r9 4 112),
+            vpdpbusd zmm14 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 128),
+            vpdpbusd zmm15 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 144),
+            vpdpbusd zmm16 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 160),
+            vpdpbusd zmm17 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 176),
+            vpdpbusd zmm18 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 192),
+            vpdpbusd zmm19 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 208),
+            vpdpbusd zmm20 zmm29 zmm31,
+            vmovdqu32 zmm29 (indexed rdx r10 4 320),
+            vpbroadcastd zmm31 (indexed r8 r9 4 116),
+            vpdpbusd zmm14 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 132),
+            vpdpbusd zmm15 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 148),
+            vpdpbusd zmm16 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 164),
+            vpdpbusd zmm17 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 180),
+            vpdpbusd zmm18 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 196),
+            vpdpbusd zmm19 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 212),
+            vpdpbusd zmm20 zmm29 zmm31,
+            label hi23,
+            vmovdqu32 zmm29 (indexed rdx r10 4 384),
+            vpbroadcastd zmm31 (indexed r8 r9 4 120),
+            vpdpbusd zmm14 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 136),
+            vpdpbusd zmm15 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 152),
+            vpdpbusd zmm16 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 168),
+            vpdpbusd zmm17 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 184),
+            vpdpbusd zmm18 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 200),
+            vpdpbusd zmm19 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 216),
+            vpdpbusd zmm20 zmm29 zmm31,
+            vmovdqu32 zmm29 (indexed rdx r10 4 448),
+            vpbroadcastd zmm31 (indexed r8 r9 4 124),
+            vpdpbusd zmm14 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 140),
+            vpdpbusd zmm15 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 156),
+            vpdpbusd zmm16 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 172),
+            vpdpbusd zmm17 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 188),
+            vpdpbusd zmm18 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 204),
+            vpdpbusd zmm19 zmm29 zmm31,
+            vpbroadcastd zmm31 (indexed r8 r9 4 220),
+            vpdpbusd zmm20 zmm29 zmm31,
+            label fp_step,
+            vmovdqu32 zmm29 (indexed rdi rcx 4 0),
+            vmovdqu32 zmm30 (indexed rdi rcx 4 512),
+            vcvtdq2ps zmm7 zmm7,
+            vcvtdq2ps zmm14 zmm14,
+            vmulps zmm14 zmm14 zmm30,
+            vfmadd231ps zmm14 zmm7 zmm29,
+            vpbroadcastd zmm31 (indexed r8 r9 4 280),
+            vfmadd231ps zmm0 zmm14 zmm31,
+            vcvtdq2ps zmm8 zmm8,
+            vcvtdq2ps zmm15 zmm15,
+            vmulps zmm15 zmm15 zmm30,
+            vfmadd231ps zmm15 zmm8 zmm29,
+            vpbroadcastd zmm31 (indexed r8 r9 4 284),
+            vfmadd231ps zmm1 zmm15 zmm31,
+            vcvtdq2ps zmm9 zmm9,
+            vcvtdq2ps zmm16 zmm16,
+            vmulps zmm16 zmm16 zmm30,
+            vfmadd231ps zmm16 zmm9 zmm29,
+            vpbroadcastd zmm31 (indexed r8 r9 4 288),
+            vfmadd231ps zmm2 zmm16 zmm31,
+            vcvtdq2ps zmm10 zmm10,
+            vcvtdq2ps zmm17 zmm17,
+            vmulps zmm17 zmm17 zmm30,
+            vfmadd231ps zmm17 zmm10 zmm29,
+            vpbroadcastd zmm31 (indexed r8 r9 4 292),
+            vfmadd231ps zmm3 zmm17 zmm31,
+            vcvtdq2ps zmm11 zmm11,
+            vcvtdq2ps zmm18 zmm18,
+            vmulps zmm18 zmm18 zmm30,
+            vfmadd231ps zmm18 zmm11 zmm29,
+            vpbroadcastd zmm31 (indexed r8 r9 4 296),
+            vfmadd231ps zmm4 zmm18 zmm31,
+            vcvtdq2ps zmm12 zmm12,
+            vcvtdq2ps zmm19 zmm19,
+            vmulps zmm19 zmm19 zmm30,
+            vfmadd231ps zmm19 zmm12 zmm29,
+            vpbroadcastd zmm31 (indexed r8 r9 4 300),
+            vfmadd231ps zmm5 zmm19 zmm31,
+            vcvtdq2ps zmm13 zmm13,
+            vcvtdq2ps zmm20 zmm20,
+            vmulps zmm20 zmm20 zmm30,
+            vfmadd231ps zmm20 zmm13 zmm29,
+            vpbroadcastd zmm31 (indexed r8 r9 4 304),
+            vfmadd231ps zmm6 zmm20 zmm31,
+            add r9 (imm 77),
+            add r10 (imm 128),
+            add rcx (imm 16),
+            add rax (imm 1),
+            jmp subloop,
+            label epilogue,
+            mov rax (imm 0),
+            vmovdqu32 (indexed rdi rax 4 0) zmm0,
+            vmovdqu32 (indexed rdi rax 4 64) zmm1,
+            vmovdqu32 (indexed rdi rax 4 128) zmm2,
+            vmovdqu32 (indexed rdi rax 4 192) zmm3,
+            vmovdqu32 (indexed rdi rax 4 256) zmm4,
+            vmovdqu32 (indexed rdi rax 4 320) zmm5,
+            vmovdqu32 (indexed rdi rax 4 384) zmm6,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let mut index = 0usize;
+    while index < 112 {
+        let p = index / 16;
+        let k = index % 16;
+        let mut s = to[index];
+        s = step_sub_rt(to[112 + 0 * 16 + k], to[240 + 0 * 16 + k], weights, input, 0, p, k, s);
+        s = step_sub_rt(to[112 + 1 * 16 + k], to[240 + 1 * 16 + k], weights, input, 1, p, k, s);
+        s = step_sub_rt(to[112 + 2 * 16 + k], to[240 + 2 * 16 + k], weights, input, 2, p, k, s);
+        s = step_sub_rt(to[112 + 3 * 16 + k], to[240 + 3 * 16 + k], weights, input, 3, p, k, s);
+        s = step_sub_rt(to[112 + 4 * 16 + k], to[240 + 4 * 16 + k], weights, input, 4, p, k, s);
+        s = step_sub_rt(to[112 + 5 * 16 + k], to[240 + 5 * 16 + k], weights, input, 5, p, k, s);
+        s = step_sub_rt(to[112 + 6 * 16 + k], to[240 + 6 * 16 + k], weights, input, 6, p, k, s);
+        s = step_sub_rt(to[112 + 7 * 16 + k], to[240 + 7 * 16 + k], weights, input, 7, p, k, s);
+        to[index] = s;
+        index += 1;
+    }
+}
+
+#[total]
+fn step_sub_rt(m: u32, b: u32, weights: &[u32], input: &[u32], sub: usize, p: usize, k: usize, s: u32) -> u32
+    requires { (length weights.now ≡ 1024) × (length input.now ≡ 616) × (sub < 8) × (p < 7) × (k < 16) }
+    ensures { result ≡ specs.step_sub_val m b weights.now input.now sub p k s }
+{
+    let base = sub * 128 + k;
+    let off = sub * 77 + p * 4;
+    let mut lo = input[sub * 77 + 56 + p];
+    lo = accumulate(lo, weights[base + 0], input[off + 0]);
+    lo = accumulate(lo, weights[base + 16], input[off + 1]);
+    lo = accumulate(lo, weights[base + 32], input[off + 2]);
+    lo = accumulate(lo, weights[base + 48], input[off + 3]);
+    let mut hi = input[sub * 77 + 63 + p];
+    hi = accumulate(hi, weights[base + 64], input[off + 28 + 0]);
+    hi = accumulate(hi, weights[base + 80], input[off + 28 + 1]);
+    hi = accumulate(hi, weights[base + 96], input[off + 28 + 2]);
+    hi = accumulate(hi, weights[base + 112], input[off + 28 + 3]);
+    let sc = input[sub * 77 + 70 + p];
+    let a = x86_cvt32(lo);
+    let o = x86_cvt32(hi);
+    let ob = x86_mul32(o, b);
+    let d = x86_fma32(ob, a, m);
+    x86_fma32(s, d, sc)
+}
+
+#[total]
+fn quiet_nan(a: u32) -> u32
+    requires { specs.is_nan_f32 a ≡ true }
+    ensures { result ≡ specs.quiet_bits a }
+{
+    (a / 0x0080_0000) * 0x0080_0000 + 0x0040_0000 + (a % 0x0040_0000)
+}
+
+#[total]
+fn x86_cvt32(a: u32) -> u32
+    ensures { result ≡ specs.cvt32 a }
+{
+    let signed: i32 = if a >= 2147483648 { -((4294967295 - a) as i32) - 1 } else { a as i32 };
+    let f: MaybeNan<f32> = FloatCast::cast(signed);
+    f.to_bits()
+}
+
+#[total]
+fn x86_mul32(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.mul32 a b }
+{
+    let r: MaybeNan<f32> = MaybeNan::<f32>::from(f32::from_bits(a)) * MaybeNan::<f32>::from(f32::from_bits(b));
+    let bits = r.to_bits();
+    if f32::from_bits(bits).is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else { 0xffc0_0000 }
+    } else {
+        bits
+    }
+}
+
+#[total]
+fn x86_fma32(old: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.fma32 old a b }
+{
+    let r = f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(old));
+    if r.is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else if f32::from_bits(old).is_nan() { quiet_nan(old) }
+        else { 0xffc0_0000 }
+    } else {
+        r.to_bits()
+    }
+}
+
+#[total]
+fn accumulate(sum: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.add_word sum a b }
+{
+    let p0 = (a % 256) as u64 * extend(b % 256) as u64;
+    let p1 = (a / 256 % 256) as u64 * extend(b / 256 % 256) as u64;
+    let p2 = (a / 65536 % 256) as u64 * extend(b / 65536 % 256) as u64;
+    let p3 = (a / 16777216 % 256) as u64 * extend(b / 16777216 % 256) as u64;
+    ((sum as u64 + p0 + p1 + p2 + p3) % 4294967296) as u32
+}
+
+#[total]
+fn extend(value: u32) -> u32
+    requires { value < 256 }
+    ensures { result ≡ specs.extended value }
+{
+    if value >= 128 { value + 4294967040 } else { value }
+}

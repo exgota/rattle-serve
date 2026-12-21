@@ -1,0 +1,891 @@
+// K-quant panels have 16 rows. Reuse a weight panel across adjacent causal
+// positions. K4 and K5 share the affine correction. K6 emits two independently scaled
+// half sums in one sweep. K4 fuses unpack + VNNI + FP32 FMA inside zmm0..zmm31.
+use llama2_quantized_format::Matrix;
+use qwen_weights::Matrix as Weights;
+use std::num::{MaybeNan, casts::FloatCast};
+use std::simd::{u32x16, f32x16, StdFloat};
+use llama2_kernels::scalar;
+use crate::single::convert;
+
+fn products(dst: &mut [u32], panel: &[u32], input: &[u32], n: usize) -> Option<()> {
+    if dst.len() != input.len().checked_mul(2)? { return None; }
+    match n {
+        5 => {
+            if dst.len()%80 != 0 || dst.len().checked_mul(8)? != panel.len().checked_mul(5)? { return None; }
+            panel_tiles_5::products(dst,panel,input);
+        }
+        8 => {
+            if dst.len()%128 != 0 || dst.len().checked_mul(8)? != panel.len().checked_mul(8)? { return None; }
+            panel_tiles_8::products(dst,panel,input);
+        }
+        16 => {
+            if dst.len()%256 != 0 || dst.len().checked_mul(8)? != panel.len().checked_mul(16)? { return None; }
+            panel_tiles_16::products(dst,panel,input);
+        }
+        28 => {
+            if dst.len()%448 != 0 || dst.len().checked_mul(8)? != panel.len().checked_mul(28)? { return None; }
+            panel_tiles_28::products(dst,panel,input);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn nibble_products(dst: &mut [u32], panel: &[u32], input: &[u32], n: usize) -> Option<()> {
+    if dst.len() != input.len().checked_mul(2)? { return None; }
+    match n {
+        5 => {
+            if dst.len()%80 != 0 || dst.len().checked_mul(4)? != panel.len().checked_mul(5)? { return None; }
+            nibble_5::products(dst,panel,input);
+        }
+        8 => {
+            if dst.len()%128 != 0 || dst.len().checked_mul(4)? != panel.len().checked_mul(8)? { return None; }
+            nibble_8::products(dst,panel,input);
+        }
+        16 => {
+            if dst.len()%256 != 0 || dst.len().checked_mul(4)? != panel.len().checked_mul(16)? { return None; }
+            nibble_16::products(dst,panel,input);
+        }
+        28 => {
+            if dst.len()%448 != 0 || dst.len().checked_mul(4)? != panel.len().checked_mul(28)? { return None; }
+            nibble_28::products(dst,panel,input);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn half_products(dst: &mut [u32], panel: &[u32], input: &[u32], n: usize) -> Option<()> {
+    if dst.len() != input.len().checked_mul(4)? { return None; }
+    match n {
+        5 => {
+            if dst.len()%80 != 0 || dst.len().checked_mul(4)? != panel.len().checked_mul(5)? { return None; }
+            half_5::products(dst,panel,input);
+        }
+        8 => {
+            if dst.len()%128 != 0 || dst.len().checked_mul(4)? != panel.len().checked_mul(8)? { return None; }
+            half_8::products(dst,panel,input);
+        }
+        16 => {
+            if dst.len()%256 != 0 || dst.len().checked_mul(4)? != panel.len().checked_mul(16)? { return None; }
+            half_16::products(dst,panel,input);
+        }
+        28 => {
+            if dst.len()%448 != 0 || dst.len().checked_mul(4)? != panel.len().checked_mul(28)? { return None; }
+            half_28::products(dst,panel,input);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn bias(sum: i32) -> u32 {
+    0x4b400000u32.wrapping_sub(u32::from_le_bytes(sum.wrapping_mul(32).to_le_bytes()))
+}
+
+fn neg32(sum: i32) -> u32 {
+    0u32.wrapping_sub(u32::from_le_bytes(sum.wrapping_mul(32).to_le_bytes()))
+}
+
+#[derive(Drop)]
+pub struct Panel {
+    pub six:bool,
+    groups:usize,
+    low:Vec<u32>,
+    factors:Vec<f32>,
+    corrections:Vec<u32>,
+    offsets:Vec<u32>,
+    totals:Vec<f32>,
+    fused14_a:Vec<u32>,
+    fused14_b:Vec<u32>,
+    fused6_0:Vec<u32>,
+    fused6_1:Vec<u32>,
+    fused6_2:Vec<u32>,
+    fused6_3:Vec<u32>,
+}
+
+pub fn pack_pair_slices(codes:&[i8],scales:&[f32],n:usize,need_main:bool,need_six:bool)->Option<(Option<Panel>,Option<Panel>)> {
+    if n==0 || n>28 || (!need_main && !need_six) { return None; }
+    let groups = codes.len()/(32*n);
+    if groups==0 || groups%8 != 0 || groups.checked_mul(32*n)? != codes.len() || scales.len() != groups.checked_mul(n)? { return None; }
+    let entries = groups.checked_mul(n)?;
+    let words = codes.len()/4;
+    let mut low4 = Vec::new();
+    let mut factors4 = Vec::new();
+    let mut totals4 = Vec::new();
+    let mut fused14_a = Vec::new();
+    let mut fused14_b = Vec::new();
+    if need_main {
+        low4.try_reserve_exact(words).ok()?;
+        factors4.try_reserve_exact(entries).ok()?;
+        totals4.try_reserve_exact(entries).ok()?;
+        if n == 28 {
+            let f_len = groups.checked_mul(140)?;
+            fused14_a.try_reserve_exact(f_len).ok()?;
+            fused14_b.try_reserve_exact(f_len).ok()?;
+        }
+    }
+    let mut low6 = Vec::new();
+    let mut factors6 = Vec::new();
+    let mut corrections6 = Vec::new();
+    let mut offsets6 = Vec::new();
+    let mut fused6_0 = Vec::new();
+    let mut fused6_1 = Vec::new();
+    let mut fused6_2 = Vec::new();
+    let mut fused6_3 = Vec::new();
+    if need_six {
+        low6.try_reserve_exact(words).ok()?;
+        factors6.try_reserve_exact(entries).ok()?;
+        corrections6.try_reserve_exact(entries).ok()?;
+        offsets6.try_reserve_exact(entries).ok()?;
+        if n == 28 {
+            let f6_len = groups.checked_mul(77)?;
+            fused6_0.try_reserve_exact(f6_len).ok()?;
+            fused6_1.try_reserve_exact(f6_len).ok()?;
+            fused6_2.try_reserve_exact(f6_len).ok()?;
+            fused6_3.try_reserve_exact(f6_len).ok()?;
+        }
+    }
+    let mut hi6 = [0u32;112];
+    let mut nlo6 = [0u32;28];
+    let mut nhi6 = [0u32;28];
+    let mut sc6 = [0u32;28];
+    let mut tot_a = [0u32;14];
+    let mut sc_a = [0u32;14];
+    let mut tot_b = [0u32;14];
+    let mut sc_b = [0u32;14];
+    for group in 0..groups {
+        for pos in 0..n {
+            let index = pos.checked_mul(groups)?.checked_add(group)?;
+            let mut bytes = codes.get(index.checked_mul(32)?..)?;
+            let scale = *scales.get(index)?;
+            if need_main { factors4.push(scale); }
+            if need_six { factors6.push(scale); }
+            let mut a = 0i32;
+            let mut b = 0i32;
+            for j in 0..8usize {
+                let (x,rest) = bytes.split_first_chunk::<4>()?;
+                let word = u32::from_le_bytes([x[0].to_le_bytes()[0],x[1].to_le_bytes()[0],
+                    x[2].to_le_bytes()[0],x[3].to_le_bytes()[0]]);
+                let sum = (x[0] as i32)+(x[1] as i32)+(x[2] as i32)+(x[3] as i32);
+                if j < 4 { a = a.checked_add(sum)?; } else { b = b.checked_add(sum)?; }
+                if need_main {
+                    low4.push(word);
+                    if n == 28 {
+                        if pos < 14 { fused14_a.push(word); }
+                        else { fused14_b.push(word); }
+                    }
+                }
+                if need_six {
+                    if j < 4 {
+                        low6.push(word);
+                        if n == 28 {
+                            if pos < 7 { fused6_0.push(word); }
+                            else if pos < 14 { fused6_1.push(word); }
+                            else if pos < 21 { fused6_2.push(word); }
+                            else { fused6_3.push(word); }
+                        }
+                    } else { *hi6.get_mut(pos*4+(j-4))? = word; }
+                }
+                bytes = rest;
+            }
+            if need_main {
+                let sum: MaybeNan<f32> = FloatCast::cast(a.checked_add(b)?);
+                let total_f = scalar(sum);
+                totals4.push(total_f);
+                if n == 28 {
+                    if pos < 14 {
+                        tot_a[pos] = total_f.to_bits();
+                        sc_a[pos] = scale.to_bits();
+                    } else {
+                        let q = pos - 14;
+                        if q < 14 {
+                            tot_b[q] = total_f.to_bits();
+                            sc_b[q] = scale.to_bits();
+                        }
+                    }
+                }
+            }
+            if need_six {
+                corrections6.push(bias(a));
+                offsets6.push(bias(b));
+                if n == 28 && pos < 28 {
+                    nlo6[pos] = neg32(a);
+                    nhi6[pos] = neg32(b);
+                    sc6[pos] = scale.to_bits();
+                }
+            }
+        }
+        if need_main && n == 28 {
+            fused14_a.extend_from_slice(&tot_a);
+            fused14_a.extend_from_slice(&sc_a);
+            fused14_b.extend_from_slice(&tot_b);
+            fused14_b.extend_from_slice(&sc_b);
+        }
+        if need_six {
+            low6.extend_from_slice(hi6.get(..n*4)?);
+            if n == 28 {
+                fused6_0.extend_from_slice(hi6.get(0..28)?);
+                fused6_0.extend_from_slice(nlo6.get(0..7)?);
+                fused6_0.extend_from_slice(nhi6.get(0..7)?);
+                fused6_0.extend_from_slice(sc6.get(0..7)?);
+                fused6_1.extend_from_slice(hi6.get(28..56)?);
+                fused6_1.extend_from_slice(nlo6.get(7..14)?);
+                fused6_1.extend_from_slice(nhi6.get(7..14)?);
+                fused6_1.extend_from_slice(sc6.get(7..14)?);
+                fused6_2.extend_from_slice(hi6.get(56..84)?);
+                fused6_2.extend_from_slice(nlo6.get(14..21)?);
+                fused6_2.extend_from_slice(nhi6.get(14..21)?);
+                fused6_2.extend_from_slice(sc6.get(14..21)?);
+                fused6_3.extend_from_slice(hi6.get(84..112)?);
+                fused6_3.extend_from_slice(nlo6.get(21..28)?);
+                fused6_3.extend_from_slice(nhi6.get(21..28)?);
+                fused6_3.extend_from_slice(sc6.get(21..28)?);
+            }
+        }
+    }
+    let first = if need_main {
+        Some(Panel {six:false,groups,low:low4,factors:factors4,corrections:Vec::new(),offsets:Vec::new(),totals:totals4,fused14_a,fused14_b,fused6_0:Vec::new(),fused6_1:Vec::new(),fused6_2:Vec::new(),fused6_3:Vec::new()})
+    } else { None };
+    let second = if need_six {
+        Some(Panel {six:true,groups,low:low6,factors:factors6,corrections:corrections6,offsets:offsets6,totals:Vec::new(),fused14_a:Vec::new(),fused14_b:Vec::new(),fused6_0,fused6_1,fused6_2,fused6_3})
+    } else { None };
+    Some((first,second))
+}
+
+pub fn pack_pair(input:&Matrix,n:usize,need_main:bool,need_six:bool)->Option<(Option<Panel>,Option<Panel>)> {
+    pack_pair_slices(&input.codes,&input.scales,n,need_main,need_six)
+}
+
+pub fn pack_window_range(
+    input:&Matrix,widths:&[usize],groups:usize,start_chunk:usize,end_chunk:usize,
+    need_main:bool,need_six:bool,out_main:&mut Vec<Panel>,out_six:&mut Vec<Panel>,
+)->Option<()> {
+    out_main.clear();
+    out_six.clear();
+    if end_chunk<start_chunk || end_chunk>widths.len() { return None; }
+    let count=end_chunk-start_chunk;
+    if count==0 { return Some(()); }
+    let mut pos_base=0usize;
+    for c in 0..start_chunk { pos_base=pos_base.checked_add(*widths.get(c)?)?; }
+    if need_main { out_main.try_reserve(count).ok()?; }
+    if need_six { out_six.try_reserve(count).ok()?; }
+    for c in start_chunk..end_chunk {
+        let w=*widths.get(c)?;
+        let s_start=pos_base.checked_mul(groups)?;
+        let next_pos=pos_base.checked_add(w)?;
+        let s_end=next_pos.checked_mul(groups)?;
+        let c_start=s_start.checked_mul(32)?;
+        let c_end=s_end.checked_mul(32)?;
+        let (pm,ps)=pack_pair_slices(input.codes.get(c_start..c_end)?,input.scales.get(s_start..s_end)?,w,need_main,need_six)?;
+        if let Some(p)=pm { out_main.push(p); }
+        if let Some(p)=ps { out_six.push(p); }
+        pos_base=next_pos;
+    }
+    Some(())
+}
+
+pub fn pack_window(input:&Matrix,widths:&[usize],need_main:bool,need_six:bool)->Option<(Vec<Panel>,Vec<Panel>)> {
+    if widths.is_empty() || (!need_main && !need_six) { return None; }
+    let mut total_pos=0usize;
+    for &w in widths { total_pos=total_pos.checked_add(w)?; }
+    if total_pos==0 || total_pos>512 { return None; }
+    let groups=input.scales.len().checked_div(total_pos)?;
+    if groups==0 || groups%8!=0 || groups.checked_mul(total_pos)?!=input.scales.len() || input.codes.len()!=input.scales.len().checked_mul(32)? {
+        return None;
+    }
+    let mut main_panels=Vec::new();
+    let mut six_panels=Vec::new();
+    pack_window_range(input,widths,groups,0,widths.len(),need_main,need_six,&mut main_panels,&mut six_panels)?;
+    Some((main_panels,six_panels))
+}
+
+pub fn pack(input:&Matrix,n:usize,six:bool)->Option<Panel> {
+    let (first,second)=pack_pair(input,n,!six,six)?;
+    if six { second } else { first }
+}
+
+pub fn apply(output:&mut [f32],input:&Matrix,weights:&Weights,start:usize,n:usize)->Option<()> {
+    let data=pack(input,n,weights.kind==14)?;
+    let mut first=Vec::new();
+    product(output,&data,weights,start,n,&mut first,n==5)
+}
+
+#[inline(always)]
+fn write_rates_u32(dst:&mut [u32],weights:&Weights,at:usize)->Option<()> {
+    let (ms,bs)=crate::single::section_rates(weights,at)?;
+    if dst.len()<256 { return None; }
+    let (m_all,b_all)=dst.split_at_mut_checked(128)?;
+    for sub in 0..8usize {
+        let m_arr=ms[sub].to_array();
+        let b_arr=bs[sub].to_array();
+        let m_dst=m_all.get_mut(sub*16..)?.split_first_chunk_mut::<16>()?.0;
+        let b_dst=b_all.get_mut(sub*16..)?.split_first_chunk_mut::<16>()?.0;
+        for lane in 0..16usize {
+            m_dst[lane]=m_arr[lane].to_bits();
+            b_dst[lane]=b_arr[lane].to_bits();
+        }
+    }
+    Some(())
+}
+
+#[inline(always)]
+fn store_fused14(output:&mut [f32],to_buf:&[u32;480],height:usize,row:usize,pos_off:usize,row_major:bool)->Option<()> {
+    for p in 0..14usize {
+        let pos=pos_off.checked_add(p)?;
+        let base=p*16;
+        let mut values=[0.0f32;16];
+        for lane in 0..16usize {
+            values[lane]=f32::from_bits(to_buf[base+lane]);
+        }
+        if row_major {
+            for lane in 0..16usize {
+                let at=row.checked_mul(16)?.checked_add(lane)?.checked_mul(28)?.checked_add(pos)?;
+                *output.get_mut(at)?=values[lane];
+            }
+        } else {
+            let at=pos.checked_mul(height)?.checked_add(row.checked_mul(16)?)?;
+            *output.get_mut(at..)?.split_first_chunk_mut::<16>()?.0=values;
+        }
+    }
+    Some(())
+}
+
+#[inline(always)]
+fn copy_rates_and_fuse(to_buf:&mut [u32;480],rates:&[u32],source:&[u32],act:&[u32])->Option<()> {
+    let dst=to_buf.get_mut(224..480)?;
+    if dst.len()!=rates.len() || source.len()!=512 || act.len()!=1120 { return None; }
+    dst.copy_from_slice(rates);
+    fused_q4_14::fuse(to_buf.as_mut_slice(),source,act);
+    Some(())
+}
+
+#[inline(always)]
+fn store_fused6(output:&mut [f32],to_buf:&[u32;368],height:usize,row:usize,pos_off:usize,row_major:bool)->Option<()> {
+    for p in 0..7usize {
+        let pos=pos_off.checked_add(p)?;
+        let base=p*16;
+        let mut values=[0.0f32;16];
+        for lane in 0..16usize {
+            values[lane]=f32::from_bits(to_buf[base+lane]);
+        }
+        if row_major {
+            for lane in 0..16usize {
+                let at=row.checked_mul(16)?.checked_add(lane)?.checked_mul(28)?.checked_add(pos)?;
+                *output.get_mut(at)?=values[lane];
+            }
+        } else {
+            let at=pos.checked_mul(height)?.checked_add(row.checked_mul(16)?)?;
+            *output.get_mut(at..)?.split_first_chunk_mut::<16>()?.0=values;
+        }
+    }
+    Some(())
+}
+
+#[inline(always)]
+fn copy_rates_and_fuse6(to_buf:&mut [u32;368],rates:&[u32],source:&[u32],act:&[u32])->Option<()> {
+    let dst=to_buf.get_mut(112..368)?;
+    if dst.len()!=rates.len() || source.len()!=1024 || act.len()!=616 { return None; }
+    dst.copy_from_slice(rates);
+    fused_q6_7::fuse(to_buf.as_mut_slice(),source,act);
+    Some(())
+}
+
+#[inline(always)]
+fn accum_q4_tile4(
+    sums:&mut [f32x16],pos0:usize,scratch:&[u32],factors:&[f32],totals:&[f32],
+    ms:&[f32x16;8],bs:&[f32x16;8],n:usize,
+)->Option<()> {
+    if n==0 || n>28 || pos0>24 { return None; }
+    let mut s0=*sums.get(pos0)?;
+    let mut s1=*sums.get(pos0+1)?;
+    let mut s2=*sums.get(pos0+2)?;
+    let mut s3=*sums.get(pos0+3)?;
+    for sub in 0..8usize {
+        let m=ms[sub];
+        let b=bs[sub];
+        let f_off=sub*n+pos0;
+        let w_off=f_off*16;
+        let chunk=scratch.get(w_off..)?.split_first_chunk::<64>()?.0;
+        let scale=factors.get(f_off..)?.split_first_chunk::<4>()?.0;
+        let total=totals.get(f_off..)?.split_first_chunk::<4>()?.0;
+
+        let a0=convert(u32x16::from_array(*chunk.split_first_chunk::<16>()?.0),0x4b400000u32);
+        s0=a0.mul_add(m,f32x16::splat(total[0])*b).mul_add(f32x16::splat(scale[0]),s0);
+
+        let a1=convert(u32x16::from_array(*chunk.split_at(16).1.split_first_chunk::<16>()?.0),0x4b400000u32);
+        s1=a1.mul_add(m,f32x16::splat(total[1])*b).mul_add(f32x16::splat(scale[1]),s1);
+
+        let a2=convert(u32x16::from_array(*chunk.split_at(32).1.split_first_chunk::<16>()?.0),0x4b400000u32);
+        s2=a2.mul_add(m,f32x16::splat(total[2])*b).mul_add(f32x16::splat(scale[2]),s2);
+
+        let a3=convert(u32x16::from_array(*chunk.split_at(48).1.split_first_chunk::<16>()?.0),0x4b400000u32);
+        s3=a3.mul_add(m,f32x16::splat(total[3])*b).mul_add(f32x16::splat(scale[3]),s3);
+    }
+    *sums.get_mut(pos0)?=s0;
+    *sums.get_mut(pos0+1)?=s1;
+    *sums.get_mut(pos0+2)?=s2;
+    *sums.get_mut(pos0+3)?=s3;
+    Some(())
+}
+
+#[inline(always)]
+fn accum_q4_one(
+    sums:&mut [f32x16],pos:usize,scratch:&[u32],factors:&[f32],totals:&[f32],
+    ms:&[f32x16;8],bs:&[f32x16;8],n:usize,
+)->Option<()> {
+    if n==0 || n>28 || pos>=28 { return None; }
+    let mut s=*sums.get(pos)?;
+    for sub in 0..8usize {
+        let f_off=sub*n+pos;
+        let w_off=f_off*16;
+        let x=u32x16::from_array(*scratch.get(w_off..)?.split_first_chunk::<16>()?.0);
+        let a=convert(x,0x4b400000u32);
+        let dot=a.mul_add(ms[sub],f32x16::splat(*totals.get(f_off)?)*bs[sub]);
+        s=dot.mul_add(f32x16::splat(*factors.get(f_off)?),s);
+    }
+    *sums.get_mut(pos)?=s;
+    Some(())
+}
+
+#[inline(always)]
+fn accum_q6_tile4(
+    sums:&mut [f32x16],pos0:usize,scratch:&[u32],factors:&[f32],corrections:&[u32],offsets:&[u32],
+    ms:&[f32x16;8],bs:&[f32x16;8],n:usize,
+)->Option<()> {
+    if n==0 || n>28 || pos0>24 { return None; }
+    let mut s0=*sums.get(pos0)?;
+    let mut s1=*sums.get(pos0+1)?;
+    let mut s2=*sums.get(pos0+2)?;
+    let mut s3=*sums.get(pos0+3)?;
+    let half_w=n*16;
+    for sub in 0..8usize {
+        let m=ms[sub];
+        let b=bs[sub];
+        let f_off=sub*n+pos0;
+        let lo_off=(sub*n*2+pos0)*16;
+        let lo=scratch.get(lo_off..)?.split_first_chunk::<64>()?.0;
+        let hi=scratch.get(lo_off+half_w..)?.split_first_chunk::<64>()?.0;
+        let scale=factors.get(f_off..)?.split_first_chunk::<4>()?.0;
+        let corr=corrections.get(f_off..)?.split_first_chunk::<4>()?.0;
+        let off=offsets.get(f_off..)?.split_first_chunk::<4>()?.0;
+
+        let a0=convert(u32x16::from_array(*lo.split_first_chunk::<16>()?.0),corr[0]);
+        let o0=convert(u32x16::from_array(*hi.split_first_chunk::<16>()?.0),off[0]);
+        s0=a0.mul_add(m,o0*b).mul_add(f32x16::splat(scale[0]),s0);
+
+        let a1=convert(u32x16::from_array(*lo.split_at(16).1.split_first_chunk::<16>()?.0),corr[1]);
+        let o1=convert(u32x16::from_array(*hi.split_at(16).1.split_first_chunk::<16>()?.0),off[1]);
+        s1=a1.mul_add(m,o1*b).mul_add(f32x16::splat(scale[1]),s1);
+
+        let a2=convert(u32x16::from_array(*lo.split_at(32).1.split_first_chunk::<16>()?.0),corr[2]);
+        let o2=convert(u32x16::from_array(*hi.split_at(32).1.split_first_chunk::<16>()?.0),off[2]);
+        s2=a2.mul_add(m,o2*b).mul_add(f32x16::splat(scale[2]),s2);
+
+        let a3=convert(u32x16::from_array(*lo.split_at(48).1.split_first_chunk::<16>()?.0),corr[3]);
+        let o3=convert(u32x16::from_array(*hi.split_at(48).1.split_first_chunk::<16>()?.0),off[3]);
+        s3=a3.mul_add(m,o3*b).mul_add(f32x16::splat(scale[3]),s3);
+    }
+    *sums.get_mut(pos0)?=s0;
+    *sums.get_mut(pos0+1)?=s1;
+    *sums.get_mut(pos0+2)?=s2;
+    *sums.get_mut(pos0+3)?=s3;
+    Some(())
+}
+
+#[inline(always)]
+fn accum_q6_one(
+    sums:&mut [f32x16],pos:usize,scratch:&[u32],factors:&[f32],corrections:&[u32],offsets:&[u32],
+    ms:&[f32x16;8],bs:&[f32x16;8],n:usize,
+)->Option<()> {
+    if n==0 || n>28 || pos>=28 { return None; }
+    let mut s=*sums.get(pos)?;
+    let half_w=n*16;
+    for sub in 0..8usize {
+        let f_off=sub*n+pos;
+        let lo_off=(sub*n*2+pos)*16;
+        let a=convert(u32x16::from_array(*scratch.get(lo_off..)?.split_first_chunk::<16>()?.0),*corrections.get(f_off)?);
+        let o=convert(u32x16::from_array(*scratch.get(lo_off+half_w..)?.split_first_chunk::<16>()?.0),*offsets.get(f_off)?);
+        let dot=a.mul_add(ms[sub],o*bs[sub]);
+        s=dot.mul_add(f32x16::splat(*factors.get(f_off)?),s);
+    }
+    *sums.get_mut(pos)?=s;
+    Some(())
+}
+
+#[inline(always)]
+fn run_sections(
+    sums:&mut [f32x16],data:&Panel,weights:&Weights,panel:usize,n:usize,six:bool,packed:bool,stride:usize,scratch:&mut [u32],
+)->Option<()> {
+    if n==0 || n>28 || stride>128 { return None; }
+    let groups=data.groups;
+    let low=&data.low;
+    let factors=&data.factors;
+    let corrections=&data.corrections;
+    let offsets=&data.offsets;
+    let totals=&data.totals;
+    let span=8usize.checked_mul(n)?;
+    for section in 0..groups/8 {
+        let g=section.checked_mul(8)?;
+        let at=panel.checked_add(g)?;
+        let (source,_)=weights.codes.get(at.checked_mul(stride)?..)?.split_at_checked(8*stride)?;
+        let base=g.checked_mul(n)?;
+        let offset=base.checked_mul(8)?;
+        let end=offset.checked_add(n*64)?;
+        let activation=low.get(offset..end)?;
+        if packed { nibble_products(scratch.get_mut(..128*n)?,source,activation,n)?; }
+        else if six { half_products(scratch.get_mut(..256*n)?,source,activation,n)?; }
+        else { products(scratch.get_mut(..128*n)?,source,activation,n)?; }
+        let (ms,bs)=crate::single::section_rates(weights,at)?;
+        let f_sec=factors.get(base..base.checked_add(span)?)?;
+        if six {
+            let c_sec=corrections.get(base..base.checked_add(span)?)?;
+            let o_sec=offsets.get(base..base.checked_add(span)?)?;
+            let tiles=n/4;
+            for tile in 0..tiles {
+                accum_q6_tile4(sums,tile*4,scratch,f_sec,c_sec,o_sec,&ms,&bs,n)?;
+            }
+            if n%4!=0 {
+                accum_q6_one(sums,tiles*4,scratch,f_sec,c_sec,o_sec,&ms,&bs,n)?;
+            }
+        } else {
+            let t_sec=totals.get(base..base.checked_add(span)?)?;
+            let tiles=n/4;
+            for tile in 0..tiles {
+                accum_q4_tile4(sums,tile*4,scratch,f_sec,t_sec,&ms,&bs,n)?;
+            }
+            if n%4!=0 {
+                accum_q4_one(sums,tiles*4,scratch,f_sec,t_sec,&ms,&bs,n)?;
+            }
+        }
+    }
+    Some(())
+}
+
+#[inline(always)]
+fn store_row(output:&mut [f32],sums:&[f32x16],height:usize,row:usize,n:usize,row_major:bool)->Option<()> {
+    for pos in 0..n {
+        let values=sums.get(pos)?.to_array();
+        if row_major {
+            for lane in 0..16usize {
+                let at=row.checked_mul(16)?.checked_add(lane)?.checked_mul(n)?.checked_add(pos)?;
+                *output.get_mut(at)?=values[lane];
+            }
+        } else {
+            let at=pos.checked_mul(height)?.checked_add(row.checked_mul(16)?)?;
+            *output.get_mut(at..)?.split_first_chunk_mut::<16>()?.0=values;
+        }
+    }
+    Some(())
+}
+
+pub fn product(output:&mut [f32],data:&Panel,weights:&Weights,start:usize,n:usize,first:&mut Vec<u32>,row_major:bool)->Option<()> {
+    if (n!=5 && n!=8 && n!=16 && n!=28) || output.len()%(16*n)!=0 || start%(16*n)!=0 {return None;}
+    let height=output.len()/n;
+    let groups=data.groups;
+    let six=data.six;
+    let packed=weights.kind==12;
+    if packed && n==28 && !six {
+        let sections=groups/8;
+        if data.fused14_a.len()==sections.checked_mul(1120)? && data.fused14_b.len()==sections.checked_mul(1120)? {
+            let mut to_a=[0u32;480];
+            let mut to_b=[0u32;480];
+            let mut rates=[0u32;256];
+            for row in 0..height/16 {
+                let panel=(start/(28*16)).checked_add(row)?.checked_mul(groups)?;
+                to_a.get_mut(..224)?.fill(0u32);
+                to_b.get_mut(..224)?.fill(0u32);
+                for section in 0..sections {
+                    let g=section.checked_mul(8)?;
+                    let at=panel.checked_add(g)?;
+                    let (source,_)=weights.codes.get(at.checked_mul(64)?..)?.split_at_checked(512)?;
+                    write_rates_u32(&mut rates,weights,at)?;
+                    let in_off=section.checked_mul(1120)?;
+                    let act_a=data.fused14_a.get(in_off..in_off.checked_add(1120)?)?;
+                    let act_b=data.fused14_b.get(in_off..in_off.checked_add(1120)?)?;
+                    copy_rates_and_fuse(&mut to_a,&rates,source,act_a)?;
+                    copy_rates_and_fuse(&mut to_b,&rates,source,act_b)?;
+                }
+                store_fused14(output,&to_a,height,row,0,row_major)?;
+                store_fused14(output,&to_b,height,row,14,row_major)?;
+            }
+            return Some(());
+        }
+    }
+    if six && n==28 && weights.kind==14 {
+        let sections=groups/8;
+        let f6_sec=sections.checked_mul(616)?;
+        if data.fused6_0.len()==f6_sec && data.fused6_1.len()==f6_sec && data.fused6_2.len()==f6_sec && data.fused6_3.len()==f6_sec {
+            let mut to0=[0u32;368];
+            let mut to1=[0u32;368];
+            let mut to2=[0u32;368];
+            let mut to3=[0u32;368];
+            let mut rates=[0u32;256];
+            for row in 0..height/16 {
+                let panel=(start/(28*16)).checked_add(row)?.checked_mul(groups)?;
+                to0.get_mut(..112)?.fill(0u32);
+                to1.get_mut(..112)?.fill(0u32);
+                to2.get_mut(..112)?.fill(0u32);
+                to3.get_mut(..112)?.fill(0u32);
+                for section in 0..sections {
+                    let g=section.checked_mul(8)?;
+                    let at=panel.checked_add(g)?;
+                    let (source,_)=weights.codes.get(at.checked_mul(128)?..)?.split_at_checked(1024)?;
+                    write_rates_u32(&mut rates,weights,at)?;
+                    let in_off=section.checked_mul(616)?;
+                    let end_off=in_off.checked_add(616)?;
+                    copy_rates_and_fuse6(&mut to0,&rates,source,data.fused6_0.get(in_off..end_off)?)?;
+                    copy_rates_and_fuse6(&mut to1,&rates,source,data.fused6_1.get(in_off..end_off)?)?;
+                    copy_rates_and_fuse6(&mut to2,&rates,source,data.fused6_2.get(in_off..end_off)?)?;
+                    copy_rates_and_fuse6(&mut to3,&rates,source,data.fused6_3.get(in_off..end_off)?)?;
+                }
+                store_fused6(output,&to0,height,row,0,row_major)?;
+                store_fused6(output,&to1,height,row,7,row_major)?;
+                store_fused6(output,&to2,height,row,14,row_major)?;
+                store_fused6(output,&to3,height,row,21,row_major)?;
+            }
+            return Some(());
+        }
+    }
+    let stride=if packed {64usize} else {128usize};
+    let needed=if six {256*n} else {128*n};
+    if first.len()<needed { first.try_resize(needed,0u32).ok()?; }
+    let scratch=first.get_mut(..needed)?;
+    match n {
+        5=>{
+            for row in 0..height/16 {
+                let panel=(start/(5*16)).checked_add(row)?.checked_mul(groups)?;
+                let mut sums=[f32x16::splat(0.0);5];
+                run_sections(&mut sums,data,weights,panel,5,six,packed,stride,scratch)?;
+                store_row(output,&sums,height,row,5,row_major)?;
+            }
+        }
+        8=>{
+            for row in 0..height/16 {
+                let panel=(start/(8*16)).checked_add(row)?.checked_mul(groups)?;
+                let mut sums=[f32x16::splat(0.0);8];
+                run_sections(&mut sums,data,weights,panel,8,six,packed,stride,scratch)?;
+                store_row(output,&sums,height,row,8,row_major)?;
+            }
+        }
+        16=>{
+            for row in 0..height/16 {
+                let panel=(start/(16*16)).checked_add(row)?.checked_mul(groups)?;
+                let mut sums=[f32x16::splat(0.0);16];
+                run_sections(&mut sums,data,weights,panel,16,six,packed,stride,scratch)?;
+                store_row(output,&sums,height,row,16,row_major)?;
+            }
+        }
+        28=>{
+            for row in 0..height/16 {
+                let panel=(start/(28*16)).checked_add(row)?.checked_mul(groups)?;
+                let mut sums=[f32x16::splat(0.0);28];
+                run_sections(&mut sums,data,weights,panel,28,six,packed,stride,scratch)?;
+                store_row(output,&sums,height,row,28,row_major)?;
+            }
+        }
+        _=>return None,
+    }
+    Some(())
+}
+
+// Whole-window sweep: keep each 16-row weight panel hot in L1/L2 across all
+// activation chunks before advancing to the next weight panel.
+// For Q4_K (packed=true), precompute section rates once per 16-row panel and
+// run fused_q4_14 directly in ZMM registers with zero scratch traffic.
+pub fn product_window(
+    output:&mut [f32],panels:&[Panel],widths:&[usize],weights:&Weights,
+    row_start:usize,row_count:usize,first:&mut Vec<u32>,
+)->Option<()> {
+    if row_start%16!=0 || row_count%16!=0 || panels.len()!=widths.len() || panels.is_empty() {
+        return None;
+    }
+    let groups=panels.first()?.groups;
+    let six=panels.first()?.six;
+    let packed=weights.kind==12;
+    if packed && !six {
+        let sections=groups/8;
+        let rates_len=sections.checked_mul(256)?;
+        let tail_len=128usize*16;
+        let needed=rates_len.checked_add(tail_len)?;
+        if first.len()<needed { first.try_resize(needed,0u32).ok()?; }
+        let (rates_all,tail_scratch)=first.get_mut(..needed)?.split_at_mut_checked(rates_len)?;
+        let mut to_a=[0u32;480];
+        let mut to_b=[0u32;480];
+        let fused_sec_len=sections.checked_mul(1120)?;
+        for row in 0..row_count/16 {
+            let weight_panel=(row_start/16).checked_add(row)?.checked_mul(groups)?;
+            for section in 0..sections {
+                let g=section.checked_mul(8)?;
+                let at=weight_panel.checked_add(g)?;
+                let r_off=section.checked_mul(256)?;
+                write_rates_u32(rates_all.get_mut(r_off..r_off.checked_add(256)?)?,weights,at)?;
+            }
+            let mut pos_base=0usize;
+            for c in 0..panels.len() {
+                let w=*widths.get(c)?;
+                let data=panels.get(c)?;
+                if data.groups!=groups || data.six!=six { return None; }
+                let chunk_start=pos_base.checked_mul(row_count)?;
+                let chunk_len=w.checked_mul(row_count)?;
+                let chunk_out=output.get_mut(chunk_start..chunk_start.checked_add(chunk_len)?)?;
+                if w==28 && data.fused14_a.len()==fused_sec_len && data.fused14_b.len()==fused_sec_len {
+                    to_a.get_mut(..224)?.fill(0u32);
+                    to_b.get_mut(..224)?.fill(0u32);
+                    for section in 0..sections {
+                        let g=section.checked_mul(8)?;
+                        let at=weight_panel.checked_add(g)?;
+                        let (source,_)=weights.codes.get(at.checked_mul(64)?..)?.split_at_checked(512)?;
+                        let r_off=section.checked_mul(256)?;
+                        let rates=rates_all.get(r_off..r_off.checked_add(256)?)?;
+                        let in_off=section.checked_mul(1120)?;
+                        let act_a=data.fused14_a.get(in_off..in_off.checked_add(1120)?)?;
+                        let act_b=data.fused14_b.get(in_off..in_off.checked_add(1120)?)?;
+                        copy_rates_and_fuse(&mut to_a,rates,source,act_a)?;
+                        copy_rates_and_fuse(&mut to_b,rates,source,act_b)?;
+                    }
+                    store_fused14(chunk_out,&to_a,row_count,row,0,false)?;
+                    store_fused14(chunk_out,&to_b,row_count,row,14,false)?;
+                } else {
+                    match w {
+                        5=>{
+                            let mut sums=[f32x16::splat(0.0);5];
+                            run_sections(&mut sums,data,weights,weight_panel,5,false,true,64,tail_scratch)?;
+                            store_row(chunk_out,&sums,row_count,row,5,false)?;
+                        }
+                        8=>{
+                            let mut sums=[f32x16::splat(0.0);8];
+                            run_sections(&mut sums,data,weights,weight_panel,8,false,true,64,tail_scratch)?;
+                            store_row(chunk_out,&sums,row_count,row,8,false)?;
+                        }
+                        16=>{
+                            let mut sums=[f32x16::splat(0.0);16];
+                            run_sections(&mut sums,data,weights,weight_panel,16,false,true,64,tail_scratch)?;
+                            store_row(chunk_out,&sums,row_count,row,16,false)?;
+                        }
+                        _=>return None,
+                    }
+                }
+                pos_base=pos_base.checked_add(w)?;
+            }
+        }
+        return Some(());
+    }
+    if six && weights.kind==14 {
+        let sections=groups/8;
+        let rates_len=sections.checked_mul(256)?;
+        let tail_len=256usize*16;
+        let needed=rates_len.checked_add(tail_len)?;
+        if first.len()<needed { first.try_resize(needed,0u32).ok()?; }
+        let (rates_all,tail_scratch)=first.get_mut(..needed)?.split_at_mut_checked(rates_len)?;
+        let mut to0=[0u32;368];
+        let mut to1=[0u32;368];
+        let mut to2=[0u32;368];
+        let mut to3=[0u32;368];
+        let f6_sec=sections.checked_mul(616)?;
+        for row in 0..row_count/16 {
+            let weight_panel=(row_start/16).checked_add(row)?.checked_mul(groups)?;
+            for section in 0..sections {
+                let g=section.checked_mul(8)?;
+                let at=weight_panel.checked_add(g)?;
+                let r_off=section.checked_mul(256)?;
+                write_rates_u32(rates_all.get_mut(r_off..r_off.checked_add(256)?)?,weights,at)?;
+            }
+            let mut pos_base=0usize;
+            for c in 0..panels.len() {
+                let w=*widths.get(c)?;
+                let data=panels.get(c)?;
+                if data.groups!=groups || data.six!=six { return None; }
+                let chunk_start=pos_base.checked_mul(row_count)?;
+                let chunk_len=w.checked_mul(row_count)?;
+                let chunk_out=output.get_mut(chunk_start..chunk_start.checked_add(chunk_len)?)?;
+                if w==28 && data.fused6_0.len()==f6_sec && data.fused6_1.len()==f6_sec && data.fused6_2.len()==f6_sec && data.fused6_3.len()==f6_sec {
+                    to0.get_mut(..112)?.fill(0u32);
+                    to1.get_mut(..112)?.fill(0u32);
+                    to2.get_mut(..112)?.fill(0u32);
+                    to3.get_mut(..112)?.fill(0u32);
+                    for section in 0..sections {
+                        let g=section.checked_mul(8)?;
+                        let at=weight_panel.checked_add(g)?;
+                        let (source,_)=weights.codes.get(at.checked_mul(128)?..)?.split_at_checked(1024)?;
+                        let r_off=section.checked_mul(256)?;
+                        let rates=rates_all.get(r_off..r_off.checked_add(256)?)?;
+                        let in_off=section.checked_mul(616)?;
+                        let end_off=in_off.checked_add(616)?;
+                        copy_rates_and_fuse6(&mut to0,rates,source,data.fused6_0.get(in_off..end_off)?)?;
+                        copy_rates_and_fuse6(&mut to1,rates,source,data.fused6_1.get(in_off..end_off)?)?;
+                        copy_rates_and_fuse6(&mut to2,rates,source,data.fused6_2.get(in_off..end_off)?)?;
+                        copy_rates_and_fuse6(&mut to3,rates,source,data.fused6_3.get(in_off..end_off)?)?;
+                    }
+                    store_fused6(chunk_out,&to0,row_count,row,0,false)?;
+                    store_fused6(chunk_out,&to1,row_count,row,7,false)?;
+                    store_fused6(chunk_out,&to2,row_count,row,14,false)?;
+                    store_fused6(chunk_out,&to3,row_count,row,21,false)?;
+                } else {
+                    match w {
+                        5=>{
+                            let mut sums=[f32x16::splat(0.0);5];
+                            run_sections(&mut sums,data,weights,weight_panel,5,true,false,128,tail_scratch)?;
+                            store_row(chunk_out,&sums,row_count,row,5,false)?;
+                        }
+                        8=>{
+                            let mut sums=[f32x16::splat(0.0);8];
+                            run_sections(&mut sums,data,weights,weight_panel,8,true,false,128,tail_scratch)?;
+                            store_row(chunk_out,&sums,row_count,row,8,false)?;
+                        }
+                        16=>{
+                            let mut sums=[f32x16::splat(0.0);16];
+                            run_sections(&mut sums,data,weights,weight_panel,16,true,false,128,tail_scratch)?;
+                            store_row(chunk_out,&sums,row_count,row,16,false)?;
+                        }
+                        _=>return None,
+                    }
+                }
+                pos_base=pos_base.checked_add(w)?;
+            }
+        }
+        return Some(());
+    }
+    let stride=if packed {64usize} else {128usize};
+    let needed=if six {256*28} else {128*28};
+    if first.len()<needed { first.try_resize(needed,0u32).ok()?; }
+    let scratch=first.get_mut(..needed)?;
+    for row in 0..row_count/16 {
+        let weight_panel=(row_start/16).checked_add(row)?.checked_mul(groups)?;
+        let mut pos_base=0usize;
+        for c in 0..panels.len() {
+            let w=*widths.get(c)?;
+            let data=panels.get(c)?;
+            if data.groups!=groups || data.six!=six { return None; }
+            let chunk_start=pos_base.checked_mul(row_count)?;
+            let chunk_len=w.checked_mul(row_count)?;
+            let chunk_out=output.get_mut(chunk_start..chunk_start.checked_add(chunk_len)?)?;
+            match w {
+                5=>{
+                    let mut sums=[f32x16::splat(0.0);5];
+                    run_sections(&mut sums,data,weights,weight_panel,5,six,packed,stride,scratch)?;
+                    store_row(chunk_out,&sums,row_count,row,5,false)?;
+                }
+                8=>{
+                    let mut sums=[f32x16::splat(0.0);8];
+                    run_sections(&mut sums,data,weights,weight_panel,8,six,packed,stride,scratch)?;
+                    store_row(chunk_out,&sums,row_count,row,8,false)?;
+                }
+                16=>{
+                    let mut sums=[f32x16::splat(0.0);16];
+                    run_sections(&mut sums,data,weights,weight_panel,16,six,packed,stride,scratch)?;
+                    store_row(chunk_out,&sums,row_count,row,16,false)?;
+                }
+                28=>{
+                    let mut sums=[f32x16::splat(0.0);28];
+                    run_sections(&mut sums,data,weights,weight_panel,28,six,packed,stride,scratch)?;
+                    store_row(chunk_out,&sums,row_count,row,28,false)?;
+                }
+                _=>return None,
+            }
+            pos_base=pos_base.checked_add(w)?;
+        }
+    }
+    Some(())
+}

@@ -1,0 +1,117 @@
+-- The dword-to-float boundary is explicit. This theorem starts at the
+-- converted block total and covers all subsequent scale products and FMAs.
+use Prim.Native.Nat as Nat
+from Rattle.lemmas.specs.Prelude use
+    Float, binary32, ℝ_algebra, abs, abs-≤, ≤±-abs, ◌✕◌, ℝ, ℕ, ℝ_field, 𝟘, whole, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌≤±◌,
+    ◌≡◌, ◌&◌, atom, follows, linear, whole-suc, of_≡, suc, zero, false, fin, pos
+from Rattle.lemmas.specs.Near use Near
+from Rattle.lemmas.specs.Floats use real, IsFinite, mul_add_rounds, mul_rounds, rounding_error
+from Rattle.lemmas.specs.Reals use bit, up_to, ◌✕±◌
+from RattleFloats.Value use val
+from reals.Solver.Order use abs-mul
+use RattleIeee.Arithmetic as F
+
+pub record Block : Type 0 where
+  pub dot : Float
+  pub weight : Float
+  pub activation : Float
+  pub valid : IsFinite dot × IsFinite weight × IsFinite activation
+  pub bounds : (real dot ≤± whole 524288) × (real weight ≤± whole 65504) × (real activation ≤± whole 65504)
+
+abbrev pub term : Block → ℝ
+term b = real b.dot * (real b.weight * real b.activation)
+
+abbrev pub update : Block → Float → Float
+update b acc = F.mul_add binary32 b.dot (F.mul binary32 b.weight b.activation) acc
+
+abbrev pub close : ℕ → Float → ℝ → Type 0
+close n = Near (whole n * whole 2251799813685248) (whole n * whole 2199023255552)
+
+mod _ where
+  unfolding follows
+  pub step : (n : ℕ) → n Nat.< 8192 → (b : Block) (acc : Float) (x : ℝ)
+      → close n acc x → close (suc n) (update b acc) (term b + x)
+  step n below b acc x h =
+      let (i, w, a) = b.valid in
+      let (ib, wb, ab) = b.bounds in
+      let (finite, product_error) = rounding_error
+            (mul_rounds binary32 b.weight b.activation w a) (whole 4294967296)
+            (linear (wb ✕± ab) (reify atom)) in
+      let term_size = ib ✕± (wb ✕± ab) in
+      let propagated = ib ✕± product_error in
+      let (valid, rounded) = rounding_error
+            (mul_add_rounds binary32 b.dot (F.mul binary32 b.weight b.activation) i finite acc h.0)
+            (whole 27670116110564327424)
+            (linear (up_to 8192 n omega & h.1 & term_size & propagated) (reify atom)) in
+      (valid, linear (h.1 & term_size & propagated & rounded & of_≡ (whole-suc n)) (reify atom))
+
+abbrev pub ideal : (ℕ → Block) → ℕ → ℝ
+ideal series zero = 𝟘
+ideal series (suc n) = term (series n) + ideal series n
+
+abbrev pub value : (ℕ → Block) → ℕ → Float
+value series zero = fin false 0 (pos 0)
+value series (suc n) = update (series n) (value series n)
+
+mod _ where
+  unfolding follows val
+  pub accumulate : (series : ℕ → Block) (n : ℕ) → n Nat.≤ 8192
+      → close n (value series n) (ideal series n)
+  accumulate series zero _ = (tt, linear tt (reify atom))
+  accumulate series (suc n) bound =
+    step n omega (series n) (value series n) (ideal series n) (accumulate series n omega)
+
+abbrev pub before_rounding : Block → ℝ → ℝ
+before_rounding b prior =
+    prior + abs (real b.dot) *
+        (bit 24 * abs (real b.weight * real b.activation) + bit 147)
+
+abbrev pub budget : (ℕ → Block) → ℕ → ℝ
+budget series zero = 𝟘
+budget series (suc n) =
+    let f = before_rounding (series n) (budget series n) in
+    f + bit 24 * (abs (ideal series (suc n)) + f) + bit 147
+
+abbrev pub invariant : (series : ℕ → Block) → ℕ → Type 0
+invariant series n =
+    Near (whole n * whole 2251799813685248) (budget series n) (value series n) (ideal series n)
+    × (budget series n ≤ whole n * whole 2199023255552)
+
+mod _ where
+  unfolding follows val
+  pub precise : (series : ℕ → Block) (n : ℕ) → n Nat.≤ 8192 → invariant series n
+  precise series zero _ = ((tt, linear tt (reify atom)), linear tt (reify atom))
+  precise series (suc n) bound =
+      let (previous, limit) = precise series n omega in
+      let b = series n in
+      let (i, w, a) = b.valid in
+      let (ib, wb, ab) = b.bounds in
+      let ideal_product = real b.weight * real b.activation in
+      let size = abs-≤ _ _ (wb ✕± ab) in
+      let (finite, product_error) = rounding_error
+            (mul_rounds binary32 b.weight b.activation w a) (abs ideal_product)
+            (≤±-abs ideal_product, linear size (reify atom)) in
+      let propagated = ≤±-abs (real b.dot) ✕± product_error in
+      let carry = before_rounding b (budget series n) in
+      let first_bound : carry ≤ whole n * whole 2199023255552 + whole 268435456 =
+            linear (limit & abs-≤ _ _ ib & abs-≤ _ _ (ib ✕± (wb ✕± ab)) & of_≡ (abs-mul ℝ_algebra (real b.dot) ideal_product)) (reify atom) in
+      let exact = ideal series (suc n) in
+      let exact_size = abs-≤ _ _ (accumulate series (suc n) bound).1.0 in
+      let (valid, rounded) = rounding_error
+            (mul_add_rounds binary32 b.dot (F.mul binary32 b.weight b.activation) i finite
+               (value series n) previous.0)
+            (abs exact + carry)
+            (linear (≤±-abs exact & propagated & previous.1.1 & first_bound & exact_size
+                & up_to 8192 (suc n) bound & of_≡ (whole-suc n)) (reify atom)) in
+      ((valid, ((accumulate series (suc n) bound).1.0,
+            linear (rounded & previous.1.1 & propagated) (reify atom))),
+        linear (first_bound & exact_size & up_to 8192 (suc n) bound
+            & of_≡ (whole-suc n)) (reify atom))
+
+abbrev pub Meets : Float → Float → Float → Float → Float → Type 0
+Meets code left right acc result =
+    (series : ℕ → Block) (n : ℕ) → n Nat.< 8192
+    → code ≡ (series n).dot → left ≡ (series n).weight
+    → right ≡ (series n).activation → acc ≡ value series n
+    → Near (whole (suc n) * whole 2251799813685248) (budget series (suc n))
+        result (ideal series (suc n))

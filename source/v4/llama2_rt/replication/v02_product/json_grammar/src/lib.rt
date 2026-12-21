@@ -1,0 +1,619 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+use llama2_bpe::Vocabulary;
+use llama2_gguf::{ModelConfig,end_token};
+
+// Children are indices into a postorder arena. A field carries its required bit.
+#[derive(Drop)]
+pub enum Schema {
+    Object(Vec<(Vec<u8>,usize,bool)>), Union(Vec<usize>,bool), Array(usize), Text, Number, Integer, Boolean, Null,
+    Choices(Vec<Vec<u8>>),
+}
+
+#[derive(Drop)]
+pub struct VocabIndex {
+    buckets: Vec<Vec<u32>>,
+    vocab: usize,
+}
+
+impl VocabIndex {
+    pub fn build(table:&Vocabulary<'_>,config:&ModelConfig)->Option<Self> {
+        if config.vocab>262144 { return None; }
+        let mut buckets:Vec<Vec<u32>>=Vec::new();
+        buckets.try_reserve_exact(256).ok()?;
+        for _ in 0..256usize { buckets.push(Vec::new()); }
+        for index in 0..config.vocab {
+            if index>0xffffffff || end_token(config,index as u32) { continue; }
+            let text=table.token_text(index)?;
+            let Some(&first)=text.first() else { continue; };
+            buckets.get_mut(first as usize)?.push(index as u32);
+        }
+        Some(Self { buckets, vocab:config.vocab })
+    }
+}
+
+#[derive(Drop)]
+struct Mask { state:usize, allowed:Vec<u32>, costs:Vec<u32>, longest:usize }
+
+#[derive(Drop)]
+pub struct Decoder {
+    rows:Vec<Vec<u16>>,
+    distance:Vec<usize>,
+    state:usize,
+    masks:Vec<Mask>,
+    saved:Vec<(u32,f32)>,
+    replace:usize,
+    comparisons:usize,
+    pub automatic:bool,
+    line_start:bool,
+    matched:usize,
+    candidate:usize,
+    array:bool,
+    parallel:bool,
+}
+
+// Text holds back a possible marker suffix. Start strips the indicated
+// suffix from pending + current bytes, skipping marker bytes and
+// retaining the indicated number of JSON bytes from that suffix.
+// Length strips the same suffix but emits no incomplete invocation.
+#[derive(Clone,Copy)]
+pub enum Transfer {
+    Text(usize),
+    Start(usize,usize,usize),
+    Length(usize),
+}
+
+// Zero is the dead state. State one has no outgoing transitions.
+const ACCEPT:usize=1;
+const ROW_LIMIT:usize=2048;
+const CALL_LIMIT:usize=4;
+
+fn quoted(text:&[u8])->Option<Vec<u8>> {
+    std::str::from_utf8(text).ok()?;
+    let mut bytes=Vec::new();
+    bytes.push(34);
+    for &b in text {
+        if b==34 || b==92 { bytes.push(92); }
+        if b<32 {
+            bytes.extend_from_slice(b"\\u00");
+            let digits=b"0123456789abcdef";
+            bytes.push(*digits.get((b/16) as usize)?);
+            bytes.push(*digits.get((b%16) as usize)?);
+        } else { bytes.push(b); }
+    }
+    bytes.push(34);
+    Some(bytes)
+}
+
+// A conservative proof of exclusivity on decoded JSON values. Integer and
+// number overlap, as do two arrays (both permit the empty array).
+fn category(node:&Schema)->u8 {
+    match node {
+        Schema::Object(_)=>1, Schema::Array(_)=>2, Schema::Text=>3, Schema::Choices(_)=>3,
+        Schema::Number=>4, Schema::Integer=>4, Schema::Boolean=>5, Schema::Null=>6,
+        Schema::Union(_,_)=>0,
+    }
+}
+
+fn disjoint(nodes:&[Schema],a:usize,b:usize)->Option<bool> {
+    let left=nodes.get(a)?;
+    let right=nodes.get(b)?;
+    let x=category(left);
+    let y=category(right);
+    if x==0 || y==0 { return Some(false); }
+    if x!=y { return Some(true); }
+    if let Schema::Choices(first)=left {
+        if let Schema::Choices(second)=right {
+            for v in first { for w in second { if v==w { return Some(false); } } }
+            return Some(true);
+        }
+    }
+    if let Schema::Object(first)=left {
+        if let Schema::Object(second)=right {
+            for (key,i,required) in first {
+                if !*required || *i>=a { continue; }
+                for (name,j,needed) in second {
+                    if *needed && *j<b && key==name && disjoint(nodes,*i,*j)? { return Some(true); }
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+impl Decoder {
+    fn row(&mut self)->Option<usize> {
+        let id=self.rows.len();
+        if id>=ROW_LIMIT { return None; }
+        let mut edges=Vec::new();
+        edges.try_resize(256,0u16).ok()?;
+        self.rows.push(edges);
+        Some(id)
+    }
+
+    fn edge(&mut self,from:usize,b:u8,to:usize)->Option<()> {
+        if to==0 || to>=self.rows.len() || to>=ROW_LIMIT { return None; }
+        let entry=self.rows.get_mut(from)?.get_mut(b as usize)?;
+        if *entry!=0 && *entry!=to as u16 { return None; }
+        *entry=to as u16;
+        Some(())
+    }
+
+    fn span(&mut self,from:usize,low:u8,high:u8,to:usize)->Option<()> {
+        for byte in low..=high { self.edge(from,byte,to)?; }
+        Some(())
+    }
+
+    fn copy_edges(&mut self,from:usize,to:usize)->Option<()> {
+        for b in 0..=255u8 {
+            let next=*self.rows.get(from)?.get(b as usize)?;
+            if next!=0 { self.edge(to,b,next as usize)?; }
+        }
+        Some(())
+    }
+
+    fn prefix(&mut self,byte:u8,to:usize)->Option<usize> {
+        let start=self.row()?;
+        self.edge(start,byte,to)?;
+        Some(start)
+    }
+
+    // All alternatives include their closing quote or are complete keywords.
+    fn word(&mut self,mut state:usize,bytes:&[u8],to:usize)->Option<()> {
+        let (&last,body)=bytes.split_last()?;
+        for &b in body {
+            let next=*self.rows.get(state)?.get(b as usize)?;
+            if next==0 {
+                let child=self.row()?;
+                self.edge(state,b,child)?;
+                state=child;
+            } else { state=next as usize; }
+        }
+        self.edge(state,last,to)
+    }
+
+    fn string(&mut self,to:usize)->Option<usize> {
+        let body=self.row()?;
+        let escape=self.row()?;
+        self.edge(body,34,to)?;
+        self.edge(body,92,escape)?;
+        for &b in b"\"\\/bfnrt" { self.edge(escape,b,body)?; }
+        self.span(body,32,33,body)?;
+        self.span(body,35,91,body)?;
+        self.span(body,93,127,body)?;
+        // UTF-8 scalar values, including split tokens. Exclude overlong
+        // encodings, surrogate code points and code points above U+10FFFF.
+        let one=self.row()?;
+        let two=self.row()?;
+        let three=self.row()?;
+        self.span(one,128,191,body)?;
+        self.span(two,128,191,one)?;
+        self.span(three,128,191,two)?;
+        self.span(body,194,223,one)?;
+        self.span(body,225,236,two)?;
+        self.span(body,238,239,two)?;
+        self.span(body,241,243,three)?;
+        for &(lead,low,high,next) in &[(224u8,160u8,191u8,one),(237,128,159,one),
+                                       (240,144,191,two),(244,128,143,two)] {
+            let special=self.row()?;
+            self.edge(body,lead,special)?;
+            self.span(special,low,high,next)?;
+        }
+        self.prefix(34,body)
+    }
+
+    // The continuation is an object or array delimiter row. Copy only
+    // completed-number exits. No epsilon edges or runtime stack are needed.
+    fn numeric(&mut self,to:usize,fraction:bool)->Option<usize> {
+        let zero=self.row()?;
+        let digits=self.row()?;
+        let unsigned=self.row()?;
+        self.edge(unsigned,48,zero)?;
+        self.span(unsigned,49,57,digits)?;
+        self.span(digits,48,57,digits)?;
+        self.copy_edges(to,zero)?;
+        self.copy_edges(to,digits)?;
+        if fraction {
+            let point=self.row()?;
+            let decimals=self.row()?;
+            self.edge(zero,46,point)?;
+            self.edge(digits,46,point)?;
+            self.span(point,48,57,decimals)?;
+            self.span(decimals,48,57,decimals)?;
+            self.copy_edges(to,decimals)?;
+        }
+        let start=self.prefix(45,unsigned)?;
+        self.copy_edges(unsigned,start)?;
+        Some(start)
+    }
+
+    // A work list of paired states handles common prefixes and cycles.
+    // Reuse identical continuations. The same row budget covers all products.
+    fn merge_states(&mut self,left:usize,right:usize)->Option<usize> {
+        let start=self.row()?;
+        let mut pairs=Vec::new();
+        pairs.push((left,right,start));
+        let mut cursor=0usize;
+        while let Some(&(a,b,out))=pairs.get(cursor) {
+            cursor=cursor.checked_add(1)?;
+            for byte in 0..=255u8 {
+                let x=*self.rows.get(a)?.get(byte as usize)? as usize;
+                let y=*self.rows.get(b)?.get(byte as usize)? as usize;
+                let mut target=x.max(y);
+                if x!=0 && y!=0 && x!=y {
+                    if x==ACCEPT || y==ACCEPT { return None; }
+                    target=0;
+                    for &(p,q,id) in &pairs {
+                        self.comparisons=self.comparisons.checked_add(1)?;
+                        if self.comparisons>2000000 { return None; }
+                        if x==p && y==q { target=id; break; }
+                    }
+                    if target==0 {
+                        target=self.row()?;
+                        pairs.push((x,y,target));
+                    }
+                }
+                if target!=0 { self.edge(out,byte,target)?; }
+            }
+        }
+        Some(start)
+    }
+
+    fn object(&mut self,nodes:&[Schema],fields:&[(Vec<u8>,usize,bool)],index:usize,to:usize,depth:usize)->Option<usize> {
+        let mut keys=0usize;
+        let mut may_close=true;
+        let mut count=fields.len();
+        while count>0 {
+            count=count.checked_sub(1)?;
+            let (name,child,required)=fields.get(count)?;
+            if *child>=index { return None; }
+            let after=self.row()?;
+            if may_close { self.edge(after,125,to)?; }
+            if keys!=0 { self.edge(after,44,keys)?; }
+            let value=self.build(nodes,*child,after,depth.checked_add(1)?)?;
+            let colon=self.prefix(58,value)?;
+            let key=self.row()?;
+            self.word(key,&quoted(name)?,colon)?;
+            // The comma only leads to another key, never to a closing brace.
+            keys=if !*required && keys!=0 { self.merge_states(key,keys)? } else { key };
+            if *required { may_close=false; }
+        }
+        let first=self.row()?;
+        if keys!=0 { self.copy_edges(keys,first)?; }
+        if may_close { self.edge(first,125,to)?; }
+        self.prefix(123,first)
+    }
+
+    fn build(&mut self,nodes:&[Schema],index:usize,to:usize,depth:usize)->Option<usize> {
+        if depth>=12 { return None; }
+        match nodes.get(index)? {
+            Schema::Object(fields)=>self.object(nodes,fields,index,to,depth),
+            Schema::Union(children,exclusive)=>{
+                let mut start=0usize;
+                for i in 0..children.len() {
+                    let child=*children.get(i)?;
+                    if child>=index { return None; }
+                    if *exclusive {
+                        for j in 0..i {
+                            if !disjoint(nodes,child,*children.get(j)?)? { return None; }
+                        }
+                    }
+                    let branch=self.build(nodes,child,to,depth+1)?;
+                    start=if start==0 { branch } else { self.merge_states(start,branch)? };
+                }
+                if start==0 { return None; }
+                Some(start)
+            }
+            Schema::Array(child)=>{
+                if *child>=index { return None; }
+                let repeat=self.row()?;
+                let after=self.prefix(93,to)?;
+                self.edge(after,44,repeat)?;
+                let item=self.build(nodes,*child,after,depth+1)?;
+                self.copy_edges(item,repeat)?;
+                self.edge(item,93,to)?;
+                self.prefix(91,item)
+            }
+            Schema::Text=>self.string(to),
+            Schema::Number=>self.numeric(to,true),
+            Schema::Integer=>self.numeric(to,false),
+            Schema::Boolean=>{
+                let start=self.row()?;
+                self.word(start,b"false",to)?;
+                self.word(start,b"true",to)?;
+                Some(start)
+            }
+            Schema::Null=>{
+                let start=self.row()?;
+                self.word(start,b"null",to)?;
+                Some(start)
+            }
+            Schema::Choices(values)=>{
+                if values.is_empty() { return None; }
+                let start=self.row()?;
+                for value in values { self.word(start,&quoted(value)?,to)?; }
+                Some(start)
+            }
+        }
+    }
+
+    // Reverse breadth-first search. BPE construction guarantees every byte
+    // has a token, so byte distance is a conservative token budget.
+    fn distances(&mut self)->Option<()> {
+        let mut incoming:Vec<Vec<usize>>=Vec::new();
+        for _ in &self.rows { incoming.push(Vec::new()); }
+        for i in 0..self.rows.len() {
+            for &target in &self.rows[i] {
+                if target!=0 { incoming.get_mut(target as usize)?.push(i); }
+            }
+        }
+        self.distance.try_resize(self.rows.len(),usize::MAX).ok()?;
+        *self.distance.get_mut(ACCEPT)?=0;
+        let mut queue=Vec::new();
+        queue.push(ACCEPT);
+        let mut read=0usize;
+        while let Some(&id)=queue.get(read) {
+            let cost=self.distance.get(id)?.checked_add(1)?;
+            for &previous in incoming.get(id)? {
+                let slot=self.distance.get_mut(previous)?;
+                if *slot==usize::MAX {
+                    *slot=cost;
+                    queue.push(previous);
+                }
+            }
+            read=read.checked_add(1)?;
+        }
+        Some(())
+    }
+
+    pub fn compile(nodes:&[Schema],limit:usize,parallel:bool)->Option<Self> {
+        let root=nodes.len().checked_sub(1)?;
+        if nodes.len()>256 { return None; }
+        let mut decoder=Self { rows:Vec::new(),distance:Vec::new(),state:0,masks:Vec::new(),saved:Vec::new(),replace:0,comparisons:0,automatic:false,line_start:true,matched:0,candidate:0,array:false,parallel };
+        decoder.row()?;
+        decoder.row()?;
+        decoder.state=decoder.build(nodes,root,ACCEPT,0)?;
+        // Root values must start with an object, including every union arm.
+        for b in 0..=255u8 {
+            if b!=123 && *decoder.rows.get(decoder.state)?.get(b as usize)?!=0 { return None; }
+        }
+        if parallel { decoder.batch()?; }
+        decoder.distances()?;
+        if *decoder.distance.get(decoder.state)? >limit { return None; }
+        Some(decoder)
+    }
+
+    // Keep the object entry for single calls. Copy its transitions once
+    // per array position, redirecting ACCEPT to a bounded separator row.
+    // The union and its pair comparisons are built just once. Install '['
+    // last so a nested batch cannot re-enter through the object root.
+    fn batch(&mut self)->Option<()> {
+        let count=self.rows.len();
+        if count>ROW_LIMIT { return None; }
+        let mut next=0usize;
+        for _ in 0..CALL_LIMIT {
+            let offset=self.rows.len().checked_sub(1)?;
+            let mut separator=Vec::new();
+            separator.try_resize(256,0u16).ok()?;
+            *separator.get_mut(93)?=ACCEPT as u16;
+            if next>0xffff { return None; }
+            *separator.get_mut(44)?=next as u16;
+            self.rows.push(separator);
+            for index in 2..count {
+                let mut edges=Vec::new();
+                edges.try_reserve_exact(256).ok()?;
+                for &target in self.rows.get(index)? {
+                    let id=if target==0 { 0 } else { offset.checked_add(target as usize)? };
+                    if id>0xffff { return None; }
+                    edges.push(id as u16);
+                }
+                self.rows.push(edges);
+            }
+            next=offset.checked_add(self.state)?;
+        }
+        if next>0xffff { return None; }
+        *self.rows.get_mut(self.state)?.get_mut(91)?=next as u16;
+        Some(())
+    }
+
+    pub fn can_start(&self,remaining:usize)->Option<bool> {
+        Some(*self.distance.get(self.state)?<=remaining)
+    }
+
+    // A marker can span ordinary BPE pieces or
+    // share a piece with the preceding line and the start of the JSON.
+    pub fn scan(&mut self,bytes:&[u8],marker:&[u8],remaining:usize)->Option<(Transfer,bool)> {
+        let mut start=0usize;
+        let mut strip=bytes.len();
+        let mut found=false;
+        let mut prefix=0usize;
+        let mut state=self.state;
+        for i in 0..bytes.len() {
+            let byte=*bytes.get(i)?;
+            // Only the compact wire prefix commits a bare line to the DFA.
+            // Until then Text holds those bytes, even across token boundaries.
+            if self.candidate==0 {
+                self.array=self.parallel && byte==91;
+            }
+            let wire:&[u8]=if self.array { b"[{\"name\":\"" } else { b"{\"name\":\"" };
+            if (self.line_start || self.candidate!=0) && byte==*wire.get(self.candidate)? {
+                self.candidate=self.candidate.checked_add(1)?;
+            } else { self.candidate=0; }
+            if self.candidate==wire.len() {
+                start=i.checked_add(1)?;
+                prefix=wire.len();
+                strip=bytes.len().checked_sub(start)?.checked_add(prefix)?;
+                state=self.walk(wire)?;
+                found=true;
+                break;
+            }
+            if byte==10 || byte==13 { self.line_start=true; }
+            else if byte!=32 && byte!=9 { self.line_start=false; }
+            if byte==*marker.get(self.matched)? { self.matched=self.matched.checked_add(1)?; }
+            else { self.matched=if byte==60 { 1 } else { 0 }; }
+            if self.matched==marker.len() {
+                start=i.checked_add(1)?;
+                strip=bytes.len().checked_sub(start)?.checked_add(self.matched)?;
+                found=true;
+                break;
+            }
+        }
+        if !found { return Some((Transfer::Text(self.candidate.max(self.matched)),false)); }
+        self.automatic=false;
+        while prefix==0 {
+            let Some(&byte)=bytes.get(start) else { break; };
+            if byte!=32 && byte!=9 && byte!=10 && byte!=13 { break; }
+            start=start.checked_add(1)?;
+        }
+        let budget=remaining.checked_sub(1)?;
+        let mut end=start;
+        let mut usable=None;
+        if *self.distance.get(state)?<=budget { usable=Some((state,end)); }
+        while let Some(&byte)=bytes.get(end) {
+            state=*self.rows.get(state)?.get(byte as usize)? as usize;
+            if state==0 { break; }
+            end=end.checked_add(1)?;
+            if *self.distance.get(state)?<=budget { usable=Some((state,end)); }
+        }
+        let Some((state,end))=usable else { return Some((Transfer::Length(strip),false)); };
+        self.state=state;
+        let skip=strip.checked_sub(bytes.len().checked_sub(start)?)?.checked_sub(prefix)?;
+        let length=end.checked_sub(start)?.checked_add(prefix)?;
+        Some((Transfer::Start(strip,skip,length),state==ACCEPT))
+    }
+
+    pub fn accepts(&self,bytes:&[u8])->bool { self.walk(bytes)==Some(ACCEPT) }
+
+    fn walk(&self,bytes:&[u8])->Option<usize> {
+        if bytes.is_empty() { return None; }
+        let mut id=self.state;
+        for &b in bytes {
+            id=*self.rows.get(id)?.get(b as usize)? as usize;
+            if id==0 { return None; }
+        }
+        Some(id)
+    }
+
+    fn store_mask(&mut self,mask:Mask)->Option<usize> {
+        let count=self.masks.len();
+        if count<64 { self.masks.push(mask); return Some(count); }
+        let slot=self.replace;
+        *self.masks.get_mut(slot)?=mask;
+        self.replace=slot.checked_add(1)?%64;
+        Some(slot)
+    }
+
+    fn cached(&mut self,table:&Vocabulary<'_>,config:&ModelConfig)->Option<usize> {
+        for index in 0..self.masks.len() {
+            if self.masks[index].state==self.state { return Some(index); }
+        }
+        if config.vocab>262144 { return None; }
+        let mut allowed=Vec::new();
+        let mut costs=Vec::new();
+        let mut longest=0usize;
+        for index in 0..config.vocab {
+            if index>0xffffffff || end_token(config,index as u32) { continue; }
+            let Some(next)=self.walk(table.token_text(index)?) else { continue; };
+            let cost=*self.distance.get(next)?;
+            if cost==usize::MAX || cost>0xffffffff { continue; }
+            longest=longest.max(cost);
+            allowed.push(index as u32);
+            costs.push(cost as u32);
+        }
+        self.store_mask(Mask {state:self.state,allowed,costs,longest})
+    }
+
+    fn cached_indexed(&mut self,table:&Vocabulary<'_>,config:&ModelConfig,index:&VocabIndex)->Option<usize> {
+        for slot in 0..self.masks.len() {
+            if self.masks[slot].state==self.state { return Some(slot); }
+        }
+        if config.vocab>262144 || index.vocab!=config.vocab { return None; }
+        let mut allowed=Vec::new();
+        let mut costs=Vec::new();
+        let mut longest=0usize;
+        for byte in 0..256usize {
+            let first_next=*self.rows.get(self.state)?.get(byte)? as usize;
+            if first_next==0 { continue; }
+            for &id in index.buckets.get(byte)? {
+                let text=table.token_text(id as usize)?;
+                let mut next=first_next;
+                let mut ok=true;
+                for &b in text.get(1..)? {
+                    next=*self.rows.get(next)?.get(b as usize)? as usize;
+                    if next==0 { ok=false; break; }
+                }
+                if !ok { continue; }
+                let cost=*self.distance.get(next)?;
+                if cost==usize::MAX || cost>0xffffffff { continue; }
+                longest=longest.max(cost);
+                allowed.push(id);
+                costs.push(cost as u32);
+            }
+        }
+        self.store_mask(Mask {state:self.state,allowed,costs,longest})
+    }
+
+    fn apply_mask(&mut self,slot:usize,logits:&mut [f32],remaining:usize)->Option<()> {
+        let budget=remaining.checked_sub(1)?;
+        let mask=self.masks.get(slot)?;
+        let saved=&mut self.saved;
+        saved.clear();
+        let check_budget=mask.longest>budget;
+        for k in 0..mask.allowed.len() {
+            if check_budget && (*mask.costs.get(k)? as usize)>budget { continue; }
+            let raw=*mask.allowed.get(k)?;
+            let val=*logits.get(raw as usize)?;
+            if val.is_finite() { saved.push((raw,val)); }
+        }
+        if saved.is_empty() { return None; }
+        logits.fill(f32::NEG_INFINITY);
+        for &(id,val) in &*saved {
+            *logits.get_mut(id as usize)?=val;
+        }
+        Some(())
+    }
+
+    pub fn mask(&mut self,table:&Vocabulary<'_>,config:&ModelConfig,logits:&mut [f32],remaining:usize)->Option<()> {
+        if logits.len()!=config.vocab || self.state==ACCEPT { return None; }
+        let slot=self.cached(table,config)?;
+        self.apply_mask(slot,logits,remaining)
+    }
+
+    pub fn mask_indexed(&mut self,table:&Vocabulary<'_>,config:&ModelConfig,index:&VocabIndex,logits:&mut [f32],remaining:usize)->Option<()> {
+        if logits.len()!=config.vocab || self.state==ACCEPT { return None; }
+        let slot=self.cached_indexed(table,config,index)?;
+        self.apply_mask(slot,logits,remaining)
+    }
+
+    pub fn choose_greedy(&mut self,table:&Vocabulary<'_>,config:&ModelConfig,index:&VocabIndex,logits:&[f32],remaining:usize)->Option<usize> {
+        if logits.len()!=config.vocab || self.state==ACCEPT { return None; }
+        let budget=remaining.checked_sub(1)?;
+        let slot=self.cached_indexed(table,config,index)?;
+        let mask=self.masks.get(slot)?;
+        let check_budget=mask.longest>budget;
+        let mut best:Option<(usize,f32)>=None;
+        for k in 0..mask.allowed.len() {
+            if check_budget && (*mask.costs.get(k)? as usize)>budget { continue; }
+            let id=*mask.allowed.get(k)? as usize;
+            let val=*logits.get(id)?;
+            if !val.is_finite() { continue; }
+            match best {
+                None=>{ best=Some((id,val)); }
+                Some((best_id,best_val))=>{
+                    if val>best_val || (val==best_val && id<best_id) {
+                        best=Some((id,val));
+                    }
+                }
+            }
+        }
+        Some(best?.0)
+    }
+
+    pub fn advance(&mut self,table:&Vocabulary<'_>,config:&ModelConfig,index:usize,remaining:usize)->Option<bool> {
+        if index>=config.vocab || index>0xffffffff || end_token(config,index as u32) { return None; }
+        let next=self.walk(table.token_text(index)?)?;
+        if *self.distance.get(next)? >remaining.checked_sub(1)? { return None; }
+        self.state=next;
+        Some(next==ACCEPT)
+    }
+}

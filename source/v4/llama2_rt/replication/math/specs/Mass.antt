@@ -1,0 +1,60 @@
+use Prim.Native.Nat as Nat
+from Rattle.lemmas.specs.Prelude use
+    Float, binary32, ℝ, ℕ, ℝ_field, 𝟘, 𝟙, whole, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌≤±◌,
+    ◌&◌, ◌✕◌, atom, follows, linear, whole-suc, of_≡, suc, zero, false, fin, pos,
+    multiple, In, ◌≡◌
+from Rattle.lemmas.specs.Floats use real, IsFinite, add_rounds, rounding_error
+from Rattle.lemmas.specs.Reals use bit, up_to
+from RattleFloats.Value use val
+use RattleIeee.Arithmetic as F
+
+pub record Mass : Type 0 where
+  pub term : Float
+  pub finite : IsFinite term
+  pub range : In 𝟘 𝟙 (real term)
+
+abbrev pub total : (ℕ → Mass) → ℕ → Float
+total series zero = fin false 0 (pos 0)
+total series (suc n) = F.add binary32 (total series n) (series n).term
+
+abbrev pub exact : (ℕ → Mass) → ℕ → ℝ
+exact series zero = 𝟘
+exact series (suc n) = exact series n + real (series n).term
+
+abbrev pub Good : ℕ → Float → ℝ → Type 0
+Good n a b = IsFinite a × In 𝟘 (whole n) b ×
+    (real a - b ≤± whole n * (whole 3 * bit 25 * b + bit 145))
+
+mod _ where
+  unfolding follows val
+  pub sum_bound : (series : ℕ → Mass) (n : ℕ) → n Nat.≤ 8192
+      → Good n (total series n) (exact series n)
+  sum_bound series zero _ = (tt, linear tt (reify atom), linear tt (reify atom))
+  sum_bound series (suc n) limit =
+      let (finite, range, previous) = sum_bound series n omega in
+      let x = series n in
+      let h = up_to 8192 n omega in
+      let b = exact series n in
+      let z = b + real x.term in
+      let next = of_≡ (whole-suc n) in
+      let safe : In 𝟘 (whole (suc n)) z = linear (range & x.range & next) (reify atom) in
+      let (valid, err) = rounding_error (add_rounds binary32 (total series n) x.term finite x.finite)
+           ((𝟙 + bit 10) * z + bit 132)
+           (linear (h & previous & h.1 ✕ range.0 & x.range & range) (reify atom)) in
+      (valid, safe, linear (err & next & previous & multiple z next & h.0 ✕ x.range.0
+                                & safe.0) (reify atom))
+
+  pub relative : (series : ℕ → Mass) (n : ℕ) → n Nat.≤ 8192 → 𝟙 ≤ whole {R = ℝ} n → 𝟙 ≤ real (total series n)
+      → real (total series n) - exact series n ≤± whole 2 * whole n * bit 24 * real (total series n)
+  relative series n limit count anchored =
+      let h = sum_bound series n limit in
+      let b = exact series n in
+      let s = real (total series n) in
+      let small : b ≤ (𝟙 + bit 8) * s =
+           linear (h.2 & (up_to 8192 n limit).1 ✕ h.1.0 & up_to 8192 n limit & anchored) (reify atom) in
+      linear (h.2 & count & anchored & count ✕ small & small & count ✕ anchored)
+          (reify atom)
+
+abbrev pub Advances : Float → Float → Float → Type 0
+Advances a b result = (series : ℕ → Mass) (n : ℕ) → n Nat.< 8192
+    → a ≡ total series n → b ≡ (series n).term → Good (suc n) result (exact series (suc n))

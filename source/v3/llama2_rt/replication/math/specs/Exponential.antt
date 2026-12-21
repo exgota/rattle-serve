@@ -1,0 +1,63 @@
+use Rattle.core.specs.Numbers.Elementary as Elementary
+from Rattle.lemmas.specs.Prelude use
+    Float, binary32, ℝ, ℝ_field, ℝ_archimedean, ℝ_complete, 𝟘, 𝟙, whole,
+    In, abs-≤, ≤±-abs, ≤±_stable, atom, linear, follows, of_≡, rat, refl, subst,
+    ◌≡◌, ◌&◌, ◌+◌, ◌-◌, ◌*◌, ◌≤±◌, ◌≤◌
+from Rattle.lemmas.specs.Floats use IsFinite, Rounds, real, rounding_error
+from Rattle.lemmas.specs.Reals use bit
+from RattleFloats.Ieee use fin, inf, nan
+from RattleFloats.Value use largest
+from RattleFloats.Proofs.Real use rat_reflects
+from RattleFloats.Proofs.RoundRat use HasVal-round_rat
+from RattleFloats.Rounds use Within, RoundsWithin, round_rat
+from reals.Rational.Rat use ℚ
+use reals.Rational.Rat as Q
+from std.HLevel use Stable
+from reals.Analysis.Exp use exp
+from Rattle.transformer_math.specs.Softmax use approximate_exp, shifted_range
+
+pub stable : (x : Float) → Stable (IsFinite x)
+stable (fin _ _ _) _ = tt
+stable (inf _) h = h (λ absurdity. absurdity)
+stable (nan _ _ _) h = h (λ absurdity. absurdity)
+
+mod _ where
+  unfolding follows Within
+  pub rounded : (x : ℝ) (q : ℚ) → In 𝟘 𝟙 x → Within 52 x q
+      → IsFinite (round_rat binary32 q) × (real (round_rat binary32 q) - x ≤± whole 2 * bit 24)
+  rounded x q range near =
+      let absolute = abs-≤ x x (linear range (reify atom)) in
+      let close : rat q - x ≤± bit 52 * x = linear
+          (absolute & near & ≤±-abs (rat q - x)) (reify atom) in
+      let nonnegative = rat_reflects Q.𝟘 q (linear (close & range) (reify atom)) in
+      let small = rat_reflects q (largest binary32) (linear (close & range) (reify atom)) in
+      let rounds : Rounds binary32 (round_rat binary32 q) (rat q) =
+            (q, λ _. HasVal-round_rat binary32 q nonnegative small, refl) in
+      let (valid, error) = rounding_error rounds (𝟙 + bit 52) (linear (close & range) (reify atom)) in
+      (valid, linear (error & close & range) (reify atom))
+
+pub exponential : (x y : ℝ) (b : Float)
+    → x ≤ 𝟘 → y ≤ 𝟘 → y - x ≤± bit 24 * (𝟘 - x) + bit 147
+    → RoundsWithin binary32 52 (exp y) b
+    → IsFinite b × (real b - exp x ≤± whole 4 * bit 24)
+unfolding RoundsWithin
+exponential x y b left right close near =
+    let range = shifted_range y right in
+    (stable b λ failed. near λ (q, given, result).
+        failed (subst IsFinite result (rounded (exp y) q range given).0),
+      approximate_exp x y (real b) left right close
+        (≤±_stable _ _ λ failed. near λ (q, given, result).
+          failed (subst (λ v. real v - exp y ≤± whole 2 * bit 24) result
+            (rounded (exp y) q range given).1)))
+
+abbrev pub Shifted : Float → Float → Type 1
+Shifted arg result =
+    IsFinite arg → real arg ≤ 𝟘 → (x : ℝ) → x ≤ 𝟘
+    → real arg - x ≤± bit 24 * (𝟘 - x) + bit 147
+    → IsFinite result × (real result - exp x ≤± whole 4 * bit 24)
+
+pub from_contract : (arg result : Float) → Elementary.Near32 (Elementary.exp arg) result → Shifted arg result
+from_contract (fin s m e) result h _ right x left close =
+    exponential x (real (fin s m e)) result left right close h
+from_contract (inf _) result h bad _ _ _ _ = absurd bad
+from_contract (nan _ _ _) result h bad _ _ _ _ = absurd bad

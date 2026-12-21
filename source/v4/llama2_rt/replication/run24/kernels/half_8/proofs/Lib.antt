@@ -1,0 +1,31 @@
+-- Copyright 2026 Anthropic PBC
+-- Modified for rattle-serve kernel proofs and application contracts.
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+mod Products
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use ℕ
+use Rattle.half_8.crate.assembly as assembly
+use Rattle.half_8.crate.needs as needs
+from native.List use get_elem?-eq-get_or, get_or-set-ne, get_or-set_same
+
+pub products-asm-by_hand {𝓁} : assembly.products {𝓁}
+products-asm-by_hand _ to weights input valid same_length =
+    Products.implements {𝓁} to.old weights.now input.now valid same_length
+
+pub products-loop-index-preserved {𝓁} : needs.products-loop-index-preserved-goal {𝓁}
+products-loop-index-preserved known =
+    let (same_end, done, left) = known.loop-index.invariant in
+    (same_end,
+      λ i is_done. grind (get_elem?-eq-get_or {A = ℕ} _ 0, get_or-set-ne, get_or-set_same),
+      λ i is_left. grind get_or-set-ne)
+
+pub products-returns {𝓁} : needs.products-returns-goal {𝓁}
+products-returns known i is_in = rw (← known.loop-index.invariant.0, known.end-to) (known.loop-index.invariant.1 i omega)
+
+pub accumulate-returns {𝓁} : needs.accumulate-returns-goal {𝓁}
+unfolding RattleAssembly.State.lane
+accumulate-returns known = grind_qf

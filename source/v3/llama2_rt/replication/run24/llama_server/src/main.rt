@@ -1,0 +1,201 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+use std::net::TcpStream;
+use std::fs::File;
+use std::ffi::RefOsStr;
+use std::os::unix::fs::FileExt;
+use batch_workers::Worker;
+use qwen_weights::Model;
+use llama2_bpe::Vocabulary;
+use protocol::{Call,Request,Output};
+mod sampling;
+mod chat;
+mod scheduler;
+use std::net::TcpListener;
+use scheduler::{Job,Mailbox,Wake};
+
+#[derive(Drop)]
+struct Service<'a> {
+    table:&'a Vocabulary<'a>,
+    vocab_index:Option<json_grammar::VocabIndex>,
+    model:&'a Model,
+    name:&'a [u8],
+    chat:Option<chat::Profile>,
+    capacity:usize,
+    listener:TcpListener,
+    key:&'a [u8],
+    wake:Wake,
+}
+
+#[unconfined]
+fn pause() { let _=std::thread::try_sleep(std::time::Duration::from_millis(1)); }
+
+#[unconfined]
+fn deliver(s:&mut TcpStream,service:&Service<'_>,mailbox:&Mailbox,request:&Request,output:&mut Output)->Option<()> {
+    let mut polls=0usize;
+    loop {
+        let mut pending=Vec::new();
+        let (done,stop,failed,queued,listener)={
+            let mut c=mailbox.state.lock();
+            output.cached=c.cached;
+            output.merged=c.merged;
+            std::mem::swap(&mut pending,&mut c.output);
+            let queued=c.job.is_some();
+            let listener=if pending.is_empty() && !c.done && !c.failed && !queued {
+                Some(mailbox.changed.listen())
+            } else { None };
+            (c.done,c.stop,c.failed,queued,listener)
+        };
+        if failed { return None; }
+        for &(id,transfer) in &pending {
+            let end=llama2_gguf::end_token(&service.model.config,id);
+            let bytes:&[u8]=if end { b"" } else { service.table.token_bytes(id)? };
+            output.token(s,id,bytes,&request.stops,transfer)?;
+            if output.stopped { return output.finish(s,true); }
+        }
+        if done { return output.finish(s,stop); }
+        if pending.is_empty() {
+            if !queued || polls%20==0 {
+                s.set_nonblocking(true).ok()?;
+                let mut data=[0u8;1];
+                let probe=s.peek(&mut data);
+                s.set_nonblocking(false).ok()?;
+                // A client may finish sending its request and still read its
+                // response. Probe a streaming peer with an SSE comment on EOF.
+                match probe {
+                    Ok(0)=>{ if request.stream { output.heartbeat(s)?; } }
+                    Err(e)=>{ if e.kind()!=std::io::ErrorKind::WouldBlock { return None; } }
+                    _=>{}
+                }
+            }
+            if let Some(waiter)=listener {
+                waiter.wait();
+            } else {
+                polls=polls.wrapping_add(1);
+                pause();
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn serve(s:&mut TcpStream,service:&Service<'_>,mailbox:&Mailbox,ticket:u64) {
+    let request=match protocol::receive(s,service.key) {
+        Err(code)=>{protocol::fail(s,code);return;},
+        Ok(Call::Health)=>{let _=protocol::health(s);return;},
+        Ok(Call::Models)=>{let _=protocol::models(s,service.name);return;},
+        Ok(Call::Generate(req))=>req,
+    };
+    if !request.model.is_empty() && request.model.as_slice()!=service.name { protocol::fail(s,404);return; }
+    if request.chat && service.chat.is_none() { protocol::fail(s,400);return; }
+    let decoder=if request.schema.is_empty() { None } else {
+        if service.model.config.vocab>262144 { protocol::fail(s,400); return; }
+        let Some(mut value)=json_grammar::Decoder::compile(&request.schema,if request.automatic { usize::MAX } else { request.limit },request.parallel) else {
+            protocol::fail(s,400); return;
+        };
+        value.automatic=request.automatic;
+        Some(value)
+    };
+    let created=protocol::now();
+    let Some(ids)=chat::prompt(service.table,&service.model.config,&request,created,service.chat) else { protocol::fail(s,400);return; };
+    if ids.is_empty() || ids.len().saturating_add(request.limit)>service.capacity { protocol::fail(s,413);return; }
+    let mut output=Output::new(&request,service.name,ticket,created,ids.len());
+    {
+        let mut c=mailbox.state.lock();
+        c.ticket=ticket; c.done=false; c.stop=false; c.failed=false;
+        c.output.clear(); c.cached=0; c.merged=0;
+        c.job=Some(Job { decoder,tokens:ids, cache:request.cache, limit:request.limit,temperature:request.temperature,
+            top_p:request.top_p,seed:if request.seed==0 { 0x9e3779b97f4a7c15u64 } else { request.seed } });
+    }
+    service.wake.notify();
+    let result=deliver(s,service,mailbox,&request,&mut output);
+    {
+        let mut c=mailbox.state.lock();
+        c.ticket=0;
+        c.job=None;
+        c.output.clear();
+    }
+    if result.is_none() {
+        if !output.sent { protocol::fail(s,500); }
+        else if request.stream { let _=output.stream_error(s); }
+    }
+}
+
+#[unconfined]
+fn connections(service:&Service<'_>,c:&Mailbox,index:usize) {
+    let mut ticket=(index as u64).wrapping_add(1);
+    loop {
+        match service.listener.accept() {
+            Ok((mut s,_))=>{
+                serve(&mut s,service,c,ticket);
+                ticket=ticket.wrapping_add(32);
+                if ticket==0 { ticket=32; }
+            }
+            Err(_)=>pause(),
+        }
+    }
+}
+
+#[unconfined]
+fn launch<'a>(waiting:&[Worker<'a>],all:&[Worker<'a>],service:&Service<'a>,channels:&[Mailbox],slots:usize,batch:&mut causal_batch::Batch)->Option<()> {
+    if let Some((first,tail))=waiting.split_first() {
+        let (_,value)=std::thread::join(move || first.serve(),move || launch(tail,all,service,channels,slots,batch));
+        return value;
+    }
+    let max_window=causal_batch::max_window(service.model);
+    let result=scheduler::run(all,service.table,service.vocab_index.as_ref(),service.model,channels,&service.wake,slots,max_window,batch);
+    for w in all { w.stop(); }
+    result
+}
+
+#[unconfined]
+fn start<'a>(service:&Service<'a>,channels:&[Mailbox],index:usize,slots:usize,threads:usize,batch:&mut causal_batch::Batch)->Option<()> {
+    if let Some(channel)=channels.get(index) {
+        let next=index.checked_add(1)?;
+        let (_,value)=std::thread::join(move || connections(service,channel,index),
+            move || start(service,channels,next,slots,threads,batch));
+        return value;
+    }
+    let mut workers=Vec::new();
+    for _ in 1..threads { workers.push(Worker::new()); }
+    launch(&workers,&workers,service,channels,slots,batch)
+}
+
+#[unconfined]
+fn run()->Option<()> {
+    let (path,name,port,threads,capacity,slots,host,key)=protocol::arguments()?;
+    let source=File::open(RefOsStr::from_bytes(path)).ok()?;
+    let size=source.metadata().ok()?.len();
+    let mut header=Vec::new();
+    header.try_resize((size as usize).min(llama2_gguf::MAXIMUM_HEADER_BYTES),0u8).ok()?;
+    source.read_exact_at(&mut header,0).ok()?;
+    let file=llama2_gguf::parse_directory(&header,size).ok()?;
+    let config=llama2_gguf::extract_config(&file).ok()?;
+    // Full attention is equivalent only for contexts within the window.
+    let window_key:&[u8]=match config.architecture {
+        llama2_gguf::Architecture::Llama=>b"llama.attention.sliding_window",
+        llama2_gguf::Architecture::Qwen2=>b"qwen2.attention.sliding_window",
+        llama2_gguf::Architecture::Qwen3=>b"qwen3.attention.sliding_window",
+    };
+    if let Some(window)=file.scalar_u32(window_key).ok()? {
+        if window!=0 && capacity>window as usize { return None; }
+    }
+    let table=llama2_bpe::from_gguf(&file,&config).ok()?;
+    let vocab_index=if config.vocab<=262144 { Some(json_grammar::VocabIndex::build(&table,&config)?) } else { None };
+    let chat=chat::supported(&file,&config);
+    let tied=llama2_gguf::validate_shapes(&file,&config).ok()?;
+    let model=qwen_weights::load(&source,&file,config,tied,threads)?;
+    drop(source);
+    let mut batch=causal_batch::create(config,capacity,slots)?;
+    let service=Service { model:&model,table:&table,vocab_index,chat,name,capacity,key,listener:protocol::listen(host,port)?,wake:Wake::new() };
+    let mut channels=Vec::new();
+    for _ in 0..slots.checked_add(2)? { channels.push(Mailbox::new()); }
+    start(&service,&channels,0,slots,threads,&mut batch)
+}
+
+#[unconfined]
+fn main()->u8 {
+    if run().is_some() { return 0; }
+    let _=std::io::write(2,b"llama_server -m model.gguf [--host 127.0.0.1] [--port 9931] [--api-key TOKEN] [-t 4] [-np 8] [-c 2048] [--alias local-model]: startup or inference error\n");
+    1
+}

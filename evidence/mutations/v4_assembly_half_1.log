@@ -1,0 +1,27 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1:half_1 (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1:half_1 (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 9] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[7 / 9] [Prepa] Checking the theorem of //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1:half_1
+[7 / 9] Checking the theorem of //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1:half_1; 1s linux-sandbox
+ERROR: /home/boxes/run29_box1/tmpnh8nuu9z/llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1/BUILD.bazel:2:15: Checking the theorem of //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1:half_1 failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1:half_1) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name half_1 --output bazel-out/k8-fastbuild/bin/llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1/half_1.theorem --threads ... (remaining 117 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: expected type `1 ≡ sum_0 (i + k)`, but this has type `◌≡◌ {A = ℕ} 1 1`
+   --> llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1/proofs/Products.antt:243:52
+    |
+243 |                   p0 = λ k is_in. simp lane-joined refl;
+    |                                                    ^^^^
+      computed as far as they go, the two types are `Path ℕ 1 0` (expected) and `Path ℕ 1 1` (found)
+      `omega` may prove what is wanted; `omega h` also reads a term `h`
+      both types are shown computed, as a hole's goal is
+
+found 1 error
+Target //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/kernels/half_1:half_1 failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 3.920s, Critical Path: 3.72s
+INFO: 7 processes: 1 action cache hit, 2 internal, 5 linux-sandbox.
+ERROR: Build did NOT complete successfully

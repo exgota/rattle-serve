@@ -1,0 +1,39 @@
+from reals.Field.CompleteField use inv
+from Rattle.lemmas.specs.Estimate use Estimate, add, cast, div, mul, root
+from Rattle.lemmas.specs.Near use Near
+from Rattle.lemmas.specs.Prelude use
+    Float, binary32, binary64, refl, rounded, sqrt, ℝ, 𝟘, 𝟙, ◌*◌, ◌+◌, inr, ℝ_field, ℝ_archimedean, ℝ_complete, ◌<◌
+from Rattle.optics.specs.May use May, only, ◌∈◌
+use RattleIeee.Arithmetic as Ieee
+
+-- One iteration, with the square rounded BEFORE promotion.
+abbrev pub square_step : {a b : Float} {x total : ℝ}
+    → Estimate a x → Estimate b total
+    → Estimate (Ieee.add binary64 b (rounded binary64 (Ieee.mul binary32 a a)))
+        (total + x * x)
+square_step input sum = add binary64 sum (cast binary64 (mul binary32 input input))
+
+abbrev pub mean_step : {a b : Float} {total count : ℝ}
+    → (positive : 𝟘 < count) → Estimate a total → Estimate b count → (size error : ℝ)
+    → Estimate (rounded binary32 (Ieee.div binary64 a b)) (total * inv count (inr positive))
+mean_step {total = total} {count = count} positive sum count_float size error =
+    cast binary32 (div binary64 sum count_float size error (total * inv count (inr positive)))
+
+abbrev pub component : (w x m e : ℝ) → 𝟘 < sqrt (m + e) → May ℝ
+component w x m e positive = only (w * ((inv (sqrt (m + e)) (inr positive)) * x))
+
+-- Use the actual reciprocal order. Discharge root and quotient residuals separately.
+abbrev pub finish : {a b c d one : Float} {w x m e : ℝ}
+    → (positive : 𝟘 < sqrt (m + e)) → Estimate a w → Estimate b x → Estimate c m → Estimate d e → Estimate one 𝟙
+    → (root_size root_error scale_size scale_error : ℝ)
+    → Estimate (Ieee.mul binary32 a (Ieee.mul binary32
+        (Ieee.div binary32 one (Ieee.sqrt binary32 (Ieee.add binary32 c d))) b))
+        (w * ((inv (sqrt (m + e)) (inr positive)) * x))
+finish {m = m} {e = e} positive weight input mean epsilon unit_float rs re ss se =
+    let denominator = root binary32 (add binary32 mean epsilon) rs re (sqrt (m + e)) in
+    mul binary32 weight (mul binary32 (div binary32 unit_float denominator ss se (inv (sqrt (m + e)) (inr positive))) input)
+
+pub component_witness : (w x m e : ℝ) (a : Float) (positive : 𝟘 < sqrt (m + e))
+    → (step : Estimate a (w * ((inv (sqrt (m + e)) (inr positive)) * x))) → step.Needs
+    → (y : ℝ) × (y ∈ component w x m e positive) × Near step.size step.error a y
+component_witness w x m e a positive step met = (w * (inv (sqrt (m + e)) (inr positive) * x), refl, step.near met)

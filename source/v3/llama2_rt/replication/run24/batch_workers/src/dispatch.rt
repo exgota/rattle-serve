@@ -1,0 +1,616 @@
+use crate::{Arc, AtomicU32, Ordering, Inputs, Matrix, Worker, Weights, RUN, empty, scatter, scatter_add, superblocks, single, silu_quantize_k_block};
+
+// Output partitions are independent multiples of the 16-row weight tile.
+// Window tasks use AtomicU32 dynamic work-stealing across 32-row blocks (projections)
+// and split-window 256-row superblocks (fused FFN) to eliminate straggler barriers.
+#[derive(Clone,Copy)]
+pub struct Group<'a> {
+    pub weights:[Option<&'a Weights>;3],
+    pub heights:[usize;3],
+    pub index:usize,
+    pub count:usize,
+    pub positions:usize,
+    pub fuse_ffn:bool,
+}
+
+impl Group<'_> {
+    fn bounds(&self,i:usize)->Option<(usize,usize)> {
+        let tiles=(*self.heights.get(i)?).checked_div(16)?;
+        let unit=self.positions.checked_mul(16)?;
+        let start=tiles.checked_mul(self.index)?.checked_div(self.count)?.checked_mul(unit)?;
+        let end=tiles.checked_mul(self.index.checked_add(1)?)?.checked_div(self.count)?.checked_mul(unit)?;
+        Some((start,end.checked_sub(start)?))
+    }
+
+    fn ffn_sb_bounds(&self)->Option<(usize,usize)> {
+        let total_sb=(*self.heights.get(0)?).checked_div(256)?;
+        let sb_start=total_sb.checked_mul(self.index)?.checked_div(self.count)?;
+        let sb_end=total_sb.checked_mul(self.index.checked_add(1)?)?.checked_div(self.count)?;
+        Some((sb_start,sb_end.checked_sub(sb_start)?))
+    }
+
+    fn chunk_span(widths:&[usize],index:usize,count:usize)->Option<(usize,usize,usize,usize)> {
+        let chunks=widths.len();
+        let c0=chunks.checked_mul(index)?.checked_div(count)?;
+        let c1=chunks.checked_mul(index.checked_add(1)?)?.checked_div(count)?;
+        let mut p0=0usize;
+        for c in 0..c0 { p0=p0.checked_add(*widths.get(c)?)?; }
+        let mut p_cnt=0usize;
+        for c in c0..c1 { p_cnt=p_cnt.checked_add(*widths.get(c)?)?; }
+        Some((c0,c1,p0,p_cnt))
+    }
+
+    fn window_block_rows(&self)->usize {
+        let mut total_tiles=0usize;
+        for i in 0..3usize {
+            if self.weights[i].is_some() {
+                total_tiles=total_tiles.saturating_add(self.heights[i]/16);
+            }
+        }
+        if total_tiles >= self.count.saturating_mul(12) { 32 } else { 16 }
+    }
+
+    fn window_block_counts(&self,blk:usize)->Option<([usize;3],usize)> {
+        let mut counts=[0usize;3];
+        let mut total=0usize;
+        for i in 0..3usize {
+            if self.weights[i].is_some() {
+                let h=self.heights[i];
+                let c=h.checked_add(blk.checked_sub(1)?)?.checked_div(blk)?;
+                counts[i]=c;
+                total=total.checked_add(c)?;
+            }
+        }
+        Some((counts,total))
+    }
+
+    fn decode_window_block(&self,bid:usize,blk:usize,counts:&[usize;3])->Option<(usize,usize,usize)> {
+        let c0=counts[0];
+        if bid < c0 {
+            let r0=bid.checked_mul(blk)?;
+            let rc=self.heights[0].checked_sub(r0)?.min(blk);
+            return Some((0,r0,rc));
+        }
+        let b1=bid-c0;
+        let c1=counts[1];
+        if b1 < c1 {
+            let r0=b1.checked_mul(blk)?;
+            let rc=self.heights[1].checked_sub(r0)?.min(blk);
+            return Some((1,r0,rc));
+        }
+        let b2=b1-c1;
+        if b2 < counts[2] {
+            let r0=b2.checked_mul(blk)?;
+            let rc=self.heights[2].checked_sub(r0)?.min(blk);
+            return Some((2,r0,rc));
+        }
+        None
+    }
+
+    fn ffn_window_splits(widths:&[usize])->usize {
+        if widths.len() >= 4 { 2 } else { 1 }
+    }
+
+    pub fn run(&self,task:&Inputs,shard:&mut Vec<f32>,first:&mut Vec<u32>,done:&mut Vec<usize>)->Option<()> {
+        match task {
+            Inputs::Window(main_panels,six_panels,widths,cursor)=>{
+                let blk=self.window_block_rows();
+                let (counts,total_blocks)=self.window_block_counts(blk)?;
+                shard.clear();
+                done.clear();
+                loop {
+                    let bid=cursor.fetch_add(1,Ordering::Relaxed) as usize;
+                    if bid >= total_blocks { break; }
+                    let (mat,row_start,row_count)=self.decode_window_block(bid,blk,&counts)?;
+                    let Some(weights)=*self.weights.get(mat)? else { return None; };
+                    let panels=if weights.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
+                    let need=self.positions.checked_mul(row_count)?;
+                    let out_start=shard.len();
+                    let out_end=out_start.checked_add(need)?;
+                    shard.try_resize(out_end,0.0).ok()?;
+                    let out=shard.get_mut(out_start..out_end)?;
+                    superblocks::product_window(out,panels,widths,weights,row_start,row_count,first)?;
+                    done.push(bid);
+                }
+                Some(())
+            }
+            Inputs::Panel(main_panel,six_panel)=>{
+                let mut total=0usize;
+                for i in 0..3usize {total=total.checked_add(self.bounds(i)?.1)?;}
+                shard.try_resize(total,0.0).ok()?;
+                let mut rest=shard.as_mut_slice();
+                for i in 0..3usize {
+                    let Some(weights)=self.weights[i] else {continue;};
+                    let (start,length)=self.bounds(i)?;
+                    let (out,tail)=rest.split_at_mut_checked(length)?;
+                    let panel=if weights.kind==14 { six_panel.as_ref()? } else { main_panel.as_ref()? };
+                    superblocks::product(out,panel,weights,start,self.positions,first,false)?;
+                    rest=tail;
+                }
+                Some(())
+            }
+            Inputs::SingleGroup(single_panel)=>{
+                let mut total=0usize;
+                for i in 0..3usize {total=total.checked_add(self.bounds(i)?.1)?;}
+                shard.try_resize(total,0.0).ok()?;
+                let mut rest=shard.as_mut_slice();
+                for i in 0..3usize {
+                    let Some(weights)=self.weights[i] else {continue;};
+                    let (start,length)=self.bounds(i)?;
+                    let (out,tail)=rest.split_at_mut_checked(length)?;
+                    single::mixed_rows_packed(out,single_panel,weights,start,first)?;
+                    rest=tail;
+                }
+                Some(())
+            }
+            _=>None,
+        }
+    }
+
+    fn run_window_direct(&self,task:&Inputs,scratch:&mut Vec<f32>,first:&mut Vec<u32>,dest:&mut [&mut [f32];3],add:bool)->Option<()> {
+        let Inputs::Window(main_panels,six_panels,widths,cursor)=task else { return None; };
+        let blk=self.window_block_rows();
+        let (counts,total_blocks)=self.window_block_counts(blk)?;
+        let max_len=self.positions.checked_mul(blk)?;
+        scratch.try_resize(max_len,0.0).ok()?;
+        loop {
+            let bid=cursor.fetch_add(1,Ordering::Relaxed) as usize;
+            if bid >= total_blocks { break; }
+            let (mat,row_start,row_count)=self.decode_window_block(bid,blk,&counts)?;
+            let Some(weights)=*self.weights.get(mat)? else { return None; };
+            let panels=if weights.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
+            let need=self.positions.checked_mul(row_count)?;
+            let out=scratch.get_mut(..need)?;
+            superblocks::product_window(out,panels,widths,weights,row_start,row_count,first)?;
+            let start=row_start.checked_mul(self.positions)?;
+            if add {
+                scatter_add(dest.get_mut(mat)?,out,start,self.positions)?;
+            } else {
+                scatter(dest.get_mut(mat)?,out,start,self.positions)?;
+            }
+        }
+        Some(())
+    }
+
+    fn commit_window_done(&self,shard:&[f32],done:&[usize],dest:&mut [&mut [f32];3],add:bool)->Option<()> {
+        let blk=self.window_block_rows();
+        let (counts,_)=self.window_block_counts(blk)?;
+        let mut read=0usize;
+        for &bid in done {
+            let (mat,row_start,row_count)=self.decode_window_block(bid,blk,&counts)?;
+            let need=self.positions.checked_mul(row_count)?;
+            let end=read.checked_add(need)?;
+            let out=shard.get(read..end)?;
+            let start=row_start.checked_mul(self.positions)?;
+            if add {
+                scatter_add(dest.get_mut(mat)?,out,start,self.positions)?;
+            } else {
+                scatter(dest.get_mut(mat)?,out,start,self.positions)?;
+            }
+            read=end;
+        }
+        if read != shard.len() { return None; }
+        Some(())
+    }
+
+    // Dynamic work-stealing Fused Gate+Up -> SiLU*mul -> Q8_K quantization for Window tasks.
+    pub fn run_ffn_fused(&self,task:&Inputs,shard:&mut Vec<f32>,first:&mut Vec<u32>,encoded:&mut Matrix,done:&mut Vec<usize>)->Option<()> {
+        if self.count==0 { return None; }
+        let Some(w_gate)=self.weights[0] else {return None;};
+        let Some(w_up)=self.weights[1] else {return None;};
+        let total_sb=(*self.heights.get(0)?).checked_div(256)?;
+        let positions=self.positions;
+
+        if let Inputs::Window(main_panels,six_panels,widths,cursor)=task {
+            let splits=Self::ffn_window_splits(widths);
+            let total_tasks=total_sb.checked_mul(splits)?;
+            encoded.codes.clear();
+            encoded.scales.clear();
+            done.clear();
+            let sb_floats=positions.checked_mul(256)?;
+            shard.try_resize(sb_floats.checked_mul(2)?,0.0).ok()?;
+            let gp_all=if w_gate.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
+            let up_all=if w_up.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
+            loop {
+                let tid=cursor.fetch_add(1,Ordering::Relaxed) as usize;
+                if tid >= total_tasks { break; }
+                let sb=tid/splits;
+                let sp=tid%splits;
+                let (c0,c1,_p0,p_cnt)=Self::chunk_span(widths,sp,splits)?;
+                if p_cnt==0 {
+                    done.push(tid);
+                    continue;
+                }
+                let row_start=sb.checked_mul(256)?;
+                let sub_floats=p_cnt.checked_mul(256)?;
+                let (gate_all,up_all_buf)=shard.split_at_mut_checked(sb_floats)?;
+                let gate_buf=gate_all.get_mut(..sub_floats)?;
+                let up_buf=up_all_buf.get_mut(..sub_floats)?;
+                let w_sub=widths.get(c0..c1)?;
+                let gp_sub=gp_all.get(c0..c1)?;
+                let up_sub=up_all.get(c0..c1)?;
+                superblocks::product_window(gate_buf,gp_sub,w_sub,w_gate,row_start,256,first)?;
+                superblocks::product_window(up_buf,up_sub,w_sub,w_up,row_start,256,first)?;
+
+                let c_base=encoded.codes.len();
+                let s_base=encoded.scales.len();
+                encoded.codes.try_resize(c_base.checked_add(p_cnt.checked_mul(256)?)?,0i8).ok()?;
+                encoded.scales.try_resize(s_base.checked_add(p_cnt.checked_mul(8)?)?,0.0f32).ok()?;
+                for lp in 0..p_cnt {
+                    let g_off=lp.checked_mul(256)?;
+                    let g_row=gate_buf.get_mut(g_off..g_off.checked_add(256)?)?;
+                    let u_row=up_buf.get(g_off..g_off.checked_add(256)?)?;
+                    let dc=c_base.checked_add(g_off)?;
+                    let ds=s_base.checked_add(lp.checked_mul(8)?)?;
+                    let dst_c=encoded.codes.get_mut(dc..dc.checked_add(256)?)?;
+                    let dst_s=encoded.scales.get_mut(ds..ds.checked_add(8)?)?;
+                    silu_quantize_k_block(g_row,u_row,dst_c,dst_s)?;
+                }
+                done.push(tid);
+            }
+            return Some(());
+        }
+
+        let (sb_start,sb_count)=self.ffn_sb_bounds()?;
+        let codes_len=positions.checked_mul(sb_count)?.checked_mul(256)?;
+        let scales_len=positions.checked_mul(sb_count)?.checked_mul(8)?;
+        encoded.codes.try_resize(codes_len,0i8).ok()?;
+        encoded.scales.try_resize(scales_len,0.0f32).ok()?;
+        if sb_count==0 { return Some(()); }
+        let sb_floats=positions.checked_mul(256)?;
+        shard.try_resize(sb_floats.checked_mul(2)?,0.0).ok()?;
+        let (gate_buf,up_buf)=shard.split_at_mut_checked(sb_floats)?;
+        for sb in 0..sb_count {
+            let row_start=sb_start.checked_add(sb)?.checked_mul(256)?;
+            match task {
+                Inputs::Panel(main_panel,six_panel)=>{
+                    let start_off=row_start.checked_mul(positions)?;
+                    let gp=if w_gate.kind==14 { six_panel.as_ref()? } else { main_panel.as_ref()? };
+                    superblocks::product(gate_buf,gp,w_gate,start_off,positions,first,false)?;
+                    let up=if w_up.kind==14 { six_panel.as_ref()? } else { main_panel.as_ref()? };
+                    superblocks::product(up_buf,up,w_up,start_off,positions,first,false)?;
+                }
+                _=>return None,
+            }
+            for pos in 0..positions {
+                let g_off=pos.checked_mul(256)?;
+                let g_row=gate_buf.get_mut(g_off..g_off.checked_add(256)?)?;
+                let u_row=up_buf.get(g_off..g_off.checked_add(256)?)?;
+                let blk_idx=pos.checked_mul(sb_count)?.checked_add(sb)?;
+                let c_off=blk_idx.checked_mul(256)?;
+                let s_off=blk_idx.checked_mul(8)?;
+                let dst_c=encoded.codes.get_mut(c_off..c_off.checked_add(256)?)?;
+                let dst_s=encoded.scales.get_mut(s_off..s_off.checked_add(8)?)?;
+                silu_quantize_k_block(g_row,u_row,dst_c,dst_s)?;
+            }
+        }
+        Some(())
+    }
+
+    fn run_ffn_fused_window_direct(
+        &self,task:&Inputs,shard:&mut Vec<f32>,first:&mut Vec<u32>,result:&mut Matrix,total_sb:usize,
+    )->Option<()> {
+        let Inputs::Window(main_panels,six_panels,widths,cursor)=task else { return None; };
+        let Some(w_gate)=self.weights[0] else {return None;};
+        let Some(w_up)=self.weights[1] else {return None;};
+        let splits=Self::ffn_window_splits(widths);
+        let total_tasks=total_sb.checked_mul(splits)?;
+        let total_codes=total_sb.checked_mul(256)?;
+        let total_scales=total_sb.checked_mul(8)?;
+        let sb_floats=self.positions.checked_mul(256)?;
+        shard.try_resize(sb_floats.checked_mul(2)?,0.0).ok()?;
+        let gp_all=if w_gate.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
+        let up_all=if w_up.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
+        loop {
+            let tid=cursor.fetch_add(1,Ordering::Relaxed) as usize;
+            if tid >= total_tasks { break; }
+            let sb=tid/splits;
+            let sp=tid%splits;
+            let (c0,c1,p0,p_cnt)=Self::chunk_span(widths,sp,splits)?;
+            if p_cnt==0 { continue; }
+            let row_start=sb.checked_mul(256)?;
+            let sub_floats=p_cnt.checked_mul(256)?;
+            let (gate_all,up_all_buf)=shard.split_at_mut_checked(sb_floats)?;
+            let gate_buf=gate_all.get_mut(..sub_floats)?;
+            let up_buf=up_all_buf.get_mut(..sub_floats)?;
+            let w_sub=widths.get(c0..c1)?;
+            let gp_sub=gp_all.get(c0..c1)?;
+            let up_sub=up_all.get(c0..c1)?;
+            superblocks::product_window(gate_buf,gp_sub,w_sub,w_gate,row_start,256,first)?;
+            superblocks::product_window(up_buf,up_sub,w_sub,w_up,row_start,256,first)?;
+            let sb_c_off=sb.checked_mul(256)?;
+            let sb_s_off=sb.checked_mul(8)?;
+            for lp in 0..p_cnt {
+                let pos=p0.checked_add(lp)?;
+                let g_off=lp.checked_mul(256)?;
+                let g_row=gate_buf.get_mut(g_off..g_off.checked_add(256)?)?;
+                let u_row=up_buf.get(g_off..g_off.checked_add(256)?)?;
+                let dc=pos.checked_mul(total_codes)?.checked_add(sb_c_off)?;
+                let ds=pos.checked_mul(total_scales)?.checked_add(sb_s_off)?;
+                let dst_c=result.codes.get_mut(dc..dc.checked_add(256)?)?;
+                let dst_s=result.scales.get_mut(ds..ds.checked_add(8)?)?;
+                silu_quantize_k_block(g_row,u_row,dst_c,dst_s)?;
+            }
+        }
+        Some(())
+    }
+
+    fn commit(&self,shard:&[f32],dest:&mut [&mut [f32];3],add:bool)->Option<()> {
+        let mut rest=shard;
+        for i in 0..3usize {
+            let (start,length)=self.bounds(i)?;
+            let (out,tail)=rest.split_at_checked(length)?;
+            if add {
+                scatter_add(dest.get_mut(i)?,out,start,self.positions)?;
+            } else {
+                scatter(dest.get_mut(i)?,out,start,self.positions)?;
+            }
+            rest=tail;
+        }
+        Some(())
+    }
+
+    fn commit_ffn_fused_done(&self,widths:&[usize],encoded:&Matrix,done:&[usize],result:&mut Matrix,total_sb:usize)->Option<()> {
+        let splits=Self::ffn_window_splits(widths);
+        if splits==0 { return None; }
+        let total_codes=total_sb.checked_mul(256)?;
+        let total_scales=total_sb.checked_mul(8)?;
+        let mut read_c=0usize;
+        let mut read_s=0usize;
+        for &tid in done {
+            let sb=tid/splits;
+            let sp=tid%splits;
+            let (_c0,_c1,p0,p_cnt)=Self::chunk_span(widths,sp,splits)?;
+            let sb_c_off=sb.checked_mul(256)?;
+            let sb_s_off=sb.checked_mul(8)?;
+            for lp in 0..p_cnt {
+                let pos=p0.checked_add(lp)?;
+                let dc=pos.checked_mul(total_codes)?.checked_add(sb_c_off)?;
+                let ds=pos.checked_mul(total_scales)?.checked_add(sb_s_off)?;
+                let src_c=encoded.codes.get(read_c..read_c.checked_add(256)?)?;
+                let dst_c=result.codes.get_mut(dc..dc.checked_add(256)?)?;
+                if src_c.len()!=dst_c.len() { return None; }
+                dst_c.copy_from_slice(src_c);
+                let src_s=encoded.scales.get(read_s..read_s.checked_add(8)?)?;
+                let dst_s=result.scales.get_mut(ds..ds.checked_add(8)?)?;
+                if src_s.len()!=dst_s.len() { return None; }
+                dst_s.copy_from_slice(src_s);
+                read_c=read_c.checked_add(256)?;
+                read_s=read_s.checked_add(8)?;
+            }
+        }
+        if read_c != encoded.codes.len() || read_s != encoded.scales.len() { return None; }
+        Some(())
+    }
+
+    fn commit_ffn_fused_panel(&self,encoded:&Matrix,result:&mut Matrix,total_sb:usize)->Option<()> {
+        if self.count==0 { return None; }
+        let positions=self.positions;
+        let total_codes=total_sb.checked_mul(256)?;
+        let total_scales=total_sb.checked_mul(8)?;
+        let (sb_start,sb_count)=self.ffn_sb_bounds()?;
+        if sb_count==0 { return Some(()); }
+        let row_codes=sb_count.checked_mul(256)?;
+        let row_scales=sb_count.checked_mul(8)?;
+        let dst_c_off=sb_start.checked_mul(256)?;
+        let dst_s_off=sb_start.checked_mul(8)?;
+        for pos in 0..positions {
+            let sc_start=pos.checked_mul(row_codes)?;
+            let dc_start=pos.checked_mul(total_codes)?.checked_add(dst_c_off)?;
+            let src_c=encoded.codes.get(sc_start..sc_start.checked_add(row_codes)?)?;
+            let dst_c=result.codes.get_mut(dc_start..dc_start.checked_add(row_codes)?)?;
+            if src_c.len()!=dst_c.len() { return None; }
+            dst_c.copy_from_slice(src_c);
+
+            let ss_start=pos.checked_mul(row_scales)?;
+            let ds_start=pos.checked_mul(total_scales)?.checked_add(dst_s_off)?;
+            let src_s=encoded.scales.get(ss_start..ss_start.checked_add(row_scales)?)?;
+            let dst_s=result.scales.get_mut(ds_start..ds_start.checked_add(row_scales)?)?;
+            if src_s.len()!=dst_s.len() { return None; }
+            dst_s.copy_from_slice(src_s);
+        }
+        Some(())
+    }
+}
+
+fn window_widths(positions:usize)->Option<Vec<usize>> {
+    if positions<=28 || positions>512 { return None; }
+    let full=positions/28;
+    let rem=positions%28;
+    let mut widths=Vec::new();
+    widths.try_reserve_exact(full.checked_add(1)?).ok()?;
+    for _ in 0..full { widths.push(28); }
+    if rem>0 {
+        if rem!=5 && rem!=8 && rem!=16 { return None; }
+        widths.push(rem);
+    }
+    Some(widths)
+}
+
+fn pack_input_task(workers:&[Worker<'_>],input:&mut Matrix,positions:usize,need_main:bool,need_six:bool)->Option<Arc<Inputs>> {
+    if positions==1 {
+        return Some(Arc::new(Inputs::SingleGroup(single::pack_single(input,need_main,need_six)?)));
+    }
+    if positions>28 {
+        let widths=window_widths(positions)?;
+        if workers.is_empty() || widths.len()<2 {
+            let (main_panels,six_panels)=superblocks::pack_window(input,&widths,need_main,need_six)?;
+            return Some(Arc::new(Inputs::Window(main_panels,six_panels,widths,AtomicU32::new(0))));
+        }
+        let groups=input.scales.len().checked_div(positions)?;
+        if groups==0 || groups%8!=0 || groups.checked_mul(positions)?!=input.scales.len() || input.codes.len()!=input.scales.len().checked_mul(32)? {
+            return None;
+        }
+        let chunks=widths.len();
+        let threads=workers.len().checked_add(1)?;
+        let pack_task=Arc::new(Inputs::PackWindow(std::mem::replace(input,empty()),widths,groups,need_main,need_six));
+        for i in 0..workers.len() {
+            let start_c=chunks.checked_mul(i)?.checked_div(threads)?;
+            let end_c=chunks.checked_mul(i.checked_add(1)?)?.checked_div(threads)?;
+            let worker=&workers[i];
+            worker.wait();
+            {
+                let mut job=worker.job.lock();
+                job.start=start_c;
+                job.batch=end_c;
+                job.task=Some(pack_task.clone());
+            }
+            worker.trigger(RUN);
+        }
+        let leader_start=chunks.checked_mul(workers.len())?.checked_div(threads)?;
+        let mut leader_main=Vec::new();
+        let mut leader_six=Vec::new();
+        {
+            let Inputs::PackWindow(shared_in,shared_w,_,_,_)=pack_task.as_ref() else { return None; };
+            superblocks::pack_window_range(shared_in,shared_w,groups,leader_start,chunks,need_main,need_six,&mut leader_main,&mut leader_six)?;
+        }
+        let mut all_main=Vec::new();
+        let mut all_six=Vec::new();
+        if need_main { all_main.try_reserve_exact(chunks).ok()?; }
+        if need_six { all_six.try_reserve_exact(chunks).ok()?; }
+        for i in 0..workers.len() {
+            let worker=&workers[i];
+            worker.wait();
+            let mut job=worker.job.lock();
+            if !job.success { return None; }
+            all_main.append(&mut job.packed_main);
+            all_six.append(&mut job.packed_six);
+        }
+        all_main.append(&mut leader_main);
+        all_six.append(&mut leader_six);
+        let Inputs::PackWindow(restored_in,restored_w,_,_,_)=Arc::into_inner(pack_task)? else { return None; };
+        *input=restored_in;
+        return Some(Arc::new(Inputs::Window(all_main,all_six,restored_w,AtomicU32::new(0))));
+    }
+    let (p_main,p_six)=superblocks::pack_pair(input,positions,need_main,need_six)?;
+    Some(Arc::new(Inputs::Panel(p_main,p_six)))
+}
+
+pub fn project_group<'a>(workers:&[Worker<'a>],input:&mut Matrix,scratch:&mut Vec<f32>,first:&mut Vec<u32>,
+    weights:[Option<&'a Weights>;3],mut dest:[&mut [f32];3],positions:usize)->Option<()> {
+    let mut heights=[0usize;3];
+    let mut need_main=false;
+    let mut need_six=false;
+    for i in 0..3usize {
+        let Some(w)=weights[i] else {continue;};
+        let len=dest[i].len();
+        let h=len.checked_div(positions)?;
+        if h%16!=0 || h.checked_mul(positions)?!=len ||
+            h.checked_mul(input.codes.len())?!=qwen_weights::groups(w).checked_mul(32)?.checked_mul(positions)? {return None;}
+        heights[i]=h;
+        if w.kind==14 {need_six=true;} else {need_main=true;}
+    }
+    let task=pack_input_task(workers,input,positions,need_main,need_six)?;
+    run_window_group(workers,scratch,first,weights,heights,&mut dest,positions,task,false)
+}
+
+// Project a single superblock weight matrix and fuse residual accumulate (dst += proj) directly in commit.
+pub fn project_add<'a>(workers:&[Worker<'a>],input:&mut Matrix,scratch:&mut Vec<f32>,first:&mut Vec<u32>,
+    weights:&'a Weights,dest:&mut [f32],positions:usize)->Option<()> {
+    if positions==0 || positions>512 || workers.len()>7 || !qwen_weights::uses_superblocks(weights.kind) { return None; }
+    let len=dest.len();
+    let h=len.checked_div(positions)?;
+    if h%16!=0 || h.checked_mul(positions)?!=len ||
+        h.checked_mul(input.codes.len())?!=qwen_weights::groups(weights).checked_mul(32)?.checked_mul(positions)? { return None; }
+    let need_main=weights.kind!=14;
+    let need_six=weights.kind==14;
+    let task=pack_input_task(workers,input,positions,need_main,need_six)?;
+    let mut outs:[&mut [f32];3]=[dest,&mut [],&mut []];
+    run_window_group(workers,scratch,first,[Some(weights),None,None],[h,0,0],&mut outs,positions,task,true)
+}
+
+pub fn project_ffn_fused<'a>(
+    workers:&[Worker<'a>], input:&mut Matrix, scratch:&mut Vec<f32>, first:&mut Vec<u32>,
+    leader_encoded:&mut Matrix, gate:&'a Weights, up:&'a Weights, positions:usize, hidden:usize,
+)->Option<()> {
+    if positions<=5 || positions>512 || hidden==0 || hidden%256!=0 || workers.len()>7 { return None; }
+    let expect_codes=qwen_weights::groups(gate).checked_mul(32)?.checked_mul(positions)?;
+    if hidden.checked_mul(input.codes.len())?!=expect_codes { return None; }
+    if hidden.checked_mul(input.codes.len())?!=qwen_weights::groups(up).checked_mul(32)?.checked_mul(positions)? { return None; }
+    let need_main=gate.kind!=14 || up.kind!=14;
+    let need_six=gate.kind==14 || up.kind==14;
+    let task=pack_input_task(workers,input,positions,need_main,need_six)?;
+    let weights=[Some(gate),Some(up),None];
+    let heights=[hidden,hidden,0];
+    let total_sb=hidden/256;
+    let mut group=Group {weights,heights,index:0,count:workers.len().checked_add(1)?,positions,fuse_ffn:true};
+    for i in 0..workers.len() {
+        let worker=&workers[i];
+        worker.wait();
+        group.index=i;
+        {
+            let mut job=worker.job.lock();
+            job.group=Some(group);
+            job.task=Some(task.clone());
+        }
+        worker.trigger(RUN);
+    }
+    group.index=workers.len();
+    if let Inputs::Window(_,_,widths,_)=task.as_ref() {
+        input.codes.try_resize(positions.checked_mul(hidden)?,0i8).ok()?;
+        input.scales.try_resize(positions.checked_mul(total_sb)?.checked_mul(8)?,0.0f32).ok()?;
+        group.run_ffn_fused_window_direct(task.as_ref(),scratch,first,input,total_sb)?;
+        for i in 0..workers.len() {
+            let worker=&workers[i];
+            worker.wait();
+            let job=worker.job.lock();
+            if !job.success { return None; }
+            group.commit_ffn_fused_done(widths,&job.input,&job.done_units,input,total_sb)?;
+        }
+        return Some(());
+    }
+    let mut leader_done=Vec::new();
+    group.run_ffn_fused(task.as_ref(),scratch,first,leader_encoded,&mut leader_done)?;
+    input.codes.try_resize(positions.checked_mul(hidden)?,0i8).ok()?;
+    input.scales.try_resize(positions.checked_mul(total_sb)?.checked_mul(8)?,0.0f32).ok()?;
+    group.commit_ffn_fused_panel(leader_encoded,input,total_sb)?;
+    for i in 0..workers.len() {
+        let worker=&workers[i];
+        worker.wait();
+        let job=worker.job.lock();
+        if !job.success { return None; }
+        group.index=i;
+        group.commit_ffn_fused_panel(&job.input,input,total_sb)?;
+    }
+    Some(())
+}
+
+fn run_window_group<'a>(workers:&[Worker<'a>],scratch:&mut Vec<f32>,first:&mut Vec<u32>,
+    weights:[Option<&'a Weights>;3],heights:[usize;3],dest:&mut [&mut [f32];3],positions:usize,task:Arc<Inputs>,add:bool)->Option<()> {
+    let mut group=Group {weights,heights,index:0,count:workers.len().checked_add(1)?,positions,fuse_ffn:false};
+    for i in 0..workers.len() {
+        let worker=&workers[i];
+        worker.wait();
+        group.index=i;
+        {
+            let mut job=worker.job.lock();
+            job.group=Some(group);
+            job.task=Some(task.clone());
+        }
+        worker.trigger(RUN);
+    }
+    group.index=workers.len();
+    if let Inputs::Window(_,_,_,_)=task.as_ref() {
+        group.run_window_direct(task.as_ref(),scratch,first,dest,add)?;
+        for i in 0..workers.len() {
+            let worker=&workers[i];
+            worker.wait();
+            let job=worker.job.lock();
+            if !job.success { return None; }
+            group.commit_window_done(&job.output,&job.done_units,dest,add)?;
+        }
+        return Some(());
+    }
+    let mut leader_done=Vec::new();
+    group.run(task.as_ref(),scratch,first,&mut leader_done)?;
+    group.commit(scratch,dest,add)?;
+    for i in 0..workers.len() {
+        let worker=&workers[i];
+        worker.wait();
+        let job=worker.job.lock();
+        if !job.success {return None;}
+        group.index=i;
+        group.commit(&job.output,dest,add)?;
+    }
+    Some(())
+}

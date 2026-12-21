@@ -1,0 +1,14 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+fn main() {
+    let input = [1.0f32, -1.0f32];
+    let mut output = [0.0f32; 2];
+    transformer_math::rmsnorm(&mut output, &input, &input, 0.00001);
+    transformer_math::softmax(&mut output);
+    let codes = [-128i8; 32];
+    let scales = [1.0f32];
+    let _ = transformer_math::q4_block(&[255u8; 16], &codes);
+    let _ = transformer_math::q8_dot(&codes, &scales, &codes, &scales);
+    let _ = transformer_math::dequantize(-128, 1.0);
+}

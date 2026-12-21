@@ -1,0 +1,290 @@
+use std::net::TcpStream;
+use crate::{Request,send,generated_calls};
+use json_grammar::Transfer;
+
+#[unconfined]
+pub fn now()->u64 {
+    let mut bytes=[0u8;16];
+    if std::os::linux::clock_gettime(0,&mut bytes)!=0 { return 0; }
+    u64::from_le_bytes([bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7]])
+}
+
+pub fn decimal(out:&mut Vec<u8>,v:u64) { digits(out,v,10); }
+
+fn digits(out:&mut Vec<u8>,mut value:u64,base:u64) {
+    if base!=10 && base!=16 { return; }
+    let mut buf=[0u8;20];
+    let mut i=20usize;
+    while i>0 && i<=20 {
+        i-=1;
+        let v=(value%base) as u8;
+        buf[i]=if v<10 { 48+v } else { 87+v };
+        value/=base;
+        if value==0 { break; }
+    }
+    if let Some(text)=buf.get(i..) { out.extend_from_slice(text); }
+}
+
+fn hex(x:u8)->u8 { let n=x%16; if n<10 { 48+n } else { 87+n } }
+
+fn quote(out:&mut Vec<u8>,text:&[u8]) {
+    out.push(34);
+    for &b in text {
+        if b==34 || b==92 { out.push(92); out.push(b); }
+        else if b<32 {
+            out.extend_from_slice(b"\\u00");
+            out.push(hex(b/16)); out.push(hex(b));
+        } else { out.push(b); }
+    }
+    out.push(34);
+}
+
+#[unconfined]
+fn json(s:&mut TcpStream,data:&[u8])->Option<()> {
+    let mut header=Vec::new();
+    header.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ");
+    decimal(&mut header,data.len() as u64);
+    header.extend_from_slice(b"\r\n\r\n");
+    send(s,&header)?;
+    send(s,data)
+}
+
+#[unconfined]
+pub fn health(s:&mut TcpStream)->Option<()> { json(s,b"{\"status\":\"ok\"}") }
+
+#[unconfined]
+pub fn models(s:&mut TcpStream,name:&[u8])->Option<()> {
+    let mut body=Vec::new();
+    body.extend_from_slice(b"{\"object\":\"list\",\"data\":[{\"id\":");
+    quote(&mut body,name);
+    body.extend_from_slice(b",\"object\":\"model\",\"created\":0,\"owned_by\":\"local\"}]}");
+    json(s,&body)
+}
+
+#[unconfined]
+fn event(s:&mut TcpStream,body:&[u8])->Option<()> {
+    let mut frame=Vec::new();
+    digits(&mut frame,(body.len() as u64).checked_add(8)?,16);
+    frame.extend_from_slice(b"\r\ndata: ");
+    frame.extend_from_slice(body);
+    frame.extend_from_slice(b"\n\n\r\n");
+    send(s,&frame)
+}
+
+#[derive(Drop)]
+pub struct Output {
+    pub sent:bool,
+    pub cached:usize, pub merged:usize, pub stopped:bool,
+    call:bool, payload:Vec<u8>, created:u64, serial:u64,
+    constrained:bool, chat:bool, stream:bool, usage:bool, tokens:bool,
+    prefix:Vec<u8>, text:Vec<u8>, ids:Vec<u32>, pending:Vec<u8>, count:usize,
+}
+
+impl Output {
+    pub fn new(req:&Request, name:&[u8],serial:u64,created:u64,count:usize)->Self {
+        let mut prefix=Vec::new();
+        if req.chat { prefix.extend_from_slice(b"{\"id\":\"chatcmpl-"); }
+        else { prefix.extend_from_slice(b"{\"id\":\"cmpl-"); }
+        decimal(&mut prefix,created); prefix.push(45); decimal(&mut prefix,serial);
+        prefix.extend_from_slice(b"\",\"model\":");
+        quote(&mut prefix,name);
+        prefix.extend_from_slice(b",\"created\":"); decimal(&mut prefix,created);
+        prefix.extend_from_slice(b",\"object\":");
+        if !req.chat { quote(&mut prefix,b"text_completion"); }
+        else if req.stream { quote(&mut prefix,b"chat.completion.chunk"); }
+        else { quote(&mut prefix,b"chat.completion"); }
+        prefix.extend_from_slice(b",\"choices\":[");
+        Self { call:req.tools_enabled && !req.automatic,payload:Vec::new(),created,serial,constrained:!req.schema.is_empty() && !req.automatic,cached:0,merged:0,stopped:false,prefix,chat:req.chat,stream:req.stream,tokens:req.tokens,usage:req.usage,
+            count,sent:false,text:Vec::new(),pending:Vec::new(),ids:Vec::new() }
+    }
+
+    #[unconfined]
+    fn start(&mut self,s:&mut TcpStream)->Option<()> {
+        if self.sent { return Some(()); }
+        self.sent=true;
+        send(s,b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+        if self.chat {
+            let mut body=Vec::new();
+            body.extend_from_slice(&self.prefix);
+            body.extend_from_slice(b"{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}");
+            event(s,&body)?;
+        }
+        Some(())
+    }
+
+    #[unconfined]
+    pub fn stream_error(&self,s:&mut TcpStream)->Option<()> {
+        event(s,b"{\"error\":{\"type\":\"server_error\",\"message\":\"Generation failed\",\"code\":500}}")?;
+        send(s,b"0\r\n\r\n")
+    }
+
+    #[unconfined]
+    pub fn heartbeat(&mut self,s:&mut TcpStream)->Option<()> {
+        self.start(s)?;
+        send(s,b"3\r\n:\n\n\r\n")
+    }
+
+    #[unconfined]
+    fn emit(&mut self,s:&mut TcpStream)->Option<()> {
+        if self.pending.is_empty() { return Some(()); }
+        let text=String::from_utf8_lossy(&self.pending);
+        if self.stream && !self.call {
+            let mut body=Vec::new();
+            body.extend_from_slice(&self.prefix);
+            if self.chat { body.extend_from_slice(b"{\"index\":0,\"delta\":{\"content\":"); }
+            else { body.extend_from_slice(b"{\"index\":0,\"text\":"); }
+            quote(&mut body,text.as_bytes());
+            if self.chat { body.push(125); }
+            body.extend_from_slice(b",\"finish_reason\":null}]}");
+            event(s,&body)?;
+        } else { self.text.extend_from_slice(text.as_bytes()); }
+        self.pending.clear();
+        Some(())
+    }
+
+    #[unconfined]
+    pub fn token(&mut self,s:&mut TcpStream,id:u32,bytes:&[u8],stops:&[Vec<u8>],transfer:Transfer)->Option<()> {
+        self.ids.push(id);
+        if self.stream { self.start(s)?; }
+        if self.call {
+            self.payload.extend_from_slice(bytes);
+            return Some(());
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut keep=match transfer {
+            Transfer::Text(held)=>self.pending.len().checked_sub(held)?,
+            Transfer::Length(strip)=>{
+                self.pending.truncate(self.pending.len().checked_sub(strip)?);
+                return Some(());
+            }
+            Transfer::Start(strip,skip,length)=>{
+                let prefix=self.pending.len().checked_sub(strip)?;
+                let start=prefix.checked_add(skip)?;
+                self.payload.extend_from_slice(self.pending.get(start..start.checked_add(length)?)?);
+                self.pending.truncate(prefix);
+                self.emit(s)?;
+                self.call=true;
+                return Some(());
+            }
+        };
+        for i in 0..self.pending.len() {
+            let tail=self.pending.get(i..)?;
+            for stop in stops {
+                if tail.starts_with(stop) {
+                    self.pending.truncate(i);
+                    self.stopped=true;
+                    return Some(());
+                }
+                if stop.as_slice().starts_with(tail) { keep=keep.min(i); }
+            }
+        }
+        if keep==self.pending.len() {
+            if std::str::from_utf8(&self.pending).is_ok() || (!self.constrained && self.pending.len()>1024) { self.emit(s)?; }
+        } else if keep>0 && std::str::from_utf8(self.pending.get(..keep)?).is_ok() {
+            let mut rest=Vec::new();
+            rest.extend_from_slice(self.pending.get(keep..)?);
+            self.pending.truncate(keep);
+            self.emit(s)?;
+            self.pending=rest;
+        }
+        Some(())
+    }
+
+    fn append_calls(&self,body:&mut Vec<u8>)->Option<()> {
+        let calls=generated_calls(&self.payload)?;
+        body.extend_from_slice(b"\"tool_calls\":[");
+        for i in 0..calls.len() {
+            let call=calls.get(i)?;
+            if i>0 { body.push(44); }
+            body.extend_from_slice(b"{\"index\":");
+            decimal(body,i as u64);
+            body.extend_from_slice(b",\"id\":\"call_");
+            decimal(body,self.created);
+            body.push(95);
+            decimal(body,self.serial);
+            body.push(95);
+            decimal(body,i as u64);
+            body.extend_from_slice(b"\",\"type\":\"function\",\"function\":{\"name\":");
+            quote(body,&call.name);
+            body.extend_from_slice(b",\"arguments\":");
+            quote(body,&call.arguments);
+            body.extend_from_slice(b"}}");
+        }
+        body.push(93);
+        Some(())
+    }
+
+    fn append_usage(&self,body:&mut Vec<u8>) {
+        body.extend_from_slice(b",\"usage\":{\"prompt_tokens\":");
+        decimal(body,self.count as u64);
+        body.extend_from_slice(b",\"completion_tokens\":");
+        decimal(body,self.ids.len() as u64);
+        body.extend_from_slice(b",\"total_tokens\":");
+        decimal(body,self.count.saturating_add(self.ids.len()) as u64);
+        body.extend_from_slice(b",\"prompt_tokens_details\":{\"cached_tokens\":");
+        decimal(body,self.cached as u64);
+        body.extend_from_slice(b"}}");
+    }
+
+    #[unconfined]
+    pub fn finish(&mut self,s:&mut TcpStream,stop:bool)->Option<()> {
+        if self.stream { self.start(s)?; }
+        self.emit(s)?;
+        let mut body=Vec::new();
+        body.extend_from_slice(&self.prefix);
+        body.extend_from_slice(b"{\"index\":0,");
+        if self.call {
+            if !stop { return None; }
+            if self.stream {
+                body.extend_from_slice(b"\"delta\":{");
+                self.append_calls(&mut body)?;
+                body.extend_from_slice(b"},\"finish_reason\":null}]}");
+                event(s,&body)?;
+                body.clear();
+                body.extend_from_slice(&self.prefix);
+                body.extend_from_slice(b"{\"index\":0,\"delta\":{},");
+            } else {
+                body.extend_from_slice(b"\"message\":{\"role\":\"assistant\",\"content\":");
+                if self.text.is_empty() { body.extend_from_slice(b"null"); }
+                else { quote(&mut body,&self.text); }
+                body.push(44);
+                self.append_calls(&mut body)?;
+                body.extend_from_slice(b"},");
+            }
+        } else if self.chat {
+            if self.stream { body.extend_from_slice(b"\"delta\":{},"); }
+            else {
+                body.extend_from_slice(b"\"message\":{\"role\":\"assistant\",\"content\":");
+                quote(&mut body,&self.text); body.extend_from_slice(b"},");
+            }
+        } else {
+            body.extend_from_slice(b"\"text\":"); quote(&mut body,&self.text);
+            body.extend_from_slice(b",\"logprobs\":null,");
+        }
+        body.extend_from_slice(b"\"finish_reason\":");
+        if self.call { quote(&mut body,b"tool_calls"); } else if stop { quote(&mut body,b"stop"); } else { quote(&mut body,b"length"); }
+        body.extend_from_slice(b"}]");
+        if self.tokens {
+            body.extend_from_slice(b",\"max_batch_sequences\":");
+            decimal(&mut body,self.merged as u64);
+            body.extend_from_slice(b",\"tokens\":[");
+            for i in 0..self.ids.len() {
+                if i>0 { body.push(44); }
+                decimal(&mut body,self.ids[i] as u64);
+            }
+            body.push(93);
+        }
+        if !self.stream { self.append_usage(&mut body); }
+        body.push(125);
+        if self.stream {
+            event(s,&body)?;
+            if self.usage {
+                body.clear();body.extend_from_slice(&self.prefix);body.push(93);
+                self.append_usage(&mut body);body.push(125);
+                event(s,&body)?;
+            }
+            event(s,b"[DONE]")?;
+            send(s,b"0\r\n\r\n")
+        } else { self.sent=true; json(s,&body) }
+    }
+}

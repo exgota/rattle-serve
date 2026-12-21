@@ -1,0 +1,117 @@
+-- The wide accumulator can reach 2^133 before division. The optical
+-- Modified for rattle-serve kernel proofs and application contracts.
+-- library's generic bound is only 2^121. Specialize its proof to binary64.
+-- Adapted from Rattle.lemmas.specs.Floats, Apache-2.0, Anthropic PBC 2026.
+use Prim.Native.Nat as Nat
+from Rattle.lemmas.specs.Prelude use
+    Float, Format, ◌≡◌, prec, binary32, binary64, ℝ, ℕ, ℝ_field, 𝟘, 𝟙, whole, ◌/◌, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌≤±◌,
+    ◌&◌, ◌✕◌, atom, follows, linear, whole-suc, of_≡, suc, zero, false, fin, pos,
+    rat, abs-≤, multiple, rounded, In
+from Rattle.lemmas.specs.Floats use
+    real, IsFinite, Rounds, cast_rounds, add_rounds, mul_rounds, rounding_error,
+    limits, rat-neg, rat_inward, huge, tiny
+from Rattle.lemmas.specs.Reals use bit, up_to, ◌✕±◌
+from RattleFloats.Proofs.Real use rat_mono, rat_reflects
+from RattleFloats.Proofs.Rounding use fl_error
+from RattleFloats.Value use val, largest
+use RattleIeee.Arithmetic as F
+from RattleFloats.Value use fl, unit_error, underflow_error
+from reals.Field.Size use square_nonneg
+from reals.Field.CompleteField use operations
+use reals.Field.RatField
+from reals.Field.RatField use ℚ_field
+use reals.Rational.Rat as Q
+from reals.Rational.RatLaws use ℚ_algebra
+
+abbrev pub cap : ℝ
+cap = whole (2 Nat.^ 135)
+
+mod _ where
+  unfolding follows
+  pub rounding : {f : Format} {a : Float} {x : ℝ} → Rounds f a x
+      → (s : ℝ) → (x ≤± s) × (s ≤ rat (largest f))
+      → IsFinite a × (real a - x ≤± bit (prec f) * (s + tiny / 8))
+  rounding {f} step s small =
+      let fits : rat {R = ℝ} step.0 ≤± rat (largest f) =
+            linear (small & of_≡ step.2) (reify atom) in
+      let (finite, value) = step.1 (rat_reflects (Q.neg (largest f)) step.0 (rw rat-neg fits.0), rat_reflects step.0 (largest f) fits.1) in
+      let (above, below) = fl_error f step.0 in
+      let e = Q.◌+◌ (Q.◌*◌ (unit_error f) (Q.abs step.0)) (underflow_error f) in
+      let upper = rat_mono (fl f step.0) (Q.◌+◌ step.0 e) above in
+      let lower = rat_mono step.0 (Q.◌+◌ (fl f step.0) e) below in
+      let error = simp (rat_inward, ← value, step.2) at (upper & lower) in
+      (finite, linear (error & limits f & (limits f).0 ✕ abs-≤ _ _ small.0) (reify atom))
+
+  pub wide_round : {a : Float} {x : ℝ} → Rounds binary64 a x
+      → (s : ℝ) → (x ≤± s) × (s ≤ cap)
+      → IsFinite a × (real a - x ≤± bit 53 * s + bit 176)
+  wide_round step s small =
+      let (finite, error) = rounding step s (linear small (reify atom)) in
+      (finite, linear error (reify atom))
+
+  pub square_bound : (x : Float) → IsFinite x → real x ≤± whole (2 Nat.^ 60)
+      → let a = real x * real x in
+        let b = rounded binary64 (F.mul binary32 x x) in
+        IsFinite b × In 𝟘 huge a × (real b - a ≤± (bit 24 + bit 51) * a + bit 146)
+  square_bound x finite small =
+      let a = real x * real x in
+      let size : In 𝟘 huge a = linear (small ✕± small & square_nonneg (real x)) (reify atom) in
+      let (valid, error) = rounding_error (mul_rounds binary32 x x finite finite) a (linear size (reify atom)) in
+      let (ok, drift) = wide_round (cast_rounds binary64 (F.mul binary32 x x) valid)
+           (whole 2 * a + bit 147) (linear (size & error) (reify atom)) in
+      (ok, size, linear (size & error & drift) (reify atom))
+
+pub record Sample : Type 0 where
+  pub sample : Float
+  pub valid : IsFinite sample
+  pub range : real sample ≤± whole (2 Nat.^ 60)
+
+abbrev pub sum : (ℕ → Sample) → ℕ → Float
+sum values zero = fin false 0 (pos 0)
+sum values (suc n) =
+    let x = (values n).sample in
+    F.add binary64 (sum values n) (rounded binary64 (F.mul binary32 x x))
+
+abbrev pub ideal : (ℕ → Sample) → ℕ → ℝ
+ideal values zero = 𝟘
+ideal values (suc n) =
+    let x = real (values n).sample in
+    ideal values n + x * x
+
+abbrev pub error_at : ℕ → ℝ → ℝ
+error_at n x = (bit 24 + whole n * bit 50) * x + whole n * bit 145
+
+abbrev pub Good : ℕ → Float → ℝ → Type 0
+Good n a x = IsFinite a × In 𝟘 (whole n * huge) x × (real a - x ≤± error_at n x)
+
+mod _ where
+  unfolding follows val
+  pub accumulate : (values : ℕ → Sample) (n : ℕ) → n Nat.≤ 8192
+      → Good n (sum values n) (ideal values n)
+  accumulate values zero _ = (tt, linear tt (reify atom), linear tt (reify atom))
+  accumulate values (suc n) bound =
+      let previous = sum values n in
+      let x = ideal values n in
+      let (ok, range, prior) = accumulate values n omega in
+      let item = values n in
+      let a = real item.sample * real item.sample in
+      let z = rounded binary64 (F.mul binary32 item.sample item.sample) in
+      let (finite, size, error) = square_bound item.sample item.valid item.range in
+      let count = up_to 8192 n omega in
+      let successor = of_≡ (whole-suc n) in
+      let total_bound : In 𝟘 (whole (suc n) * huge) (x + a) =
+          linear (range & size & successor) (reify atom) in
+      let magnitude : real previous + real z ≤± whole 2 * (x + a) + bit 120 =
+          linear (count & prior & range & error & size & count.1 ✕ range.0) (reify atom) in
+      let (valid, drift) = wide_round (add_rounds binary64 previous z ok finite)
+          (whole 2 * (x + a) + bit 120)
+          (magnitude, linear (total_bound & up_to 8192 (suc n) bound) (reify atom)) in
+      (valid, total_bound,
+        linear (prior & error & drift & successor & multiple (x + a) successor
+          & range.0 & size.0 & count.0 ✕ size.0) (reify atom))
+
+abbrev pub Preserves : Float → Float → Float → Type 0
+Preserves x acc result =
+    (values : ℕ → Sample) (n : ℕ) → n Nat.< 8192
+    → x ≡ (values n).sample → acc ≡ sum values n
+    → Good (suc n) result (ideal values (suc n))

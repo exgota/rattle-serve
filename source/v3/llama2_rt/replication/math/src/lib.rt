@@ -1,0 +1,177 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use std::num::MaybeNan;
+ghost { from Rattle.transformer_math.specs.DotError use Meets };
+ghost { from Rattle.transformer_math.specs.Components use Component };
+use std::num::casts::FloatCast;
+
+#[inline(always)]
+pub fn number(value: f32) -> MaybeNan<f32> { MaybeNan::<f32>::new(value) }
+
+#[inline(always)]
+pub fn scalar(value: MaybeNan<f32>) -> f32 { f32::from_bits(value.to_bits()) }
+
+pub fn rmsnorm<level l>(output: &mut [f32], input: &[f32], weights: &[f32], epsilon: f32)
+    where l >= 1, logic l
+{
+    let length = input.len();
+    if length == 0 || output.len() < length || weights.len() < length { return; }
+    let mut sum = std::num::MaybeNan::<f64>::new(0.0);
+    for &value in input {
+        sum = square_step(number(value), sum);
+    }
+    let count: std::num::MaybeNan<f64> = FloatCast::cast(length);
+    let scale = rms_scale(sum, count, number(epsilon), number(1.0));
+    for index in 0..length {
+        output[index] = scalar(weighted(number(weights[index]), number(input[index]), scale));
+    }
+}
+
+pub fn softmax<level l>(values: &mut [f32]) where l >= 1, logic l {
+    if values.len() == 0 { return; }
+    let mut largest = values[0];
+    for index in 1..values.len() {
+        if values[index] > largest { largest = values[index]; }
+    }
+    let mut sum = number(0.0);
+    for index in 0..values.len() {
+        let value = shifted_exponential(scalar(number(values[index]) - number(largest)));
+        values[index] = value;
+        sum = add_mass(sum, number(value));
+    }
+    for value in values { *value = scalar(normalize_mass(number(*value), sum)); }
+}
+
+// The 32-term block fits in a signed 32-bit accumulator.
+#[inline(always)]
+pub fn block(left: &[i8], right: &[i8]) -> i32
+    requires { (32 ≤ length left.now) × (32 ≤ length right.now) }
+    ensures { (pos 0 -ℤ pos 520192 ≤ℤ result) × (result ≤ℤ pos 524288) }
+{
+    let mut sum = 0i32;
+    for index in 0..32usize {
+        sum += (left[index] as i32) * (right[index] as i32);
+    }
+    sum
+}
+
+pub fn q8_dot(mut weights: &[i8], scales: &[f32], mut input: &[i8], factors: &[f32]) -> Option<f32> {
+    if scales.len() != factors.len() { return None; }
+    let mut sum = number(0.0);
+    for index in 0..factors.len() {
+        if weights.len() < 32 || input.len() < 32 { return None; }
+        let product = block(weights, input);
+        let integer = block_float(product);
+        sum = update(integer, number(scales[index]), number(factors[index]), sum);
+        weights = weights.split_at(32).1;
+        input = input.split_at(32).1;
+    }
+    Some(scalar(sum))
+}
+
+pub fn dequantize(code: i8, scale: f32) -> f32 {
+    let integer: MaybeNan<f32> = FloatCast::cast(code);
+    scalar(integer * number(scale))
+}
+
+pub fn q4_block(weights: &[u8], input: &[i8]) -> i32
+    requires { (16 ≤ length weights.now) × (32 ≤ length input.now) }
+    ensures { (pos 0 -ℤ pos 32768 ≤ℤ result) × (result ≤ℤ pos 32768) }
+{
+    let mut sum = 0i32;
+    for index in 0..16usize {
+        let low = nibble(weights[index]);
+        let high = nibble(weights[index] / 16);
+        sum += contribution(low, input[index]);
+        sum += contribution(high, input[index + 16]);
+    }
+    sum
+}
+
+fn nibble(byte: u8) -> i32
+    ensures { (pos 0 -ℤ pos 8 ≤ℤ result) × (result ≤ℤ pos 7) }
+{
+    (byte % 16) as i32 - 8
+}
+
+fn contribution(code: i32, input: i8) -> i32
+    requires { (pos 0 -ℤ pos 8 ≤ℤ code) × (code ≤ℤ pos 7) }
+    ensures { (pos 0 -ℤ pos 1024 ≤ℤ result) × (result ≤ℤ pos 1024) }
+{
+    code * (input as i32)
+}
+
+#[inline(always)]
+pub fn update(code: MaybeNan<f32>, left: MaybeNan<f32>, right: MaybeNan<f32>, acc: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { Meets code left right acc result }
+{
+    code.mul_add(left * right, acc)
+}
+
+#[inline(always)]
+pub fn weighted<level l>(w: MaybeNan<f32>, x: MaybeNan<f32>, a: MaybeNan<f32>) -> MaybeNan<f32>
+    where l >= 1, logic l
+    ensures { Component w x a result }
+{
+    w * (a * x)
+}
+
+ghost { from Rattle.transformer_math.specs.Softmax use Quotient };
+
+#[inline(always)]
+pub fn normalize_mass<level l>(mass: MaybeNan<f32>, total: MaybeNan<f32>) -> MaybeNan<f32>
+    where l >= 1, logic l
+    ensures { Quotient mass total result }
+{
+    mass / total
+}
+
+ghost { from Rattle.transformer_math.specs.Cast use Represents };
+
+#[inline(always)]
+pub fn block_float(total: i32) -> MaybeNan<f32>
+    requires { (pos 0 -ℤ pos 524288 ≤ℤ total) × (total ≤ℤ pos 524288) }
+    ensures { Represents total result }
+{
+    FloatCast::cast(total)
+}
+
+ghost { from Rattle.transformer_math.specs.Squares use Preserves };
+
+#[inline(always)]
+pub fn square_step(x: MaybeNan<f32>, acc: MaybeNan<f64>) -> MaybeNan<f64>
+    ensures { Preserves x acc result }
+{
+    let square: MaybeNan<f64> = FloatCast::cast(x * x);
+    acc + square
+}
+
+ghost { from Rattle.transformer_math.specs.Scale use Accurate };
+
+#[inline(always)]
+pub fn rms_scale<level l>(total: MaybeNan<f64>, count: MaybeNan<f64>,
+                          epsilon: MaybeNan<f32>, unit: MaybeNan<f32>) -> MaybeNan<f32>
+    where l >= 1, logic l
+    ensures { Accurate total count epsilon unit result }
+{
+    let average: MaybeNan<f32> = FloatCast::cast(total / count);
+    unit / (average + epsilon).sqrt()
+}
+
+ghost { from Rattle.transformer_math.specs.Mass use Advances };
+#[inline(always)]
+pub fn add_mass(a: MaybeNan<f32>, b: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { Advances a b result }
+{
+    a + b
+}
+
+ghost { from Rattle.transformer_math.specs.Exponential use Shifted };
+#[inline(always)]
+pub fn shifted_exponential<level l>(arg: f32) -> f32
+    where l >= 1, logic l
+    ensures { Shifted arg result }
+{
+    arg.exp()
+}

@@ -1,0 +1,151 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use llama2_config::{Checkpoint, Config};
+use llama2_kernels::{dot, matmul, number, rmsnorm, rope, rounded, row_at, scalar, silu_mul, softmax};
+
+#[derive(Drop)]
+pub struct State {
+    residual: Vec<f32>,
+    normalized: Vec<f32>,
+    projected: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    query: Vec<f32>,
+    keys: Vec<f32>,
+    values: Vec<f32>,
+    scores: Vec<f32>,
+    pub logits: Vec<f32>,
+}
+
+fn zeros(length: usize) -> Option<Vec<f32>> {
+    let mut values = Vec::new();
+    values.try_resize(length, 0.0).ok()?;
+    Some(values)
+}
+
+pub fn allocate(config: Config, steps: usize) -> Option<State> {
+    let cache = steps.checked_mul(config.layers)?.checked_mul(config.kv_dim)?;
+    cache.checked_mul(8)?;
+    Some(State {
+        residual: zeros(config.dim)?,
+        normalized: zeros(config.dim)?,
+        projected: zeros(config.dim)?,
+        gate: zeros(config.hidden)?,
+        up: zeros(config.hidden)?,
+        query: zeros(config.dim)?,
+        keys: zeros(cache)?,
+        values: zeros(cache)?,
+        scores: zeros(steps)?,
+        logits: zeros(config.vocab)?,
+    })
+}
+
+fn layer_weights(model: &Checkpoint, offset: usize, layer: usize, rows: usize, columns: usize) -> Option<&[f32]> {
+    let length = rows.checked_mul(columns)?;
+    let start = offset.checked_add(layer.checked_mul(length)?)?;
+    model.weights.get(start..start.checked_add(length)?)
+}
+
+fn accumulate(output: &mut [f32], input: &[f32], scale: f32) -> Option<()> {
+    if output.len() != input.len() { return None; }
+    for index in 0..output.len() {
+        output[index] = scalar(number(output[index]) + number(scale) * number(input[index]));
+    }
+    Some(())
+}
+
+fn attention_head(output: &mut [f32], query: &[f32], keys: &[f32], values: &[f32],
+                  scores: &mut [f32], stride: usize) -> Option<()> {
+    let size = output.len();
+    let divisor = rounded(size).sqrt();
+    for time in 0..scores.len() {
+        let start = time.checked_mul(stride)?;
+        let key = keys.get(start..start.checked_add(size)?)?;
+        scores[time] = scalar(number(dot(query, key)) / divisor);
+    }
+    softmax(scores);
+    for index in 0..size { output[index] = 0.0; }
+    for time in 0..scores.len() {
+        let start = time.checked_mul(stride)?;
+        let value = values.get(start..start.checked_add(size)?)?;
+        accumulate(output, value, scores[time])?;
+    }
+    Some(())
+}
+
+fn attention(config: Config, state: &mut State, offset: usize, position: usize) -> Option<()> {
+    if config.group_size == 0 { return None; }
+    let scores = state.scores.get_mut(0..position.checked_add(1)?)?;
+    for head in 0..config.heads {
+        let start = head.checked_mul(config.head_size)?;
+        let end = start.checked_add(config.head_size)?;
+        let kv = offset.checked_add((head / config.group_size).checked_mul(config.head_size)?)?;
+        attention_head(state.normalized.get_mut(start..end)?, state.query.get(start..end)?,
+            state.keys.get(kv..)?, state.values.get(kv..)?, scores, config.kv_dim)?;
+    }
+    Some(())
+}
+
+fn project(model: &Checkpoint, state: &mut State, layer: usize, position: usize, offset: usize) -> Option<()> {
+    let config = model.config;
+    let layout = model.layout;
+    let dim = config.dim;
+    let kv = config.kv_dim;
+    let start = offset.checked_add(position.checked_mul(kv)?)?;
+    let end = start.checked_add(kv)?;
+    let key = state.keys.get_mut(start..end)?;
+    let value = state.values.get_mut(start..end)?;
+    rmsnorm(&mut state.normalized, &state.residual, layer_weights(model, layout.attention_norm, layer, 1, dim)?);
+    matmul(&mut state.query, &state.normalized, layer_weights(model, layout.query, layer, dim, dim)?);
+    matmul(key, &state.normalized, layer_weights(model, layout.key, layer, kv, dim)?);
+    matmul(value, &state.normalized, layer_weights(model, layout.value, layer, kv, dim)?);
+    rope(&mut state.query, key, config.head_size, position);
+    Some(())
+}
+
+fn feed_forward(model: &Checkpoint, state: &mut State, layer: usize) -> Option<()> {
+    let layout = model.layout;
+    let dim = model.config.dim;
+    let hidden = model.config.hidden;
+    rmsnorm(&mut state.normalized, &state.residual, layer_weights(model, layout.feed_norm, layer, 1, dim)?);
+    matmul(&mut state.gate, &state.normalized, layer_weights(model, layout.gate, layer, hidden, dim)?);
+    matmul(&mut state.up, &state.normalized, layer_weights(model, layout.up, layer, hidden, dim)?);
+    silu_mul(&mut state.gate, &state.up);
+    matmul(&mut state.projected, &state.gate, layer_weights(model, layout.down, layer, dim, hidden)?);
+    accumulate(&mut state.residual, &state.projected, 1.0)
+}
+
+pub fn forward(model: &Checkpoint, state: &mut State, token: usize, position: usize) -> Option<()> {
+    let config = model.config;
+    let dim = config.dim;
+    if token >= config.vocab || position >= state.scores.len() { return None; }
+    let embedding = row_at(&model.weights, dim, token);
+    if state.residual.len() != embedding.len() { return None; }
+    state.residual.copy_from_slice(embedding);
+    let stride = state.scores.len().checked_mul(config.kv_dim)?;
+    for layer in 0..config.layers {
+        let offset = layer.checked_mul(stride)?;
+        project(model, state, layer, position, offset)?;
+        attention(config, state, offset, position)?;
+        let projection = layer_weights(model, model.layout.projection, layer, dim, dim)?;
+        matmul(&mut state.projected, &state.normalized, projection);
+        accumulate(&mut state.residual, &state.projected, 1.0)?;
+        feed_forward(model, state, layer)?;
+    }
+    rmsnorm(&mut state.normalized, &state.residual, model.weights.get(model.layout.final_norm..)?);
+    matmul(&mut state.logits, &state.normalized, model.weights.get(model.layout.classifier..)?);
+    Some(())
+}
+
+pub fn argmax(values: &[f32]) -> Option<usize> {
+    let mut best = 0;
+    let mut largest = *values.first()?;
+    for index in 1..values.len() {
+        if values[index] > largest {
+            best = index;
+            largest = values[index];
+        }
+    }
+    Some(best)
+}

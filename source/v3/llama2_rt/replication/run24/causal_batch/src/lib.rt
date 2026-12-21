@@ -1,0 +1,441 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use llama2_gguf::ModelConfig as Config;
+use qwen_weights::{Model, uses_superblocks};
+
+fn encode(values: &[f32], output: &mut Matrix, kind: u32) -> Option<()> {
+    if uses_superblocks(kind) { quantize_k(values,output) } else { quantize(values,output) }
+}
+
+fn change(values: &[f32], output: &mut Matrix, before: u32, after: u32) -> Option<()> {
+    if uses_superblocks(before) != uses_superblocks(after) { encode(values,output,after)?; }
+    Some(())
+}
+pub use transformer_math::rmsnorm;
+
+
+use llama2_quantized_format::Matrix;
+use batch_workers::embedding;
+use batch_workers::{matvec_batch, Worker};
+use llama2_kernels::{number, rounded, scalar};
+
+#[derive(Drop)]
+pub struct State {
+    input: Matrix,
+    residual: Vec<f32>,
+    normalized: Vec<f32>,
+    projected: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    query: Vec<f32>,
+    attended: Vec<f32>,
+    pub slot_keys: Vec<Vec<f32>>,
+    pub slot_values: Vec<Vec<f32>>,
+    scores: Vec<f32>,
+    pub logits: Vec<f32>,
+}
+
+fn zeros(length: usize) -> Option<Vec<f32>> {
+    let mut values = Vec::new();
+    values.try_resize(length, 0.0).ok()?;
+    Some(values)
+}
+
+pub fn allocate(config: Config, capacity: usize, slots: usize) -> Option<State> {
+    let mut slot_keys = Vec::new();
+    let mut slot_values = Vec::new();
+    slot_keys.try_reserve_exact(slots).ok()?;
+    slot_values.try_reserve_exact(slots).ok()?;
+    for _ in 0..slots {
+        slot_keys.push(Vec::new());
+        slot_values.push(Vec::new());
+    }
+    Some(State {
+        input: Matrix { codes: Vec::new(), scales: Vec::new() },
+        residual: zeros(config.dim)?,
+        normalized: zeros(config.dim)?,
+        projected: zeros(config.dim)?,
+        gate: zeros(config.hidden)?,
+        up: zeros(config.hidden)?,
+        query: zeros(config.query_dim)?,
+        attended: zeros(config.query_dim)?,
+        slot_keys,
+        slot_values,
+        scores: zeros(capacity)?,
+        logits: zeros(config.vocab)?,
+    })
+}
+
+use batch_workers::{accumulate,attend_rows,activate_rows,Position};
+pub use batch_workers::quantize;
+
+// Qwen uses the two halves of each head, not adjacent coordinates.
+pub fn rotate(values: &mut [f32], width: usize, base: f32, position: usize, frequencies: &Option<Vec<f32>>) -> Option<()> {
+    let half = width / 2;
+    if half == 0 { return None; }
+    let step = number(base.powf(scalar(number(-2.0) / rounded(width))));
+    let mut angle = rounded(position);
+    for pair in 0..half {
+        let (mut index, stride, theta) = match frequencies {
+            None => (pair, half, angle),
+            Some(factors) => (pair.checked_mul(2)?, 1, angle / number(*factors.get(pair)?)),
+        };
+        let (sine, cosine) = scalar(theta).sin_cos();
+        while index < values.len() {
+            let next = index.checked_add(stride)?;
+            let first = number(values[index]);
+            let second = number(*values.get(next)?);
+            values[index] = scalar(first * number(cosine) - second * number(sine));
+            *values.get_mut(next)? = scalar(first * number(sine) + second * number(cosine));
+            index = index.checked_add(width)?;
+        }
+        angle *= step;
+    }
+    Some(())
+}
+
+// Head-outer RoPE: processes each head contiguously in L1 with identical per-pair FP32 arithmetic.
+fn rotate_cached(values: &mut [f32], width: usize, interleaved: bool, sines: &[f32], cosines: &[f32]) -> Option<()> {
+    let half = width / 2;
+    if half == 0 || width == 0 || values.len() % width != 0 || sines.len() < half || cosines.len() < half { return None; }
+    let mut rest = values;
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_at_mut_checked(width)?;
+        if interleaved {
+            for pair in 0..half {
+                let idx = pair.checked_mul(2)?;
+                let next = idx.checked_add(1)?;
+                let sine = *sines.get(pair)?;
+                let cosine = *cosines.get(pair)?;
+                let first = number(*head.get(idx)?);
+                let second = number(*head.get(next)?);
+                *head.get_mut(idx)? = scalar(first * number(cosine) - second * number(sine));
+                *head.get_mut(next)? = scalar(first * number(sine) + second * number(cosine));
+            }
+        } else {
+            let (lo, hi) = head.split_at_mut_checked(half)?;
+            for pair in 0..half {
+                let sine = *sines.get(pair)?;
+                let cosine = *cosines.get(pair)?;
+                let first = number(*lo.get(pair)?);
+                let second = number(*hi.get(pair)?);
+                *lo.get_mut(pair)? = scalar(first * number(cosine) - second * number(sine));
+                *hi.get_mut(pair)? = scalar(first * number(sine) + second * number(cosine));
+            }
+        }
+        rest = tail;
+    }
+    Some(())
+}
+
+// Per-slot KV storage is allocated lazily on first admission, keeping idle slots
+// at zero cost and allowing long contexts within tight RSS budgets.
+// Layout within each layer is head-major: [layer][kv_head][time][head_size].
+#[derive(Drop)]
+pub struct Batch {
+    pub state:State, scratch:Vec<f32>, first:Vec<u32>, leader_input:Matrix, head_scratch:Vec<f32>,
+    rope_sin:Vec<f32>, rope_cos:Vec<f32>, rope_len:usize, plan:Vec<Position>,
+    positions:usize, capacity:usize, slots:usize,
+    projected_keys:Vec<f32>, projected_values:Vec<f32>, final_rows:Vec<f32>,
+}
+
+pub fn create(config:Config,capacity:usize,slots:usize)->Option<Batch> {
+    if slots==0 || slots>8 || capacity==0 || capacity>config.context { return None; }
+    let head_scratch=zeros(config.head_size)?;
+    Some(Batch { state:allocate(config,capacity,slots)?,scratch:Vec::new(),first:Vec::new(),
+        leader_input:Matrix { codes:Vec::new(),scales:Vec::new() },head_scratch,
+        rope_sin:Vec::new(),rope_cos:Vec::new(),rope_len:0,plan:Vec::new(),
+        positions:1,capacity,slots,projected_keys:Vec::new(),projected_values:Vec::new(),final_rows:Vec::new() })
+}
+
+pub fn max_window(model:&Model)->usize {
+    for layer in &model.layers {
+        if !uses_superblocks(layer.query.kind) || !uses_superblocks(layer.key.kind) ||
+           !uses_superblocks(layer.value.kind) || !uses_superblocks(layer.projection.kind) ||
+           !uses_superblocks(layer.gate.kind) || !uses_superblocks(layer.up.kind) ||
+           !uses_superblocks(layer.down.kind) {
+            return 28;
+        }
+    }
+    let classifier=match &model.classifier { Some(w)=>w, None=>&model.embedding };
+    if !uses_superblocks(classifier.kind) { return 28; }
+    512
+}
+
+fn ensure_rope(batch:&mut Batch,c:Config,max_pos:usize,frequencies:&Option<Vec<f32>>)->Option<()> {
+    let need=max_pos.checked_add(1)?;
+    if need<=batch.rope_len { return Some(()); }
+    let half=c.head_size/2;
+    if half==0 { return None; }
+    let target=need.checked_add(255)?.checked_div(256)?.checked_mul(256)?.min(batch.capacity);
+    let target=target.max(need);
+    let total=target.checked_mul(half)?;
+    batch.rope_sin.try_reserve(total.saturating_sub(batch.rope_sin.len())).ok()?;
+    batch.rope_cos.try_reserve(total.saturating_sub(batch.rope_cos.len())).ok()?;
+    let step=number(c.rope_base.powf(scalar(number(-2.0)/rounded(c.head_size))));
+    for pos in batch.rope_len..target {
+        let mut angle=rounded(pos);
+        for pair in 0..half {
+            let theta=match frequencies {
+                None=>angle,
+                Some(factors)=>angle/number(*factors.get(pair)?),
+            };
+            let (sine,cosine)=scalar(theta).sin_cos();
+            batch.rope_sin.push(sine);
+            batch.rope_cos.push(cosine);
+            angle*=step;
+        }
+    }
+    batch.rope_len=target;
+    Some(())
+}
+
+fn ensure_slot_kv(batch:&mut Batch,c:Config,slot:usize)->Option<()> {
+    if !batch.state.slot_keys.get(slot)?.is_empty() { return Some(()); }
+    let cache=batch.capacity.checked_mul(c.layers)?.checked_mul(c.kv_dim)?;
+    cache.checked_mul(8)?;
+    batch.state.slot_keys.get_mut(slot)?.try_resize(cache,0.0).ok()?;
+    batch.state.slot_values.get_mut(slot)?.try_resize(cache,0.0).ok()?;
+    Some(())
+}
+
+pub fn width(rows:usize)->usize {
+    if rows<=1 { 1 } else if rows<=5 { 5 } else if rows<=8 { 8 } else if rows<=16 { 16 } else { 28 }
+}
+
+fn panel_tail(rem:usize)->usize {
+    if rem==0 { 0 } else if rem<=5 { 5 } else if rem<=8 { 8 } else if rem<=16 { 16 } else { 28 }
+}
+
+pub fn window_width(rows:usize)->Option<usize> {
+    if rows==0 || rows>512 { return None; }
+    if rows<=28 { return Some(width(rows)); }
+    let full=(rows/28).checked_mul(28)?;
+    let total=full.checked_add(panel_tail(rows%28))?;
+    if total>512 { return None; }
+    Some(total)
+}
+
+fn resize(batch:&mut Batch,c:Config,n:usize)->Option<()> {
+    batch.positions=n;
+    let state=&mut batch.state;
+    let d=c.dim.checked_mul(n)?;
+    let h=c.hidden.checked_mul(n)?;
+    let q=c.query_dim.checked_mul(n)?;
+    let kv=c.kv_dim.checked_mul(n)?;
+    state.residual.try_resize(d,0.0).ok()?;
+    state.normalized.try_resize(d,0.0).ok()?;
+    state.projected.try_resize(d,0.0).ok()?;
+    state.gate.try_resize(h,0.0).ok()?;
+    state.up.try_resize(h,0.0).ok()?;
+    state.query.try_resize(q,0.0).ok()?;
+    state.attended.try_resize(q,0.0).ok()?;
+    batch.projected_keys.try_resize(kv,0.0).ok()?;
+    batch.projected_values.try_resize(kv,0.0).ok()?;
+    Some(())
+}
+
+fn part_mut(values: &mut [f32], index: usize, width: usize) -> Option<&mut [f32]> {
+    let start = index.checked_mul(width)?;
+    values.get_mut(start..start.checked_add(width)?)
+}
+
+fn normalize(state: &mut State, config: Config, norm: &[f32], positions: usize) -> Option<()> {
+    for row in 0..positions {
+        let start = row.checked_mul(config.dim)?;
+        let input = state.residual.get(start..start.checked_add(config.dim)?)?;
+        rmsnorm(part_mut(&mut state.normalized, row, config.dim)?, input, norm, config.rms_epsilon);
+    }
+    Some(())
+}
+
+fn project_batch<'a>(workers: &[Worker<'a>], model: &'a Model, batch: &mut Batch,
+                    layer: usize, live:usize, offset: usize, kv_head_stride: usize) -> Option<()> {
+    let positions = batch.positions;
+    let state = &mut batch.state;
+    let config = model.config;
+    let weights = model.layers.get(layer)?;
+    if positions>=5 && !workers.is_empty() && uses_superblocks(weights.query.kind)==uses_superblocks(weights.key.kind) && uses_superblocks(weights.query.kind)==uses_superblocks(weights.value.kind) {
+        batch_workers::normalize_rows(workers,&mut state.residual,Some(&weights.attention_norm),model.config.dim,model.config.rms_epsilon,uses_superblocks(weights.query.kind),&mut state.input,&mut batch.scratch,&mut batch.leader_input)?;
+    } else {
+    normalize(state,config, &weights.attention_norm, positions)?;
+    encode(&state.normalized,&mut state.input,weights.query.kind)?;
+    }
+    let keys=batch.projected_keys.as_mut_slice();
+    let values=batch.projected_values.as_mut_slice();
+    if uses_superblocks(weights.query.kind) && uses_superblocks(weights.key.kind) && uses_superblocks(weights.value.kind) {
+        batch_workers::project_group(workers,&mut state.input,&mut batch.scratch,&mut batch.first,
+            [Some(&weights.query),Some(&weights.key),Some(&weights.value)],[&mut state.query,keys,values],positions)?;
+    } else {
+    matvec_batch(&mut state.query, &mut batch.scratch, &mut batch.first, &mut state.input, &weights.query, workers, positions)?;
+    change(&state.normalized,&mut state.input,weights.query.kind,weights.key.kind)?;
+    matvec_batch(keys, &mut batch.scratch, &mut batch.first, &mut state.input, &weights.key, workers, positions)?;
+    change(&state.normalized,&mut state.input,weights.key.kind,weights.value.kind)?;
+    matvec_batch(values, &mut batch.scratch, &mut batch.first, &mut state.input, &weights.value, workers, positions)?;
+    }
+    let interleaved = model.frequencies.is_some();
+    if live >= 8 && !workers.is_empty() {
+        return batch_workers::post_qkv_rows(
+            workers, config, weights, interleaved,
+            &mut state.query, &mut batch.projected_keys, &mut batch.projected_values,
+            &mut state.slot_keys, &mut state.slot_values,
+            &mut batch.rope_sin, &mut batch.rope_cos, &mut batch.plan,
+            &mut batch.scratch, offset, kv_head_stride, live,
+        );
+    }
+    let half = config.head_size / 2;
+    let keys = batch.projected_keys.as_mut_slice();
+    let values = batch.projected_values.as_mut_slice();
+    for row in 0..live {
+        let place=*batch.plan.get(row)?;
+        let position=place.index;
+        let query = part_mut(&mut state.query, row, config.query_dim)?;
+        let key = part_mut(keys, row, config.kv_dim)?;
+        let value = part_mut(values, row, config.kv_dim)?;
+        if !weights.query_norm.is_empty() {
+            normalize_heads(query, &weights.query_norm, config.rms_epsilon, &mut batch.head_scratch)?;
+            normalize_heads(key, &weights.key_norm, config.rms_epsilon, &mut batch.head_scratch)?;
+        } else if model.frequencies.is_none() {
+        accumulate(query, &weights.query_bias, 1.0)?;
+        accumulate(key, &weights.key_bias, 1.0)?;
+        accumulate(value, &weights.value_bias, 1.0)?;
+    }
+        let rope_start = position.checked_mul(half)?;
+        let rope_end = rope_start.checked_add(half)?;
+        let sines = batch.rope_sin.get(rope_start..rope_end)?;
+        let cosines = batch.rope_cos.get(rope_start..rope_end)?;
+        rotate_cached(query, config.head_size, interleaved, sines, cosines)?;
+        rotate_cached(key, config.head_size, interleaved, sines, cosines)?;
+        let slot_k = state.slot_keys.get_mut(place.slot)?;
+        let slot_v = state.slot_values.get_mut(place.slot)?;
+        let pos_off = position.checked_mul(config.head_size)?;
+        for kh in 0..config.kv_heads {
+            let src_start = kh.checked_mul(config.head_size)?;
+            let src_end = src_start.checked_add(config.head_size)?;
+            let dst_start = offset.checked_add(kh.checked_mul(kv_head_stride)?)?.checked_add(pos_off)?;
+            let dst_end = dst_start.checked_add(config.head_size)?;
+            let k_src = key.get(src_start..src_end)?;
+            let v_src = value.get(src_start..src_end)?;
+            let k_dst = slot_k.get_mut(dst_start..dst_end)?;
+            let v_dst = slot_v.get_mut(dst_start..dst_end)?;
+            if k_dst.len() != k_src.len() || v_dst.len() != v_src.len() { return None; }
+            k_dst.copy_from_slice(k_src);
+            v_dst.copy_from_slice(v_src);
+        }
+    }
+    Some(())
+}
+
+fn finish_layer<'a>(workers: &[Worker<'a>], model: &'a Model, batch: &mut Batch, layer: usize) -> Option<()> {
+    let weights = model.layers.get(layer)?;
+    let positions = batch.positions;
+    let state = &mut batch.state;
+    if positions>=5 && !workers.is_empty() {
+        batch_workers::normalize_rows(workers,&mut state.attended,None,model.config.query_dim,0.0,uses_superblocks(weights.projection.kind),&mut state.input,&mut batch.scratch,&mut batch.leader_input)?;
+    } else { encode(&state.attended,&mut state.input,weights.projection.kind)?; }
+    if uses_superblocks(weights.projection.kind) {
+        batch_workers::project_add(workers,&mut state.input,&mut batch.scratch,&mut batch.first,&weights.projection,&mut state.residual,positions)?;
+    } else {
+        matvec_batch(&mut state.projected, &mut batch.scratch, &mut batch.first, &mut state.input, &weights.projection, workers, positions)?;
+        accumulate(&mut state.residual, &state.projected, 1.0)?;
+    }
+    if positions>=5 && !workers.is_empty() && uses_superblocks(weights.gate.kind)==uses_superblocks(weights.up.kind) {
+        batch_workers::normalize_rows(workers,&mut state.residual,Some(&weights.feed_norm),model.config.dim,model.config.rms_epsilon,uses_superblocks(weights.gate.kind),&mut state.input,&mut batch.scratch,&mut batch.leader_input)?;
+    } else {
+    normalize(state, model.config, &weights.feed_norm, positions)?;
+    encode(&state.normalized,&mut state.input,weights.gate.kind)?;
+    }
+    if positions>5 && !workers.is_empty() && model.config.hidden%256==0
+        && uses_superblocks(weights.gate.kind) && uses_superblocks(weights.up.kind) && uses_superblocks(weights.down.kind) {
+        batch_workers::project_ffn_fused(workers,&mut state.input,&mut batch.scratch,&mut batch.first,
+            &mut batch.leader_input,&weights.gate,&weights.up,positions,model.config.hidden)?;
+    } else {
+        if uses_superblocks(weights.gate.kind) && uses_superblocks(weights.up.kind) {
+            batch_workers::project_group(workers,&mut state.input,&mut batch.scratch,&mut batch.first,
+                [Some(&weights.gate),Some(&weights.up),None],[&mut state.gate,&mut state.up,&mut []],positions)?;
+        } else {
+        matvec_batch(&mut state.gate, &mut batch.scratch, &mut batch.first, &mut state.input, &weights.gate, workers, positions)?;
+        change(&state.normalized,&mut state.input,weights.gate.kind,weights.up.kind)?;
+        matvec_batch(&mut state.up, &mut batch.scratch, &mut batch.first, &mut state.input, &weights.up, workers, positions)?;
+        }
+        activate_rows(workers,&mut state.gate,&mut state.up,&mut state.input,&mut batch.scratch,&mut batch.leader_input,positions,uses_superblocks(weights.down.kind))?;
+    }
+    if uses_superblocks(weights.down.kind) {
+        batch_workers::project_add(workers,&mut state.input,&mut batch.scratch,&mut batch.first,&weights.down,&mut state.residual,positions)
+    } else {
+        matvec_batch(&mut state.projected, &mut batch.scratch, &mut batch.first, &mut state.input, &weights.down, workers, positions)?;
+        accumulate(&mut state.residual, &state.projected, 1.0)
+    }
+}
+
+#[derive(Clone,Copy)]
+pub struct Row { pub slot:usize,pub position:usize,pub token:usize,pub predict:bool }
+
+pub fn step<'a>(workers:&[Worker<'a>],model:&'a Model,batch:&mut Batch,rows:&[Row])->Option<()> {
+    if rows.is_empty() || rows.len()>512 { return None; }
+    let n=window_width(rows.len())?;
+    if n>28 && max_window(model)<=28 { return None; }
+    let c=model.config;
+    resize(batch,c,n)?;
+    batch.plan.clear();
+    batch.plan.try_reserve(rows.len().saturating_sub(batch.plan.len())).ok()?;
+    let mut predictions=0usize;
+    let mut max_pos=0usize;
+    for i in 0..n {
+        let row=*rows.get(i.min(rows.len()-1))?;
+        if row.slot>=batch.slots || row.position>=batch.capacity || row.token>=c.vocab { return None; }
+        if i<rows.len() {
+            ensure_slot_kv(batch,c,row.slot)?;
+            if row.position>max_pos { max_pos=row.position; }
+            if row.predict { predictions=predictions.checked_add(1)?; }
+            batch.plan.push(Position {slot:row.slot,index:row.position});
+        }
+        embedding(part_mut(&mut batch.state.residual,i,c.dim)?,&model.embedding,row.token)?;
+    }
+    ensure_rope(batch,c,max_pos,&model.frequencies)?;
+    let layer_stride=batch.capacity.checked_mul(c.kv_dim)?;
+    let kv_head_stride=batch.capacity.checked_mul(c.head_size)?;
+    let live_q=rows.len().checked_mul(c.query_dim)?;
+    for layer in 0..c.layers {
+        let offset=layer.checked_mul(layer_stride)?;
+        project_batch(workers,model,batch,layer,rows.len(),offset,kv_head_stride)?;
+        let state=&mut batch.state;
+        attend_rows(workers,c,&mut state.query,&mut state.slot_keys,&mut state.slot_values,
+            state.attended.get_mut(..live_q)?,&mut state.scores,offset,kv_head_stride,&mut batch.plan,rows.len())?;
+        if live_q<state.attended.len() {
+            state.attended.get_mut(live_q..)?.fill(0.0);
+        }
+        finish_layer(workers,model,batch,layer)?;
+    }
+    if predictions==0 { return Some(()); }
+    let count=window_width(predictions)?;
+    batch.final_rows.clear();
+    for i in 0..rows.len() {
+        if rows[i].predict {
+            let src=part_mut(&mut batch.state.residual,i,c.dim)?;
+            rmsnorm(&mut batch.state.normalized,src,&model.final_norm,c.rms_epsilon);
+            batch.final_rows.extend_from_slice(batch.state.normalized.get(..c.dim)?);
+        }
+    }
+    batch.final_rows.try_resize(count.checked_mul(c.dim)?,0.0).ok()?;
+    batch.state.logits.try_resize(count.checked_mul(c.vocab)?,0.0).ok()?;
+    let classifier=match &model.classifier { Some(w)=>w,None=>&model.embedding };
+    encode(&batch.final_rows,&mut batch.state.input,classifier.kind)?;
+    matvec_batch(&mut batch.state.logits,&mut batch.scratch,&mut batch.first,&mut batch.state.input,classifier,workers,count)
+}
+
+pub use batch_workers::quantize_k;
+
+fn normalize_heads(mut values: &mut [f32], weights: &[f32], epsilon: f32, scratch: &mut Vec<f32>) -> Option<()> {
+    if weights.is_empty() { return None; }
+    if scratch.len() != weights.len() { scratch.try_resize(weights.len(), 0.0).ok()?; }
+    while !values.is_empty() {
+        let (head, tail) = values.split_at_mut_checked(weights.len())?;
+        rmsnorm(scratch, head, weights, epsilon);
+        if head.len() != scratch.len() { return None; }
+        head.copy_from_slice(scratch);
+        values = tail;
+    }
+    Some(())
+}

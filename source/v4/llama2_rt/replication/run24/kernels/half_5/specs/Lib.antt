@@ -1,0 +1,42 @@
+from Prim.Native.Nat use bit_and, ℕ, ◌/◌, ◌*◌, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from RattleAssembly.Operands use sign_extended
+from RattleAssembly.State use size8, size32
+from RattleAssembly.Wide use byte_products
+from native.List use get_or, length
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub extended : ℕ → ℕ
+extended = sign_extended size8 size32
+
+abbrev pub add_word : ℕ → ℕ → ℕ → ℕ
+add_word sum a b = (sum + byte_products a b) % 2 ^ 32
+
+abbrev pub product : List ℕ → List ℕ → List ℕ → ℕ → ℕ
+product to weights input i =
+    let base = i / 80 * 64 + i % 16 in
+    let offset = i / 16 * 4 in
+    let a0 : ℕ = 0 in
+    let a1 = add_word a0 (get_or weights (base + 0) 0) (get_or input (offset + 0) 0) in
+    let a2 = add_word a1 (get_or weights (base + 16) 0) (get_or input (offset + 1) 0) in
+    let a3 = add_word a2 (get_or weights (base + 32) 0) (get_or input (offset + 2) 0) in
+    let a4 = add_word a3 (get_or weights (base + 48) 0) (get_or input (offset + 3) 0) in
+    a4
+
+abbrev pub Products : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Products to weights input result = (i : ℕ) → i < length to → get_or result i 0 ≡ product to weights input i
+
+abbrev pub blocks : ℕ
+blocks = 0
+abbrev pub finish : ℕ
+finish = 1
+abbrev pub group_0 : ℕ
+group_0 = 2
+abbrev pub group_1 : ℕ
+group_1 = 3
+abbrev pub group_2 : ℕ
+group_2 = 4
+abbrev pub group_3 : ℕ
+group_3 = 5
+abbrev pub stores : ℕ
+stores = 6

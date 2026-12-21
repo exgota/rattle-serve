@@ -1,0 +1,124 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use llama2_config::{Config, word};
+
+#[derive(Drop)]
+pub struct Matrix {
+    pub codes: Vec<i8>,
+    pub scales: Vec<f32>,
+}
+
+#[derive(Drop)]
+pub struct Model {
+    pub config: Config,
+    pub attention_norm: Vec<f32>,
+    pub feed_norm: Vec<f32>,
+    pub final_norm: Vec<f32>,
+    pub embedding: Matrix,
+    pub query: Vec<Matrix>,
+    pub key: Vec<Matrix>,
+    pub value: Vec<Matrix>,
+    pub projection: Vec<Matrix>,
+    pub gate: Vec<Matrix>,
+    pub down: Vec<Matrix>,
+    pub up: Vec<Matrix>,
+    pub classifier: Option<Matrix>,
+}
+
+fn positive(bytes: &[u8], offset: usize) -> Option<usize> {
+    let value = word(bytes, offset)?;
+    if value == 0 || value > 2147483647 { return None; }
+    Some(value as usize)
+}
+
+fn header(bytes: &[u8]) -> Option<Config> {
+    if bytes.len() < 256 || word(bytes, 0)? != 0x616b3432 || word(bytes, 4)? != 2 { return None; }
+    if word(bytes, 37)? != 32 || bytes[36] > 1 { return None; }
+    let dim = positive(bytes, 8)?;
+    let hidden = positive(bytes, 12)?;
+    let layers = positive(bytes, 16)?;
+    let heads = positive(bytes, 20)?;
+    let kv_heads = positive(bytes, 24)?;
+    let vocab = positive(bytes, 28)?;
+    let sequence = positive(bytes, 32)?;
+    if heads == 0 || kv_heads == 0 || vocab < 259 { return None; }
+    if dim % 32 != 0 || hidden % 32 != 0 || dim % heads != 0 || heads % kv_heads != 0 { return None; }
+    let head_size = dim / heads;
+    if head_size == 0 || head_size % 2 != 0 { return None; }
+    let kv_dim = head_size.checked_mul(kv_heads)?;
+    let group_size = heads / kv_heads;
+    let shared = bytes[36] == 1;
+    Some(Config { dim, hidden, layers, heads, kv_heads, vocab, sequence, head_size, kv_dim, group_size, shared })
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl Reader<'_> {
+    fn floats(&mut self, count: usize) -> Option<Vec<f32>> {
+        let (mut data, tail) = self.bytes.split_at_checked(count.checked_mul(4)?)?;
+        self.bytes = tail;
+        let mut values = Vec::new();
+        values.try_reserve_exact(count).ok()?;
+        while data.len() >= 4 {
+            let (item, rest) = data.split_first_chunk::<4>()?;
+            let value = f32::from_le_bytes(*item);
+            if !value.is_finite() { return None; }
+            values.push(value);
+            data = rest;
+        }
+        Some(values)
+    }
+
+    fn matrix(&mut self, count: usize) -> Option<Matrix> {
+        let (data, tail) = self.bytes.split_at_checked(count)?;
+        self.bytes = tail;
+        let mut codes = Vec::new();
+        codes.try_reserve_exact(count).ok()?;
+        for &byte in data {
+            if byte == 128 { return None; }
+            codes.push(i8::from_le_bytes([byte]));
+        }
+        let scales = self.floats(count / 32)?;
+        for &scale in &scales {
+            if scale < 0.0 { return None; }
+        }
+        Some(Matrix { codes, scales })
+    }
+
+    fn stack(&mut self, count: usize, layers: usize) -> Option<Vec<Matrix>> {
+        if count == 0 || count.checked_mul(layers)? > self.bytes.len() { return None; }
+        let mut matrices = Vec::new();
+        matrices.try_reserve_exact(layers).ok()?;
+        for _ in 0..layers { matrices.push(self.matrix(count)?); }
+        Some(matrices)
+    }
+}
+
+pub fn parse(bytes: &[u8]) -> Option<Model> {
+    let config = header(bytes)?;
+    let mut reader = Reader { bytes: bytes.split_at_checked(256)?.1 };
+    let norms = config.dim.checked_mul(config.layers)?;
+    let vocabulary = config.vocab.checked_mul(config.dim)?;
+    let square = config.dim.checked_mul(config.dim)?;
+    let rectangular = config.dim.checked_mul(config.kv_dim)?;
+    let feed = config.dim.checked_mul(config.hidden)?;
+    let attention_norm = reader.floats(norms)?;
+    let feed_norm = reader.floats(norms)?;
+    let final_norm = reader.floats(config.dim)?;
+    let embedding = reader.matrix(vocabulary)?;
+    let query = reader.stack(square, config.layers)?;
+    let key = reader.stack(rectangular, config.layers)?;
+    let value = reader.stack(rectangular, config.layers)?;
+    let projection = reader.stack(square, config.layers)?;
+    let gate = reader.stack(feed, config.layers)?;
+    let down = reader.stack(feed, config.layers)?;
+    let up = reader.stack(feed, config.layers)?;
+    let classifier = if config.shared { None } else { Some(reader.matrix(vocabulary)?) };
+    if reader.bytes.len() != 0 { return None; }
+    Some(Model { config, attention_norm, feed_norm, final_norm, embedding,
+        query, key, value, projection, gate, down, up, classifier })
+}

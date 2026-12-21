@@ -1,0 +1,84 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use llama2_kernels::{number, scalar};
+use llama2_quantized_format::Matrix;
+use std::num::casts::FloatCast;
+
+pub fn quantize(input: &[f32], result: &mut Matrix) -> Option<()> {
+    result.codes.clear();
+    result.scales.clear();
+    if input.len() % 32 != 0 { return None; }
+    result.codes.try_reserve(input.len()).ok()?;
+    result.scales.try_reserve(input.len() / 32).ok()?;
+    let mut remaining = input;
+    while remaining.len() >= 32 {
+        let (group, rest) = remaining.split_at(32);
+        let mut maximum = 0.0f32;
+        for &value in group { maximum = maximum.max(value.abs()); }
+        let scale = number(maximum) * (number(1.0) / number(127.0));
+        let multiplier = number(127.0) / number(maximum);
+        result.scales.push(scalar(scale));
+        for &value in group {
+            let code: i8 = if maximum == 0.0 { 0 } else { FloatCast::cast((number(value) * multiplier).round()) };
+            result.codes.push(code.max(-127));
+        }
+        remaining = rest;
+    }
+    Some(())
+}
+
+// A single signed-byte product has magnitude at most 16384.
+// The 32-term block fits in a signed 32-bit accumulator.
+#[inline(always)]
+pub fn block(left: &[i8], right: &[i8]) -> i32
+    requires { (32 ≤ length left.now) × (32 ≤ length right.now) }
+{
+    let mut sum = 0i32;
+    for index in 0..32usize {
+        sum += (left[index] as i32) * (right[index] as i32);
+    }
+    sum
+}
+
+pub fn embedding(output: &mut [f32], weights: &Matrix, token: usize) -> Option<()> {
+    let start = output.len().checked_mul(token)?;
+    let row = weights.codes.get(start..start.checked_add(output.len())?)?;
+    for index in 0..output.len() {
+        let scale = *weights.scales.get(start.checked_add(index)? / 32)?;
+        output[index] = scalar(FloatCast::cast(*row.get(index)?) * number(scale));
+    }
+    Some(())
+}
+
+#[inline(always)]
+fn dot(mut weights: &[i8], scales: &[f32], mut input: &[i8], factors: &[f32]) -> Option<f32> {
+    if scales.len() != factors.len() { return None; }
+    let mut sum = number(0.0);
+    for index in 0..factors.len() {
+        if weights.len() < 32 || input.len() < 32 { return None; }
+        let product = block(weights, input);
+        let integer: std::num::MaybeNan<f32> = FloatCast::cast(product);
+        sum = integer.mul_add(number(scales[index]) * number(factors[index]), sum);
+        weights = weights.split_at(32).1;
+        input = input.split_at(32).1;
+    }
+    Some(scalar(sum))
+}
+
+pub fn rows(output: &mut [f32], input: &Matrix, weights: &Matrix, start: usize) -> Option<()> {
+    let width = input.codes.len();
+    let groups = input.scales.len();
+    if width == 0 || width != groups.checked_mul(32)? { return None; }
+    let mut codes = weights.codes.get(start.checked_mul(width)?..)?;
+    let mut scales = weights.scales.get(start.checked_mul(groups)?..)?;
+    for value in output {
+        if codes.len() < width || scales.len() < groups { return None; }
+        let (row, rest) = codes.split_at(width);
+        let (factors, remaining) = scales.split_at(groups);
+        *value = dot(row, factors, &input.codes, &input.scales)?;
+        codes = rest;
+        scales = remaining;
+    }
+    Some(())
+}

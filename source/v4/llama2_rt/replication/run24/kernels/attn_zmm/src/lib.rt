@@ -1,0 +1,336 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use std::num::MaybeNan;
+
+ghost { from Rattle.attn_zmm.specs use pv_loop, pv_lo, pv_hi, pv_done, qk_loop, qk_a, qk_b, qk_reduce, qk_done };
+ghost {
+    from RattleAssembly.Mnemonics use
+        add, cmp, ecx, imm, indexed, jae, jmp, label, machine_code, mov, r9, r10, r11, r8, rax,
+        rdi, rdx, ret, rsi, vaddps, valignd, vfmadd231ps, vmovdqu32, vpbroadcastd, vzeroupper, zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, zmm8, zmm9, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, zmm16, zmm17, zmm18, zmm19, zmm20, zmm21, zmm22, zmm23, zmm24, zmm25, zmm26, zmm27, zmm28, zmm29, zmm30, zmm31
+};
+
+// True 512-bit AVX-512 single-pass P*V for 3 queries x 128 floats over T V-rows.
+// to[0..384]: in-place outputs [out0(128), out1(128), out2(128)].
+// v_tile[0..128*T]: T contiguous V rows of 128 f32 bits.
+// scores[0..3*T]: interleaved [s0[t], s1[t], s2[t]] f32 bits.
+#[total]
+pub asm fn pv_triple_128(to: &mut [u32], v_tile: &[u32], scores: &[u32])
+    requires { (length to.old ≡ 384) × (3 * length v_tile.now ≡ 128 * length scores.now) × (length scores.now % 3 ≡ 0) }
+    ensures { specs.PvTriple to.old v_tile.now scores.now to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            mov rax (imm 0),
+            vmovdqu32 zmm0 (indexed rdi rax 4 0),
+            vmovdqu32 zmm1 (indexed rdi rax 4 64),
+            vmovdqu32 zmm2 (indexed rdi rax 4 128),
+            vmovdqu32 zmm3 (indexed rdi rax 4 192),
+            vmovdqu32 zmm4 (indexed rdi rax 4 256),
+            vmovdqu32 zmm5 (indexed rdi rax 4 320),
+            vmovdqu32 zmm6 (indexed rdi rax 4 384),
+            vmovdqu32 zmm7 (indexed rdi rax 4 448),
+            vmovdqu32 zmm8 (indexed rdi rax 4 512),
+            vmovdqu32 zmm9 (indexed rdi rax 4 576),
+            vmovdqu32 zmm10 (indexed rdi rax 4 640),
+            vmovdqu32 zmm11 (indexed rdi rax 4 704),
+            vmovdqu32 zmm12 (indexed rdi rax 4 768),
+            vmovdqu32 zmm13 (indexed rdi rax 4 832),
+            vmovdqu32 zmm14 (indexed rdi rax 4 896),
+            vmovdqu32 zmm15 (indexed rdi rax 4 960),
+            vmovdqu32 zmm16 (indexed rdi rax 4 1024),
+            vmovdqu32 zmm17 (indexed rdi rax 4 1088),
+            vmovdqu32 zmm18 (indexed rdi rax 4 1152),
+            vmovdqu32 zmm19 (indexed rdi rax 4 1216),
+            vmovdqu32 zmm20 (indexed rdi rax 4 1280),
+            vmovdqu32 zmm21 (indexed rdi rax 4 1344),
+            vmovdqu32 zmm22 (indexed rdi rax 4 1408),
+            vmovdqu32 zmm23 (indexed rdi rax 4 1472),
+            mov r10 (imm 0),
+            mov r11 (imm 0),
+            label pv_loop,
+            cmp r10 r9,
+            jae pv_done,
+            vpbroadcastd zmm24 (indexed r8 r10 4 0),
+            vpbroadcastd zmm25 (indexed r8 r10 4 4),
+            vpbroadcastd zmm26 (indexed r8 r10 4 8),
+            label pv_lo,
+            vmovdqu32 zmm27 (indexed rdx r11 4 0),
+            vfmadd231ps zmm0 zmm24 zmm27,
+            vfmadd231ps zmm8 zmm25 zmm27,
+            vfmadd231ps zmm16 zmm26 zmm27,
+            vmovdqu32 zmm27 (indexed rdx r11 4 64),
+            vfmadd231ps zmm1 zmm24 zmm27,
+            vfmadd231ps zmm9 zmm25 zmm27,
+            vfmadd231ps zmm17 zmm26 zmm27,
+            vmovdqu32 zmm27 (indexed rdx r11 4 128),
+            vfmadd231ps zmm2 zmm24 zmm27,
+            vfmadd231ps zmm10 zmm25 zmm27,
+            vfmadd231ps zmm18 zmm26 zmm27,
+            vmovdqu32 zmm27 (indexed rdx r11 4 192),
+            vfmadd231ps zmm3 zmm24 zmm27,
+            vfmadd231ps zmm11 zmm25 zmm27,
+            vfmadd231ps zmm19 zmm26 zmm27,
+            label pv_hi,
+            vmovdqu32 zmm27 (indexed rdx r11 4 256),
+            vfmadd231ps zmm4 zmm24 zmm27,
+            vfmadd231ps zmm12 zmm25 zmm27,
+            vfmadd231ps zmm20 zmm26 zmm27,
+            vmovdqu32 zmm27 (indexed rdx r11 4 320),
+            vfmadd231ps zmm5 zmm24 zmm27,
+            vfmadd231ps zmm13 zmm25 zmm27,
+            vfmadd231ps zmm21 zmm26 zmm27,
+            vmovdqu32 zmm27 (indexed rdx r11 4 384),
+            vfmadd231ps zmm6 zmm24 zmm27,
+            vfmadd231ps zmm14 zmm25 zmm27,
+            vfmadd231ps zmm22 zmm26 zmm27,
+            vmovdqu32 zmm27 (indexed rdx r11 4 448),
+            vfmadd231ps zmm7 zmm24 zmm27,
+            vfmadd231ps zmm15 zmm25 zmm27,
+            vfmadd231ps zmm23 zmm26 zmm27,
+            add r10 (imm 3),
+            add r11 (imm 128),
+            jmp pv_loop,
+            label pv_done,
+            mov rax (imm 0),
+            vmovdqu32 (indexed rdi rax 4 0) zmm0,
+            vmovdqu32 (indexed rdi rax 4 64) zmm1,
+            vmovdqu32 (indexed rdi rax 4 128) zmm2,
+            vmovdqu32 (indexed rdi rax 4 192) zmm3,
+            vmovdqu32 (indexed rdi rax 4 256) zmm4,
+            vmovdqu32 (indexed rdi rax 4 320) zmm5,
+            vmovdqu32 (indexed rdi rax 4 384) zmm6,
+            vmovdqu32 (indexed rdi rax 4 448) zmm7,
+            vmovdqu32 (indexed rdi rax 4 512) zmm8,
+            vmovdqu32 (indexed rdi rax 4 576) zmm9,
+            vmovdqu32 (indexed rdi rax 4 640) zmm10,
+            vmovdqu32 (indexed rdi rax 4 704) zmm11,
+            vmovdqu32 (indexed rdi rax 4 768) zmm12,
+            vmovdqu32 (indexed rdi rax 4 832) zmm13,
+            vmovdqu32 (indexed rdi rax 4 896) zmm14,
+            vmovdqu32 (indexed rdi rax 4 960) zmm15,
+            vmovdqu32 (indexed rdi rax 4 1024) zmm16,
+            vmovdqu32 (indexed rdi rax 4 1088) zmm17,
+            vmovdqu32 (indexed rdi rax 4 1152) zmm18,
+            vmovdqu32 (indexed rdi rax 4 1216) zmm19,
+            vmovdqu32 (indexed rdi rax 4 1280) zmm20,
+            vmovdqu32 (indexed rdi rax 4 1344) zmm21,
+            vmovdqu32 (indexed rdi rax 4 1408) zmm22,
+            vmovdqu32 (indexed rdi rax 4 1472) zmm23,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let steps = scores.len() / 3;
+    let mut index = 0usize;
+    while index < 384 {
+        let q = index / 128;
+        let d = index % 128;
+        let mut acc = to[index];
+        let mut t = 0usize;
+        while t < steps {
+            acc = x86_fma32(acc, scores[t * 3 + q], v_tile[t * 128 + d]);
+            t += 1;
+        }
+        to[index] = acc;
+        index += 1;
+    }
+}
+
+// True 512-bit AVX-512 Q*K^T for 3 queries resident in zmm0..zmm23 over T K-rows.
+// to[0..48*T]: 3 x 16 f32 bits per K row; lanes 0..8 of each 16-word block equal
+// ((first + second) + (third + fourth)) matching llama2_kernels::dot 0-ULP.
+// q_packed[0..384]: [q0(128), q1(128), q2(128)] f32 bits.
+// k_tile[0..128*T]: T contiguous K rows of 128 f32 bits.
+#[total]
+pub asm fn qk_triple_128(to: &mut [u32], q_packed: &[u32], k_tile: &[u32])
+    requires { (length q_packed.now ≡ 384) × (8 * length to.old ≡ 3 * length k_tile.now) × (length to.old % 48 ≡ 0) }
+    ensures { specs.QkTriple to.old q_packed.now k_tile.now to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            mov rax (imm 0),
+            vmovdqu32 zmm0 (indexed rdx rax 4 0),
+            vmovdqu32 zmm1 (indexed rdx rax 4 64),
+            vmovdqu32 zmm2 (indexed rdx rax 4 128),
+            vmovdqu32 zmm3 (indexed rdx rax 4 192),
+            vmovdqu32 zmm4 (indexed rdx rax 4 256),
+            vmovdqu32 zmm5 (indexed rdx rax 4 320),
+            vmovdqu32 zmm6 (indexed rdx rax 4 384),
+            vmovdqu32 zmm7 (indexed rdx rax 4 448),
+            vmovdqu32 zmm8 (indexed rdx rax 4 512),
+            vmovdqu32 zmm9 (indexed rdx rax 4 576),
+            vmovdqu32 zmm10 (indexed rdx rax 4 640),
+            vmovdqu32 zmm11 (indexed rdx rax 4 704),
+            vmovdqu32 zmm12 (indexed rdx rax 4 768),
+            vmovdqu32 zmm13 (indexed rdx rax 4 832),
+            vmovdqu32 zmm14 (indexed rdx rax 4 896),
+            vmovdqu32 zmm15 (indexed rdx rax 4 960),
+            vmovdqu32 zmm16 (indexed rdx rax 4 1024),
+            vmovdqu32 zmm17 (indexed rdx rax 4 1088),
+            vmovdqu32 zmm18 (indexed rdx rax 4 1152),
+            vmovdqu32 zmm19 (indexed rdx rax 4 1216),
+            vmovdqu32 zmm20 (indexed rdx rax 4 1280),
+            vmovdqu32 zmm21 (indexed rdx rax 4 1344),
+            vmovdqu32 zmm22 (indexed rdx rax 4 1408),
+            vmovdqu32 zmm23 (indexed rdx rax 4 1472),
+            mov r10 (imm 0),
+            mov r11 (imm 0),
+            mov ecx (imm 0),
+            label qk_loop,
+            cmp r10 rsi,
+            jae qk_done,
+            vpbroadcastd zmm24 ecx,
+            vpbroadcastd zmm25 ecx,
+            vpbroadcastd zmm26 ecx,
+            vpbroadcastd zmm27 ecx,
+            vpbroadcastd zmm28 ecx,
+            vpbroadcastd zmm29 ecx,
+            label qk_a,
+            vmovdqu32 zmm30 (indexed r8 r11 4 0),
+            vfmadd231ps zmm24 zmm0 zmm30,
+            vfmadd231ps zmm26 zmm8 zmm30,
+            vfmadd231ps zmm28 zmm16 zmm30,
+            vmovdqu32 zmm30 (indexed r8 r11 4 64),
+            vfmadd231ps zmm25 zmm1 zmm30,
+            vfmadd231ps zmm27 zmm9 zmm30,
+            vfmadd231ps zmm29 zmm17 zmm30,
+            vmovdqu32 zmm30 (indexed r8 r11 4 128),
+            vfmadd231ps zmm24 zmm2 zmm30,
+            vfmadd231ps zmm26 zmm10 zmm30,
+            vfmadd231ps zmm28 zmm18 zmm30,
+            vmovdqu32 zmm30 (indexed r8 r11 4 192),
+            vfmadd231ps zmm25 zmm3 zmm30,
+            vfmadd231ps zmm27 zmm11 zmm30,
+            vfmadd231ps zmm29 zmm19 zmm30,
+            label qk_b,
+            vmovdqu32 zmm30 (indexed r8 r11 4 256),
+            vfmadd231ps zmm24 zmm4 zmm30,
+            vfmadd231ps zmm26 zmm12 zmm30,
+            vfmadd231ps zmm28 zmm20 zmm30,
+            vmovdqu32 zmm30 (indexed r8 r11 4 320),
+            vfmadd231ps zmm25 zmm5 zmm30,
+            vfmadd231ps zmm27 zmm13 zmm30,
+            vfmadd231ps zmm29 zmm21 zmm30,
+            vmovdqu32 zmm30 (indexed r8 r11 4 384),
+            vfmadd231ps zmm24 zmm6 zmm30,
+            vfmadd231ps zmm26 zmm14 zmm30,
+            vfmadd231ps zmm28 zmm22 zmm30,
+            vmovdqu32 zmm30 (indexed r8 r11 4 448),
+            vfmadd231ps zmm25 zmm7 zmm30,
+            vfmadd231ps zmm27 zmm15 zmm30,
+            vfmadd231ps zmm29 zmm23 zmm30,
+            label qk_reduce,
+            valignd zmm31 zmm24 zmm24 8,
+            vaddps zmm24 zmm24 zmm31,
+            valignd zmm31 zmm25 zmm25 8,
+            vaddps zmm25 zmm25 zmm31,
+            vaddps zmm24 zmm24 zmm25,
+            valignd zmm31 zmm26 zmm26 8,
+            vaddps zmm26 zmm26 zmm31,
+            valignd zmm31 zmm27 zmm27 8,
+            vaddps zmm27 zmm27 zmm31,
+            vaddps zmm26 zmm26 zmm27,
+            valignd zmm31 zmm28 zmm28 8,
+            vaddps zmm28 zmm28 zmm31,
+            valignd zmm31 zmm29 zmm29 8,
+            vaddps zmm29 zmm29 zmm31,
+            vaddps zmm28 zmm28 zmm29,
+            vmovdqu32 (indexed rdi r10 4 0) zmm24,
+            vmovdqu32 (indexed rdi r10 4 64) zmm26,
+            vmovdqu32 (indexed rdi r10 4 128) zmm28,
+            add r10 (imm 48),
+            add r11 (imm 128),
+            jmp qk_loop,
+            label qk_done,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let len = to.len();
+    let mut index = 0usize;
+    while index < len {
+        let t = index / 48;
+        let p = (index % 48) / 16;
+        let k = index % 16;
+        to[index] = qk_lane_rt(q_packed, k_tile, t, p, k);
+        index += 1;
+    }
+}
+
+#[total]
+fn qk_ab_rt(q: &[u32], k_tile: &[u32], t: usize, p: usize, k: usize) -> u32
+    requires { (length q.now ≡ 384) × (t * 128 + 128 ≤ length k_tile.now) × (p < 3) × (k < 16) }
+    ensures { result ≡ specs.qk_ab_lane q.now k_tile.now t p k }
+{
+    let qb = p * 128;
+    let kb = t * 128;
+    let mut a = 0u32;
+    a = x86_fma32(a, q[qb + 0 + k], k_tile[kb + 0 + k]);
+    a = x86_fma32(a, q[qb + 32 + k], k_tile[kb + 32 + k]);
+    a = x86_fma32(a, q[qb + 64 + k], k_tile[kb + 64 + k]);
+    x86_fma32(a, q[qb + 96 + k], k_tile[kb + 96 + k])
+}
+
+#[total]
+fn qk_cd_rt(q: &[u32], k_tile: &[u32], t: usize, p: usize, k: usize) -> u32
+    requires { (length q.now ≡ 384) × (t * 128 + 128 ≤ length k_tile.now) × (p < 3) × (k < 16) }
+    ensures { result ≡ specs.qk_cd_lane q.now k_tile.now t p k }
+{
+    let qb = p * 128;
+    let kb = t * 128;
+    let mut a = 0u32;
+    a = x86_fma32(a, q[qb + 16 + k], k_tile[kb + 16 + k]);
+    a = x86_fma32(a, q[qb + 48 + k], k_tile[kb + 48 + k]);
+    a = x86_fma32(a, q[qb + 80 + k], k_tile[kb + 80 + k]);
+    x86_fma32(a, q[qb + 112 + k], k_tile[kb + 112 + k])
+}
+
+#[total]
+fn qk_lane_rt(q: &[u32], k_tile: &[u32], t: usize, p: usize, k: usize) -> u32
+    requires { (length q.now ≡ 384) × (t * 128 + 128 ≤ length k_tile.now) × (p < 3) × (k < 16) }
+    ensures { result ≡ specs.qk_out_lane q.now k_tile.now t p k }
+{
+    let k2 = if k < 8 { k + 8 } else { k - 8 };
+    let s_ab = x86_add32(qk_ab_rt(q, k_tile, t, p, k), qk_ab_rt(q, k_tile, t, p, k2));
+    let s_cd = x86_add32(qk_cd_rt(q, k_tile, t, p, k), qk_cd_rt(q, k_tile, t, p, k2));
+    x86_add32(s_ab, s_cd)
+}
+
+#[total]
+fn quiet_nan(a: u32) -> u32
+    requires { specs.is_nan_f32 a ≡ true }
+    ensures { result ≡ specs.quiet_bits a }
+{
+    (a / 0x0080_0000) * 0x0080_0000 + 0x0040_0000 + (a % 0x0040_0000)
+}
+
+#[total]
+fn x86_add32(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.add32 a b }
+{
+    let r: MaybeNan<f32> = MaybeNan::<f32>::from(f32::from_bits(a)) + MaybeNan::<f32>::from(f32::from_bits(b));
+    let bits = r.to_bits();
+    if f32::from_bits(bits).is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else { 0xffc0_0000 }
+    } else {
+        bits
+    }
+}
+
+#[total]
+fn x86_fma32(old: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.fma32 old a b }
+{
+    let r = f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(old));
+    if r.is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else if f32::from_bits(old).is_nan() { quiet_nan(old) }
+        else { 0xffc0_0000 }
+    } else {
+        r.to_bits()
+    }
+}

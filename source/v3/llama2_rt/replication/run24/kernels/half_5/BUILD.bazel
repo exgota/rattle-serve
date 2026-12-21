@@ -1,0 +1,8 @@
+load("//bazel:rules.bzl", "rattle_library")
+rattle_library(
+    name = "half_5",
+    tags = ["manual"],
+    processor = "x86-64-v3",
+    visibility = ["//llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24:__subpackages__"],
+    deps = ["//library/std"],
+)

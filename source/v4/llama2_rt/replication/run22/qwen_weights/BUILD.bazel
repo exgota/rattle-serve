@@ -1,0 +1,7 @@
+load("//bazel:rules.bzl", "rattle_library")
+rattle_library(
+    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
+    name = "qwen_weights",
+    visibility = ["//llama2_rt:__subpackages__"],
+    deps = ["//library/std", "//llama2_rt/replication/run29_v05/v4/llama2_rt/llama2_kernels", "//llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run19/engine/llama2_gguf", "//llama2_rt/replication/run29_v05/v4/llama2_rt/llama2_quantized_format"],
+)

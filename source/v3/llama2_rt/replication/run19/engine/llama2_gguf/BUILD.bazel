@@ -1,0 +1,7 @@
+load("//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "llama2_gguf",
+    visibility = ["//llama2_rt:__subpackages__"],
+    deps = ["//library/std"],
+)

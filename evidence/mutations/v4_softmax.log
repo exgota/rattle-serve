@@ -1,0 +1,77 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers:batch_workers (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers:batch_workers (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 1] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[6 / 9] Checking the contracts of //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers:batch_workers; 1s linux-sandbox
+[7 / 9] Checking the theorem of //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers:batch_workers; 0s linux-sandbox
+[7 / 9] Checking the theorem of //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers:batch_workers; 11s linux-sandbox
+ERROR: /home/boxes/run29_box1/tmp1rqfurmw/llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers/BUILD.bazel:3:15: Checking the theorem of //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers:batch_workers failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers:batch_workers) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name batch_workers --output ... (remaining 219 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `softmax` has goals that its tactic doesn't prove
+  --> llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers/src/lib.rt:21:1
+   |
+21 | fn softmax(values: &mut [f32]) {
+   | ^
+    given loop-v : softmax-loop-v → Type κ
+    given loop-rest : softmax-loop-rest → Type κ
+    given loop-v-2 : softmax-loop-v-2 → Type κ
+    given loop-v-3 : softmax-loop-v-3 → Type κ
+    given loop-out : softmax-loop-out → Type κ
+    given loop-v-4 : softmax-loop-v-4 → Type κ
+      -- softmax-loop-v is { this-call : ThisCall; args : { values : slice-MutSlice-Value Float; }; values : slice-MutSlice-Value Float; peak : Float; peak-initial : Float; v-iterator : slice-iter-Iter-Value Float; v-iterator-initial : slice-iter-Iter-Value Float; target : Target; }
+      -- softmax-loop-rest is { this-call : ThisCall; args : { values : slice-MutSlice-Value Float; }; values : slice-MutSlice-Value Float; peak : Float; rest : slice-MutSlice-Value Float; rest-initial : slice-MutSlice-Value Float; target : Target; }
+      -- softmax-loop-v-2 is { this-call : ThisCall; args : { values : slice-MutSlice-Value Float; }; values : slice-MutSlice-Value Float; peak : Float; v-iterator : slice-iter-IterMut-Value Float; v-iterator-initial : slice-iter-IterMut-Value Float; target : Target; }
+      -- softmax-loop-v-3 is { this-call : ThisCall; args : { values : slice-MutSlice-Value Float; }; values : slice-MutSlice-Value Float; total : Float; total-initial : Float; v-iterator : slice-iter-Iter-Value Float; v-iterator-initial : slice-iter-Iter-Value Float; target : Target; }
+      -- softmax-loop-out is { this-call : ThisCall; args : { values : slice-MutSlice-Value Float; }; values : slice-MutSlice-Value Float; total : Float; denom : simd-Simd-Value Float; out : slice-MutSlice-Value Float; out-initial : slice-MutSlice-Value Float; target : Target; }
+      -- softmax-loop-v-4 is { this-call : ThisCall; args : { values : slice-MutSlice-Value Float; }; values : slice-MutSlice-Value Float; total : Float; v-iterator : slice-iter-IterMut-Value Float; v-iterator-initial : slice-iter-IterMut-Value Float; target : Target; }
+      -- each loop's invariant is ⊤ until Invariants.antt gives these
+      this-call : ThisCall
+      args : { values : slice-MutSlice-Value Float; }
+      target : Target
+      target-width : address_space target ≡ 2 ^ usize_bits
+      wide_words : { pointer_size : target.pointer_size ≡ bits64; address_space : address_space target ≡ 2 ^ 64; }
+      ranges : { values-last_length : length args.values.new ≡ length args.values.old; values-length : (2 * (length args.values.old)) < (address_space target); values-items : EachItem Float (λ item. InRange (floats (plain_float binary32)) item) args.values.old; }
+      len : { result : ℕ; ensures : { value : ⟦result ≡ length self.now⟧ where self = { now = args.values.old; }, result = len.result; }; range : len.result < (address_space target); }
+      if-len-lt16 : { is : 16 ≤ len.result; }
+      element-values : { value : Float; is : get_elem? args.values.old 0 ≡ Some element-values.value; }
+      ranges-peak : { peak : InRange (floats (plain_float binary32)) element-values.value; }
+      into_iter : { result : slice-iter-Iter-Value Float; ensures : { value : ⟦into_iter_gives self result⟧ where self = { now = args.values.old; }, result = into_iter.result; }; }
+      loop-v : { peak : Float; v-iterator : slice-iter-Iter-Value Float; invariant : ⊤; }
+      ranges-loop-v : { peak : InRange (floats (plain_float binary32)) loop-v.peak; }
+      borrow-next : { new : slice-iter-Iter-Value Float; }
+      next : { result : option-Option-Value (RefValue Float); ensures : { value : ⟦next_gives self.old result self.new⟧ where self = { old = loop-v.v-iterator; new = borrow-next.new; }, result = next.result; }; range-variants : { Some : (this-field-0 : RefValue Float) → (next.result ≡ option-Option-make-Some (RefValue Float) this-field-0) → InRange (floats (plain_float binary32)) this-field-0.now; }; }
+      in-None : { is : next.result ≡ option-Option-make-None (RefValue Float); }
+      drop-v-iterator : ⟦dropped self⟧ where self = borrow-next.new
+      borrow-rest : { new : List Float; length : length borrow-rest.new ≡ length args.values.old; }
+      loop-rest : { rest : slice-MutSlice-Value Float; invariant : ⊤; }
+      ranges-loop-rest : { rest-last_length : length loop-rest.rest.new ≡ length loop-rest.rest.old; rest-length : (2 * (length loop-rest.rest.old)) < (address_space target); rest-items : EachItem Float (λ item. InRange (floats (plain_float binary32)) item) loop-rest.rest.old; }
+      len-2 : { result : ℕ; ensures : { value : ⟦result ≡ length self.now⟧ where self = { now = loop-rest.rest.old; }, result = len-2.result; }; range : len-2.result < (address_space target); }
+      loop-rest-test : { is : 16 ≤ len-2.result; }
+      borrow-split_at_mut : { new : List Float; length : length borrow-split_at_mut.new ≡ length loop-rest.rest.old; }
+      split_at_mut-group : { result : TupleOf (cons (slice-MutSlice-Value Float) (cons (slice-MutSlice-Value Float) nil)); ensures : ⟦front : result.0.old ≡ take middle self.old; rest : result.1.old ≡ drop middle self.old; writes_back : self.new ≡ result.0.new ++ result.1.new⟧ where self = { old = loop-rest.rest.old; new = borrow-split_at_mut.new; }, middle = 15, result = split_at_mut-group.result; range-field-0-last_length : length split_at_mut-group.result.0.new ≡ length split_at_mut-group.result.0.old; range-field-0-length : (2 * (length split_at_mut-group.result.0.old)) < (address_space target); range-field-0-items : EachItem Float (λ item. InRange (floats (plain_float binary32)) item) split_at_mut-group.result.0.old; range-field-1-last_length : length split_at_mut-group.result.1.new ≡ length split_at_mut-group.result.1.old; range-field-1-length : (2 * (length split_at_mut-group.result.1.old)) < (address_space target); range-field-1-items : EachItem Float (λ item. InRange (floats (plain_float binary32)) item) split_at_mut-group.result.1.old; }
+    goal from_slice_unchecked-x-requires, line 28 : ⟦N ≤ length slice.now⟧ where slice = { now = split_at_mut-group.result.0.old; }
+    give those in proofs/Invariants.antt, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod invariants ⦃this_target : ThisTarget⦄ where
+      from Rattle.batch_workers.crate.given use softmax-given
+      abbrev pub softmax {𝓁} : softmax-given {𝓁, _}
+      softmax = record { loop-v = ..; loop-rest = ..; loop-v-2 = ..; loop-v-3 = ..; loop-out = ..; loop-v-4 = ..; }
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.batch_workers.crate.needs use softmax-from_slice_unchecked-x-requires-goal
+      pub softmax-from_slice_unchecked-x-requires {𝓁} : softmax-from_slice_unchecked-x-requires-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      softmax-from_slice_unchecked-x-requires known = grind_qf
+
+found 1 error
+Target //llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24/batch_workers:batch_workers failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 65.953s, Critical Path: 28.98s
+INFO: 8 processes: 2 internal, 6 linux-sandbox.
+ERROR: Build did NOT complete successfully

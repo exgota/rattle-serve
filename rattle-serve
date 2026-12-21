@@ -1,0 +1,264 @@
+#!/bin/sh
+# rattle-serve launcher.
+#
+# Linux x86-64: executes the installed static-PIE server binary directly.
+# Every other host (macOS, Linux on ARM): runs the same verified binary in a
+# local Docker container. On x86-64, direct (FROM scratch) pulls no base OS
+# image. Other architectures default to emulated, which pulls alpine:3 from
+# a container registry and installs qemu-x86_64 from Alpine repositories.
+#
+#   rattle-serve --model /path/to/model.gguf [--port 8080] [--host 127.0.0.1]
+#                [-t THREADS] [-np SLOTS] [-c CONTEXT] [--alias NAME]
+#                [--api-key TOKEN]
+#   rattle-serve --verify        check the installed binary against its receipts
+#   rattle-serve --detect-tier   print v4, v3 or unsupported for this processor
+#
+# Options that are not listed above are passed to the server unchanged.
+set -eu
+
+RELEASE_TAG='v0.5'
+DEFAULT_HOST=127.0.0.1
+DEFAULT_PORT=8080
+ASSET_PREFIX=rattle-serve-linux-x86_64
+
+fail() {
+    printf 'rattle-serve: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'USAGE'
+rattle-serve --model /path/to/model.gguf [options]
+
+  --model, -m PATH   GGUF model file (required)
+  --port PORT        listening port (default 8080)
+  --host ADDRESS     listening address (default 127.0.0.1)
+  -t THREADS         inference threads
+  -np SLOTS          parallel request slots
+  -c CONTEXT         context tokens per slot
+  --alias NAME       model name reported by /v1/models
+  --api-key TOKEN    require this bearer token on every route
+
+  --verify           check the installed binary: SHA-256 against SHA256SUMS and
+                     byte equality with its AnTT verdict
+  --detect-tier      print the instruction tier of this processor
+  --help             show this text
+
+The server speaks the OpenAI HTTP API at http://HOST:PORT/v1.
+It has no TLS and no rate limiting. Keep it on a trusted interface.
+USAGE
+}
+
+# Prints v4 when every processor advertises the AVX-512 set the v4 binary uses,
+# v3 when every processor meets the x86-64-v3 baseline, otherwise unsupported.
+detect_tier() {
+    cpuinfo=${RATTLE_SERVE_CPUINFO:-/proc/cpuinfo}
+    if [ ! -r "$cpuinfo" ]; then
+        echo unsupported
+        return 0
+    fi
+    awk '
+/^flags[[:space:]]*:/ {
+    records++
+    list = " " $0 " "
+    split("avx avx2 fma bmi1 bmi2 f16c movbe popcnt sse4_1 sse4_2 ssse3 cx16 lahf_lm abm", base, " ")
+    split("avx512f avx512cd avx512bw avx512dq avx512vl avx512_vnni avx512vbmi avx512_vbmi2 avx512_vpopcntdq", wide, " ")
+    for (i in base) if (!index(list, " " base[i] " ")) unsupported = 1
+    for (i in wide) if (!index(list, " " wide[i] " ")) fallback = 1
+}
+END {
+    if (!records || unsupported) print "unsupported"
+    else if (fallback) print "v3"
+    else print "v4"
+}' "$cpuinfo"
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r "$1" | awk '{print $1}'
+    else
+        fail 'no SHA-256 tool found (need sha256sum, shasum or openssl)'
+    fi
+}
+
+locate_installation() {
+    if [ -n "${RATTLE_SERVE_HOME:-}" ]; then
+        installation=$RATTLE_SERVE_HOME
+    else
+        case "$0" in
+            */*) self=$0 ;;
+            *) self=$(command -v -- "$0") || fail 'cannot locate this launcher' ;;
+        esac
+        directory=$(CDPATH='' cd -P -- "$(dirname -- "$self")/.." && pwd)
+        installation=$directory/share/rattle-serve
+    fi
+    [ -r "$installation/tier" ] ||
+        fail "no installation found at $installation. Run install.sh again."
+    tier=$(cat "$installation/tier")
+    case "$tier" in
+        v3 | v4) ;;
+        *) fail "unknown tier recorded in $installation/tier" ;;
+    esac
+    binary=$installation/$ASSET_PREFIX-$tier
+    [ -f "$binary" ] || fail "missing $binary. Run install.sh again."
+}
+
+select_runner() {
+    runner=${RATTLE_SERVE_RUNNER:-}
+    if [ -z "$runner" ]; then
+        case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64 | Linux-amd64) runner=native ;;
+            *) runner=docker ;;
+        esac
+    fi
+    case "$runner" in
+        native | docker) ;;
+        *) fail "RATTLE_SERVE_RUNNER must be native or docker, not $runner" ;;
+    esac
+}
+
+verify_installation() {
+    locate_installation
+    select_runner
+    asset=$ASSET_PREFIX-$tier
+    [ -f "$installation/SHA256SUMS" ] || fail "missing $installation/SHA256SUMS"
+    for name in "$asset" "$asset.verdict"; do
+        expected=$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1 }' "$installation/SHA256SUMS")
+        [ -n "$expected" ] || fail "SHA256SUMS has no entry for $name"
+        actual=$(sha256_of "$installation/$name")
+        [ "$expected" = "$actual" ] ||
+            fail "SHA-256 mismatch for $name: expected $expected, found $actual"
+        printf 'ok    sha256  %s  %s\n' "$actual" "$name"
+    done
+    cmp -s "$binary" "$binary.verdict" ||
+        fail "$asset differs from its AnTT verdict"
+    printf 'ok    %s is byte-identical to %s.verdict\n' "$asset" "$asset"
+    printf 'release %s, tier %s, runner %s, installed in %s\n' \
+        "$RELEASE_TAG" "$tier" "$runner" "$installation"
+}
+
+run_native() {
+    supported=$(detect_tier)
+    case "$supported" in
+        unsupported)
+            fail 'this processor does not meet the x86-64-v3 baseline (AVX2, FMA, BMI2)' ;;
+        v3)
+            [ "$tier" = v3 ] ||
+                fail 'the installed v4 binary needs AVX-512 VNNI, which this processor lacks. Run install.sh again.' ;;
+    esac
+    exec "$binary" -m "$model" --host "$host" --port "$port" "$@"
+}
+
+run_docker() {
+    command -v docker >/dev/null 2>&1 ||
+        fail 'this host runs rattle-serve inside Docker. Install Docker Desktop, OrbStack or Colima, start it, then run this again.'
+    docker info >/dev/null 2>&1 ||
+        fail 'Docker is installed but its daemon is not reachable. Start Docker, then run this again.'
+    # An x86-64 host executes the binary directly in a FROM scratch image.
+    # Any other host runs it under QEMU user emulation in a native image, so the
+    # result does not depend on which emulator the Docker installation prefers.
+    # RATTLE_SERVE_IMAGE_STAGE=direct uses the FROM scratch image on any host and
+    # leaves the choice of emulator to Docker (Rosetta on Docker Desktop).
+    stage=${RATTLE_SERVE_IMAGE_STAGE:-}
+    if [ -z "$stage" ]; then
+        case "$(uname -m)" in
+            x86_64 | amd64) stage=direct ;;
+            *) stage=emulated ;;
+        esac
+    fi
+    case "$stage" in
+        direct | emulated) ;;
+        *) fail "RATTLE_SERVE_IMAGE_STAGE must be direct or emulated, not $stage" ;;
+    esac
+    image=rattle-serve:$RELEASE_TAG-$tier-$stage
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        printf 'rattle-serve: building local image %s\n' "$image" >&2
+        if [ "$stage" = direct ]; then
+            docker build --quiet --platform linux/amd64 --target direct \
+                --build-arg "TIER=$tier" --tag "$image" "$installation" >&2
+        else
+            docker build --quiet --target emulated \
+                --build-arg "TIER=$tier" --tag "$image" "$installation" >&2
+        fi
+    fi
+    model_directory=$(CDPATH='' cd -P -- "$(dirname -- "$model")" && pwd)
+    model_name=$(basename -- "$model")
+    terminal=
+    if [ -t 0 ] && [ -t 1 ]; then terminal=--tty; fi
+    platform=
+    if [ "$stage" = direct ]; then platform=--platform=linux/amd64; fi
+    # The server listens on every interface inside the container. The published
+    # port stays bound to the requested host address, loopback by default.
+    # shellcheck disable=SC2086
+    exec docker run --rm --init --interactive $terminal $platform \
+        --user "$(id -u):$(id -g)" \
+        --publish "$host:$port:$port" \
+        --mount "type=bind,source=$model_directory,target=/models,readonly" \
+        "$image" -m "/models/$model_name" --host 0.0.0.0 --port "$port" "$@"
+}
+
+action=serve
+model=
+host=$DEFAULT_HOST
+port=$DEFAULT_PORT
+remaining=$#
+while [ "$remaining" -gt 0 ]; do
+    argument=$1
+    shift
+    remaining=$((remaining - 1))
+    case "$argument" in
+        --help | -h) action=help ;;
+        --verify) action=verify ;;
+        --detect-tier) action=detect ;;
+        --model | -m | --port | --host)
+            [ "$remaining" -gt 0 ] || fail "$argument needs a value"
+            case "$argument" in
+                --model | -m) model=$1 ;;
+                --port) port=$1 ;;
+                --host) host=$1 ;;
+            esac
+            shift
+            remaining=$((remaining - 1))
+            ;;
+        --model=*) model=${argument#--model=} ;;
+        --port=*) port=${argument#--port=} ;;
+        --host=*) host=${argument#--host=} ;;
+        *) set -- "$@" "$argument" ;;
+    esac
+done
+
+case "$action" in
+    help)
+        usage
+        exit 0
+        ;;
+    detect)
+        detect_tier
+        exit 0
+        ;;
+    verify)
+        verify_installation
+        exit 0
+        ;;
+esac
+
+[ -n "$model" ] || {
+    usage >&2
+    fail '--model is required'
+}
+[ -r "$model" ] || fail "cannot read model file $model"
+case "$port" in
+    '' | *[!0-9]*) fail "--port must be a number, not $port" ;;
+esac
+
+locate_installation
+select_runner
+if [ "$runner" = native ]; then
+    run_native "$@"
+else
+    run_docker "$@"
+fi

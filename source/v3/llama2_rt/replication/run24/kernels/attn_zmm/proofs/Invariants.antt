@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌/◌, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.attn_zmm.crate.given use pv_triple_128-given, qk_triple_128-given
+from Rattle.attn_zmm.specs use pv_out, pv_run, qk_out
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub pv_triple_128 {𝓁} : pv_triple_128-given {𝓁, _}
+pv_triple_128 = record {
+  loop-index = λ now.
+      let to = now.args.to.old in
+      (now.to.new ≡ now.args.to.new)
+      × ((i : ℕ)
+          → i < now.index
+          → get_or now.to.old i 0 ≡ pv_out to now.args.v_tile.now now.args.scores.now i)
+      × ((i : ℕ) → now.index ≤ i → i < length to → get_or now.to.old i 0 ≡ get_or to i 0);
+  loop-index-measure = λ now. 384 - now.index;
+  loop-t = λ now.
+      (now.t ≤ now.steps)
+      × (now.acc ≡ pv_run now.args.to.old now.args.v_tile.now now.args.scores.now now.t (now.index / 128) (now.index % 128 / 16) (now.index % 16));
+  loop-t-measure = λ now. now.steps - now.t;
+}
+
+abbrev pub qk_triple_128 {𝓁} : qk_triple_128-given {𝓁, _}
+qk_triple_128 = record {
+  loop-index = λ now.
+      let to = now.args.to.old in
+      (now.to.new ≡ now.args.to.new)
+      × ((i : ℕ)
+          → i < now.index
+          → get_or now.to.old i 0 ≡ qk_out now.args.q_packed.now now.args.k_tile.now i);
+  loop-index-measure = λ now. length now.args.to - now.index;
+}

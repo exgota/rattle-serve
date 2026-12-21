@@ -1,0 +1,484 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use llama2_gguf::{Architecture, Gguf, ModelConfig, TENSOR_F32, TENSOR_Q4_0, TENSOR_Q4_1, TENSOR_Q4_K, TENSOR_Q5_K, TENSOR_Q6_K, TENSOR_Q8_0, half_to_single};
+#[derive(Drop)]
+pub struct Matrix {
+    pub kind: u32,
+    pub coefficients: Vec<u8>,
+    pub biases: Vec<u8>,
+    pub secondary: Vec<f32>,
+    pub codes: Vec<u32>,
+    pub scales: Vec<f32>,
+}
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::simd::{u8x16, u8x32, u32x4, u32x8, ToBytes};
+
+#[derive(Drop)]
+pub struct Layer {
+    pub attention_norm: Vec<f32>,
+    pub query: Matrix,
+    pub key: Matrix,
+    pub value: Matrix,
+    pub query_norm: Vec<f32>,
+    pub key_norm: Vec<f32>,
+    pub query_bias: Vec<f32>,
+    pub key_bias: Vec<f32>,
+    pub value_bias: Vec<f32>,
+    pub projection: Matrix,
+    pub feed_norm: Vec<f32>,
+    pub gate: Matrix,
+    pub up: Matrix,
+    pub down: Matrix,
+}
+
+#[derive(Drop)]
+pub struct Model {
+    pub config: ModelConfig,
+    pub layers: Vec<Layer>,
+    pub embedding: Matrix,
+    pub classifier: Option<Matrix>,
+    pub frequencies: Option<Vec<f32>>,
+    pub final_norm: Vec<f32>,
+}
+
+#[unconfined]
+pub fn vector(source: &File, file: &Gguf<'_>, name: &[u8]) -> Option<Vec<f32>> {
+    let info = file.tensor(name)?;
+    if info.kind != TENSOR_F32 || info.size % 4 != 0 { return None; }
+    let start = (file.data_start as u64).checked_add(info.offset)?;
+    let mut bytes = Vec::new();
+    bytes.try_resize(info.size as usize, 0u8).ok()?;
+    source.read_exact_at(&mut bytes, start).ok()?;
+    let mut data = bytes.as_slice();
+    let mut result = Vec::new();
+    result.try_reserve_exact(bytes.len() / 4).ok()?;
+    while let Some((chunk, tail)) = data.split_first_chunk::<4>() {
+        let value = f32::from_le_bytes(*chunk);
+        if !value.is_finite() { return None; }
+        result.push(value);
+        data = tail;
+    }
+    Some(result)
+}
+
+// One panel holds sixteen complete rows. Within each scale group the
+// successive four-byte columns of all sixteen rows are contiguous.
+fn unpack(mut bytes: &[u8], mut codes: &mut [u32], mut scales: &mut [f32],
+          packed: bool, columns: usize) -> Option<()> {
+    if columns == 0 { return None; }
+    let count = columns.checked_mul(16)?;
+    let width = if packed { 4usize } else { 8usize };
+    let size = count.checked_mul(width)?;
+    while !bytes.is_empty() {
+        let (panel, next) = codes.split_at_mut_checked(size)?;
+        let (factors, rest) = scales.split_at_mut_checked(count)?;
+        for lane in 0..16usize {
+            for group in 0..columns {
+                let (header, payload) = bytes.split_first_chunk::<2>()?;
+                let bits = u16::from_le_bytes(*header);
+                if bits & 0x7c00 == 0x7c00 { return None; }
+                *factors.get_mut(group.checked_mul(16)?.checked_add(lane)?)? = half_to_single(bits);
+                let offset = group.checked_mul(width)?.checked_mul(16)?.checked_add(lane)?;
+                let out = panel.get_mut(offset..)?;
+                if packed {
+                    let (block, tail) = payload.split_first_chunk::<16>()?;
+                    let words = u32x4::from_le_bytes(u8x16::from_array(*block)).to_array();
+                    if out.len() < 49 { return None; }
+                    out[0] = words[0];
+                    out[16] = words[1];
+                    out[32] = words[2];
+                    out[48] = words[3];
+                    bytes = tail;
+                } else {
+                    let (block, tail) = payload.split_first_chunk::<32>()?;
+                    let words = (u32x8::from_le_bytes(u8x32::from_array(*block)) ^ u32x8::splat(0x80808080)).to_array();
+                    if out.len() < 113 { return None; }
+                    out[0] = words[0];
+                    out[16] = words[1];
+                    out[32] = words[2];
+                    out[48] = words[3];
+                    out[64] = words[4];
+                    out[80] = words[5];
+                    out[96] = words[6];
+                    out[112] = words[7];
+                    bytes = tail;
+                }
+            }
+        }
+        codes = next;
+        scales = rest;
+    }
+    if !codes.is_empty() || !scales.is_empty() { return None; }
+    Some(())
+}
+
+#[unconfined]
+fn fill(source: &File, file: &Gguf<'_>, name: &[u8], codes: &mut [u32], scales: &mut [f32], workers: usize) -> Option<()> {
+    let info = file.tensor(name)?;
+    let stride = match info.kind {
+        TENSOR_Q8_0 => 34usize,
+        TENSOR_Q4_0 => 18usize,
+        _ => return None,
+    };
+    if stride < 2 || info.size as usize % stride != 0 { return None; }
+    let width = (stride - 2) / 4;
+    let groups = info.size as usize / stride;
+    if scales.len() != groups || codes.len() != groups.checked_mul(width)? { return None; }
+    let columns = info.dimensions[0] as usize / 32;
+    let panel = columns.checked_mul(16)?;
+    if panel == 0 || groups % panel != 0 { return None; }
+    let position = (file.data_start as u64).checked_add(info.offset)?;
+    read_panels(source, codes, scales, stride, position, columns, workers)
+}
+
+#[unconfined]
+fn read_panels(source: &File, codes: &mut [u32], scales: &mut [f32], stride: usize,
+               mut position: u64, columns: usize, workers: usize) -> Option<()> {
+    if stride != 18 && stride != 34 { return None; }
+    let groups = scales.len();
+    let panel = columns.checked_mul(16)?;
+    if panel == 0 || groups % panel != 0 { return None; }
+    let width = (stride - 2) / 4;
+    if workers > 1 && groups / panel >= 2 {
+        let split = (groups / panel / 2).checked_mul(panel)?;
+        let next = position.checked_add(split.checked_mul(stride)? as u64)?;
+        let (left, right) = codes.split_at_mut_checked(split.checked_mul(width)?)?;
+        let (first, last) = scales.split_at_mut_checked(split)?;
+        let upper = workers / 2;
+        let lower = workers.saturating_sub(upper);
+        let (a, b) = std::thread::join(
+            move || read_panels(source, left, first, stride, position, columns, upper),
+            move || read_panels(source, right, last, stride, next, columns, lower),
+        );
+        a?;
+        return b;
+    }
+    let chunk_groups = (16384usize / panel).max(1).checked_mul(panel)?;
+    let mut buffer = Vec::new();
+    buffer.try_resize(groups.min(chunk_groups).checked_mul(stride)?, 0u8).ok()?;
+    let mut group = 0usize;
+    while group < groups {
+        let count = (groups - group).min(chunk_groups);
+        let end = group.checked_add(count)?;
+        let size = count.checked_mul(stride)?;
+        let chunk = buffer.get_mut(..size)?;
+        source.read_exact_at(chunk, position).ok()?;
+        unpack(chunk, codes.get_mut(group.checked_mul(width)?..end.checked_mul(width)?)?,
+               scales.get_mut(group..end)?, stride == 18, columns)?;
+        position = position.checked_add(size as u64)?;
+        group = end;
+    }
+    Some(())
+}
+
+// Adjacent output rows share one worker dispatch. Fill final storage in place.
+#[unconfined]
+fn concatenate(source: &File, file: &Gguf<'_>, names: &[&[u8]], workers: usize) -> Option<Matrix> {
+    let kind = file.tensor(*names.first()?)?.kind;
+    if kind == TENSOR_Q6_K || kind == TENSOR_Q4_K || kind == TENSOR_Q5_K || kind == TENSOR_Q4_1 {
+        if names.len() != 1 { return None; }
+        return mixed_matrix(source, file, *names.first()?, workers);
+    }
+    let width = match kind {
+        TENSOR_Q8_0 => 32usize,
+        TENSOR_Q4_0 => 16usize,
+        _ => return None,
+    };
+    let stride = width.checked_add(2)?;
+    if stride == 0 { return None; }
+    let width = width / 4;
+    let mut groups = 0usize;
+    for &label in names {
+        let info = file.tensor(label)?;
+        if info.kind != kind || info.size as usize % stride != 0 { return None; }
+        groups = groups.checked_add(info.size as usize / stride)?;
+    }
+    let mut codes = Vec::new();
+    let mut scales = Vec::new();
+    codes.try_resize(groups.checked_mul(width)?, 0u32).ok()?;
+    scales.try_resize(groups, 0.0f32).ok()?;
+    let mut start = 0usize;
+    for &label in names {
+        let end = start.checked_add(file.tensor(label)?.size as usize / stride)?;
+        fill(source, file, label, codes.get_mut(start.checked_mul(width)?..end.checked_mul(width)?)?,
+             scales.get_mut(start..end)?, workers)?;
+        start = end;
+    }
+    Some(Matrix { kind, codes, scales, coefficients:Vec::new(),biases:Vec::new(),secondary: Vec::new() })
+}
+
+#[unconfined]
+pub fn matrix(source: &File, file: &Gguf<'_>, name: &[u8]) -> Option<Matrix> {
+    concatenate(source, file, &[name], 1)
+}
+
+pub use llama2_gguf::name;
+
+#[unconfined]
+fn load_layer(source: &File, architecture: Architecture, file: &Gguf<'_>, index: usize) -> Option<Layer> {
+    let biased = match architecture { Architecture::Qwen2 => true, _ => false };
+    let normalize = match architecture { Architecture::Qwen3 => true, _ => false };
+    Some(Layer {
+        query_norm: if normalize { vector(source, file, &name(index, b"attn_q_norm.weight"))? } else { Vec::new() },
+        key_norm: if normalize { vector(source, file, &name(index, b"attn_k_norm.weight"))? } else { Vec::new() },
+        attention_norm: vector(source, file, &name(index, b"attn_norm.weight"))?,
+        query: matrix(source, file, &name(index, b"attn_q.weight"))?,
+        key: matrix(source, file, &name(index, b"attn_k.weight"))?,
+        value: matrix(source, file, &name(index, b"attn_v.weight"))?,
+        query_bias: if biased { vector(source, file, &name(index, b"attn_q.bias"))? } else { Vec::new() },
+        key_bias: if biased { vector(source, file, &name(index, b"attn_k.bias"))? } else { Vec::new() },
+        value_bias: if biased { vector(source, file, &name(index, b"attn_v.bias"))? } else { Vec::new() },
+        projection: matrix(source, file, &name(index, b"attn_output.weight"))?,
+        feed_norm: vector(source, file, &name(index, b"ffn_norm.weight"))?,
+        gate: matrix(source, file, &name(index, b"ffn_gate.weight"))?,
+        up: matrix(source, file, &name(index, b"ffn_up.weight"))?,
+        down: matrix(source, file, &name(index, b"ffn_down.weight"))?,
+    })
+}
+
+#[unconfined]
+fn range(source: &File, file: &Gguf<'_>, architecture: Architecture, start: usize, end: usize, workers: usize) -> Option<Vec<Layer>> {
+    if end < start { return None; }
+    if workers <= 1 || end - start < 2 {
+        let mut layers = Vec::new();
+        layers.try_reserve_exact(end - start).ok()?;
+        for index in start..end { layers.push(load_layer(source, architecture, file, index)?); }
+        return Some(layers);
+    }
+    let middle = start.checked_add((end - start) / 2)?;
+    let left = workers / 2;
+    let right = workers.saturating_sub(left);
+    let (upper, lower) = std::thread::join(
+        move || range(source, file, architecture, start, middle, left),
+        move || range(source, file, architecture, middle, end, right),
+    );
+    let mut first = upper?;
+    let mut second = lower?;
+    first.append(&mut second);
+    Some(first)
+}
+
+#[unconfined]
+pub fn load(source: &File, file: &Gguf<'_>, config: ModelConfig, tied: bool, workers: usize) -> Option<Model> {
+    let frequencies = match config.architecture {
+        Architecture::Llama => {
+            if file.tensor(b"rope_freqs.weight").is_some() {
+                Some(vector(source,file,b"rope_freqs.weight")?)
+            } else {
+                // None selects split-half rotation AND Qwen2 biases in the
+                // batch path. Identity factors preserve Llama interleaving.
+                // Refuse missing Llama 3 scaling rather than guessing it.
+                if config.bos==Some(128000) || config.rope_base==500000.0 { return None; }
+                let mut factors=Vec::new();
+                factors.try_resize(config.head_size/2,1.0f32).ok()?;
+                Some(factors)
+            }
+        }
+        Architecture::Qwen2 => None,
+        Architecture::Qwen3 => None,
+    };
+    if config.dim % 32 != 0 || config.hidden % 32 != 0 { return None; }
+    if let Some(factors) = &frequencies {
+        for &factor in factors { if factor <= 0.0 { return None; } }
+    }
+    let count = workers.max(1);
+    let layers = range(source, file, config.architecture, 0, config.layers, count)?;
+    let classifier = if tied { None } else { Some(concatenate(source, file, &[b"output.weight"], count)?) };
+    Some(Model { config, layers, classifier, frequencies, embedding: concatenate(source, file, &[b"token_embd.weight"], count)?,
+        final_norm: vector(source, file,b"output_norm.weight")? })
+}
+
+fn scale_at(data: &[u8], start: usize) -> Option<f32> {
+    let bits = u16::from_le_bytes(*data.get(start..)?.split_first_chunk::<2>()?.0);
+    if bits & 0x7c00 == 0x7c00 { return None; }
+    Some(half_to_single(bits))
+}
+
+fn subscale(factor: f32, byte: u8) -> f32 {
+    let value: std::num::MaybeNan<f32> = std::num::casts::FloatCast::cast(i8::from_le_bytes([byte]));
+    llama2_kernels::scalar(llama2_kernels::number(factor) * value)
+}
+
+// Q6_K has sixteen signed subscales, one per 16 weights. Preserve both
+// scales in every 32-column group. Q4_1 stores a separate affine intercept.
+#[unconfined]
+fn read_mixed_panels(
+    source: &File, kind: u32, stride: usize, count: usize, words: usize, columns: usize,
+    mut offset: u64, panels: usize, codes: &mut [u32], scales: &mut [f32],
+    secondary: &mut [f32], coefficients_low: &mut [u8], biases: &mut [u8], workers: usize,
+) -> Option<()> {
+    if count == 0 { return None; }
+    let six = kind == TENSOR_Q6_K;
+    let compact = six || kind == TENSOR_Q4_K;
+    let panel_bytes = (columns / count).checked_mul(16)?.checked_mul(stride)?;
+    if workers > 1 && panels >= 2 {
+        let mid = panels / 2;
+        let panel_codes = columns.checked_mul(16)?.checked_mul(words)?;
+        let panel_scales = if compact { columns.checked_mul(2)? } else { columns.checked_mul(16)? };
+        let panel_secondary = if six { 0usize } else { panel_scales };
+        let panel_coeff = if compact { columns.checked_mul(16)? } else { 0usize };
+        let next_offset = offset.checked_add(mid.checked_mul(panel_bytes)? as u64)?;
+        let (c0, c1) = codes.split_at_mut_checked(mid.checked_mul(panel_codes)?)?;
+        let (s0, s1) = scales.split_at_mut_checked(mid.checked_mul(panel_scales)?)?;
+        let (sec0, sec1) = secondary.split_at_mut_checked(mid.checked_mul(panel_secondary)?)?;
+        let (cf0, cf1) = coefficients_low.split_at_mut_checked(mid.checked_mul(panel_coeff)?)?;
+        let (b0, b1) = biases.split_at_mut_checked(mid.checked_mul(panel_coeff)?)?;
+        let upper = workers / 2;
+        let lower = workers.saturating_sub(upper);
+        let rest = panels.checked_sub(mid)?;
+        let (a, b) = std::thread::join(
+            move || read_mixed_panels(source, kind, stride, count, words, columns, offset, mid, c0, s0, sec0, cf0, b0, upper),
+            move || read_mixed_panels(source, kind, stride, count, words, columns, next_offset, rest, c1, s1, sec1, cf1, b1, lower),
+        );
+        a?;
+        return b;
+    }
+    let mut buffer = Vec::new();
+    buffer.try_resize(panel_bytes, 0u8).ok()?;
+    for panel in 0..panels {
+        source.read_exact_at(&mut buffer, offset).ok()?;
+        offset = offset.checked_add(buffer.len() as u64)?;
+        let mut data = buffer.as_slice();
+        for lane in 0..16usize {
+            for section in 0..columns / count {
+                let (block, tail) = data.split_at_checked(stride)?;
+                let factor = scale_at(block, if six { 208 } else { 0 })?;
+                if kind == TENSOR_Q4_K {
+                    let block = block.split_first_chunk::<144>()?.0;
+                    let minimum = scale_at(block,2)?;
+                    let base = panel.checked_mul(columns)?.checked_add(section.checked_mul(8)?)?.checked_mul(16)?.checked_add(lane)?;
+                    let row=(base/128).checked_mul(16)?.checked_add(lane)?;
+                    *scales.get_mut(row)?=factor;
+                    *secondary.get_mut(row)?= -minimum;
+                    let rates = coefficients_low.get_mut(base..)?.split_first_chunk_mut::<113>()?.0;
+                    let mins = biases.get_mut(base..)?.split_first_chunk_mut::<113>()?.0;
+                    let dst = codes.get_mut(base.checked_sub(lane)?.checked_mul(4)?.checked_add(lane)?..)?.split_first_chunk_mut::<497>()?.0;
+                    let mask = u32x4::splat(0x0f0f0f0f);
+                    let bits = u32x4::splat(4);
+                    for pair in 0..4usize {
+                        let start = 16 + 32*pair;
+                        let lo = u32x4::from_le_bytes(u8x16::from_array(*block.get(start..)?.split_first_chunk::<16>()?.0));
+                        let hi = u32x4::from_le_bytes(u8x16::from_array(*block.get(start+16..)?.split_first_chunk::<16>()?.0));
+                        let even = ((lo & mask) | ((hi & mask) << bits)).to_array();
+                        let odd = (((lo >> bits) & mask) | (hi & u32x4::splat(0xf0f0f0f0))).to_array();
+                        for j in 0..4usize {
+                            dst[pair*128+j*16]=even[j];
+                            dst[pair*128+64+j*16]=odd[j];
+                        }
+                    }
+                    for part in 0..8usize {
+                        let (a,b) = coefficients(block,part)?;
+                        rates[part*16] = a;
+                        mins[part*16] = b;
+                    }
+                    data = tail;
+                    continue;
+                }
+                for part in 0..count {
+                    let group = panel.checked_mul(columns)?.checked_add(section.checked_mul(count)?)?.checked_add(part)?;
+                    let at = group.checked_mul(16)?.checked_add(lane)?;
+                    let dest = codes.get_mut(group.checked_mul(16)?.checked_mul(words)?.checked_add(lane)?..)?;
+                    if kind == TENSOR_Q5_K {
+                        let (a,b) = coefficients(block,part)?;
+                        *scales.get_mut(at)? = subscale(factor,a);
+                        *secondary.get_mut(at)? = -subscale(scale_at(block,2)?,b);
+                        let offset = 48usize + (part/2)*32;
+                        let shift = (part%2)*4;
+                        for word in 0..8usize {
+                            let low = (read_word(block,offset+word*4)? >> shift) & 0x0f0f0f0f;
+                            let high = (read_word(block,16+word*4)? >> (part%8)) & 0x01010101;
+                            *dest.get_mut(word*16)? = low | (high << 4);
+                        }
+                    } else if six {
+                        if part==0 { *scales.get_mut((at/128).checked_mul(16)?.checked_add(lane)?)?=factor; }
+                        *coefficients_low.get_mut(at)? = *block.get(192+part*2)? ^ 128;
+                        *biases.get_mut(at)? = *block.get(193+part*2)? ^ 128;
+                        let low = (part / 4) * 64 + (part % 2) * 32;
+                        let high = 128 + (part / 4) * 32;
+                        let lower = u32x8::from_le_bytes(u8x32::from_array(*block.get(low..)?.split_first_chunk::<32>()?.0));
+                        let upper = u32x8::from_le_bytes(u8x32::from_array(*block.get(high..)?.split_first_chunk::<32>()?.0));
+                        let a = (lower >> u32x8::splat(((part%4/2)*4) as u32)) & u32x8::splat(0x0f0f0f0f);
+                        let b = ((upper >> u32x8::splat(((part%4)*2) as u32)) & u32x8::splat(0x03030303)) << u32x8::splat(4);
+                        let data = (a|b).to_array();
+                        let slot = dest.split_first_chunk_mut::<113>()?.0;
+                        for word in 0..8usize { slot[word*16]=data[word]; }
+                    } else {
+                        *scales.get_mut(at)? = factor;
+                        *secondary.get_mut(at)? = scale_at(block, 2)?;
+                        for word in 0..4usize {
+                            *dest.get_mut(word * 16)? = u32::from_le_bytes(*block.get(4 + 4 * word..)?.split_first_chunk::<4>()?.0);
+                        }
+                    }
+                }
+                data = tail;
+            }
+        }
+    }
+    Some(())
+}
+
+#[unconfined]
+fn mixed_matrix(source: &File, file: &Gguf<'_>, label: &[u8], workers: usize) -> Option<Matrix> {
+    let info = file.tensor(label)?;
+    let kind = info.kind;
+    let six = kind == TENSOR_Q6_K;
+    let (stride, count, words) = match kind {
+        TENSOR_Q4_K => (144usize,8usize,4usize),
+        TENSOR_Q5_K => (176usize,8usize,8usize),
+        TENSOR_Q6_K => (210usize,8usize,8usize),
+        TENSOR_Q4_1 => (20usize,1usize,4usize),
+        _ => return None,
+    };
+    if count == 0 { return None; };
+    let columns = info.dimensions[0] as usize / 32;
+    if columns == 0 || columns % count != 0 || info.dimensions[1] % 16 != 0 { return None; }
+    let groups = columns.checked_mul(info.dimensions[1] as usize)?;
+    if (groups / count).checked_mul(stride)? != info.size as usize { return None; }
+    let mut codes = Vec::new();
+    let mut scales = Vec::new();
+    let mut secondary = Vec::new();
+    codes.try_resize(groups.checked_mul(words)?, 0u32).ok()?;
+    let compact=six || kind==TENSOR_Q4_K;
+    let mut coefficients_low=Vec::new();
+    let mut biases=Vec::new();
+    if compact {
+        coefficients_low.try_resize(groups,0u8).ok()?;
+        biases.try_resize(groups,0u8).ok()?;
+    }
+    scales.try_resize(if compact {groups/8} else {groups},0.0f32).ok()?;
+    if !six { secondary.try_resize(if compact {groups/8} else {groups},0.0f32).ok()?; }
+    let offset = (file.data_start as u64).checked_add(info.offset)?;
+    let panels = info.dimensions[1] as usize / 16;
+    read_mixed_panels(
+        source, kind, stride, count, words, columns, offset, panels,
+        &mut codes, &mut scales, &mut secondary, &mut coefficients_low, &mut biases, workers,
+    )?;
+    Some(Matrix { kind, codes, scales, secondary,coefficients:coefficients_low,biases })
+}
+
+fn read_word(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(*bytes.get(offset..)?.split_first_chunk::<4>()?.0))
+}
+
+// GGML get_scale_min_k4. The top two bits of bytes 0..7 belong
+// to the second four groups, whose low nibbles share bytes 8..11.
+fn coefficients(block: &[u8], part: usize) -> Option<(u8,u8)> {
+    if part >= 8 { return None; }
+    let data = block.get(4..16)?;
+    if part < 4 { return Some((*data.get(part)? & 63, *data.get(part+4)? & 63)); }
+    let pair = *data.get(part+4)?;
+    Some(((pair & 15) | ((*data.get(part-4)? >> 6) << 4),
+          (pair >> 4) | ((*data.get(part)? >> 6) << 4)))
+}
+
+pub fn uses_superblocks(kind: u32) -> bool {
+    kind == TENSOR_Q4_K || kind == TENSOR_Q5_K || kind == TENSOR_Q6_K
+}
+
+// One byte per lane per subscale. Q6 stores the sign bit inverted so
+// zero-extension followed by a bias of -128 recovers the signed value.
+pub fn groups(w:&Matrix)->usize {
+    if w.kind==12 || w.kind==14 { w.coefficients.len() } else { w.scales.len() }
+}

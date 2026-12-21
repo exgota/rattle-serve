@@ -1,0 +1,118 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use std::num::MaybeNan;
+use std::simd::{f32x8, StdFloat};
+use std::simd::num::SimdFloat;
+
+#[inline(always)]
+fn load(values: &[f32], index: usize) -> f32x8
+    requires { index + 8 ≤ length values.now }
+{
+    unsafe { f32x8::from_slice_unchecked(values.split_at(index).1) }
+}
+
+pub fn dot(left: &[f32], right: &[f32]) -> f32 {
+    let length = left.len().min(right.len());
+    let mut index = 0;
+    let mut first = f32x8::splat(0.0);
+    let mut second = first;
+    let mut third = first;
+    let mut fourth = first;
+    while index + 32 <= length {
+        first = load(left, index).mul_add(load(right, index), first);
+        second = load(left, index + 8).mul_add(load(right, index + 8), second);
+        third = load(left, index + 16).mul_add(load(right, index + 16), third);
+        fourth = load(left, index + 24).mul_add(load(right, index + 24), fourth);
+        index += 32;
+    }
+    let mut sum = ((first + second) + (third + fourth)).reduce_sum();
+    while index < length {
+        sum = left[index].mul_add(right[index], sum);
+        index += 1;
+    }
+    sum
+}
+
+pub fn row_at(weights: &[f32], width: usize, row: usize) -> &[f32] {
+    let Some(start) = width.checked_mul(row) else { return &[]; };
+    if start > weights.len() { return &[]; }
+    let rest = weights.split_at(start).1;
+    if width > rest.len() { return &[]; }
+    rest.split_at(width).0
+}
+
+pub fn matmul(output: &mut [f32], input: &[f32], mut weights: &[f32]) {
+    for value in output {
+        if input.len() > weights.len() { return; }
+        let (row, remaining) = weights.split_at(input.len());
+        *value = dot(input, row);
+        weights = remaining;
+    }
+}
+
+#[inline(always)]
+pub fn number(value: f32) -> MaybeNan<f32> { MaybeNan::<f32>::new(value) }
+
+#[inline(always)]
+pub fn scalar(value: MaybeNan<f32>) -> f32 { f32::from_bits(value.to_bits()) }
+
+pub fn rmsnorm(output: &mut [f32], input: &[f32], weights: &[f32]) {
+    let length = input.len();
+    if length == 0 || output.len() < length || weights.len() < length { return; }
+    let mut sum = number(0.0);
+    for &value in input { sum += number(value) * number(value); }
+    let scale = number(1.0) / (sum / rounded(length) + number(0.00001)).sqrt();
+    for index in 0..length {
+        output[index] = scalar(number(weights[index]) * (scale * number(input[index])));
+    }
+}
+
+pub fn softmax(values: &mut [f32]) {
+    if values.len() == 0 { return; }
+    let mut largest = values[0];
+    for index in 1..values.len() {
+        if values[index] > largest { largest = values[index]; }
+    }
+    let mut sum = number(0.0);
+    for index in 0..values.len() {
+        let value = scalar(number(values[index]) - number(largest)).exp();
+        values[index] = value;
+        sum += number(value);
+    }
+    for value in values { *value = scalar(number(*value) / sum); }
+}
+
+pub fn silu_mul(values: &mut [f32], factors: &[f32]) {
+    if values.len() > factors.len() { return; }
+    for index in 0..values.len() {
+        let value = number(values[index]);
+        let sigmoid = number(1.0) / (number(1.0) + number(scalar(-value).exp()));
+        values[index] = scalar(value * sigmoid * number(factors[index]));
+    }
+}
+
+#[inline(always)]
+fn rotate(values: &mut [f32], index: usize, sine: f32, cosine: f32) {
+    if index >= values.len() || index + 1 >= values.len() { return; }
+    let first = number(values[index]);
+    let second = number(values[index + 1]);
+    values[index] = scalar(first * number(cosine) - second * number(sine));
+    values[index + 1] = scalar(first * number(sine) + second * number(cosine));
+}
+
+pub fn rope(query: &mut [f32], key: &mut [f32], head_size: usize, position: usize) {
+    if head_size == 0 { return; }
+    let mut index = 0;
+    while index < query.len() {
+        let ratio = scalar(rounded(index % head_size) / rounded(head_size));
+        let frequency = number(1.0) / number(10000.0f32.powf(ratio));
+        let (sine, cosine) = scalar(rounded(position) * frequency).sin_cos();
+        rotate(query, index, sine, cosine);
+        rotate(key, index, sine, cosine);
+        index += 2;
+    }
+}
+
+#[inline(always)]
+pub fn rounded(value: usize) -> MaybeNan<f32> { std::num::casts::FloatCast::cast(value) }

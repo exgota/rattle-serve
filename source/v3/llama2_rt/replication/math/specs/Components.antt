@@ -1,0 +1,71 @@
+-- Local IEEE operations and explicit input hypotheses. No restriction on sign
+-- or a positive lower bound on either multiplicand.
+from Rattle.lemmas.specs.Prelude use
+    Float, binary32, ℝ, ℝ_field, ℝ_algebra, 𝟘, 𝟙, whole, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌≤±◌,
+    ◌&◌, ◌✕◌, atom, follows, linear, abs, abs-≤, ≤±-abs, of_≡
+from Rattle.lemmas.specs.Near use Near
+from Rattle.lemmas.specs.Floats use real, IsFinite, mul_rounds, rounding_error
+from Rattle.lemmas.specs.Reals use bit, ◌✕±◌
+from reals.Solver.Order use abs-mul
+use RattleIeee.Arithmetic as F
+
+mod _ where
+  unfolding follows
+
+  pub scaled : (x a : Float) (s : ℝ)
+      → IsFinite x → IsFinite a
+      → real x ≤± whole 1152921504606846976
+      → (𝟘 ≤ s) × (s ≤ whole 4096)
+      → real a - s ≤± whole 6 * bit 24 * s
+      → Near (abs (s * real x)) (whole 8 * bit 24 * abs (s * real x) + bit 147)
+          (F.mul binary32 a x) (s * real x)
+  scaled x a s xf af xb limits approx =
+      let ax = ≤±-abs (real x) in
+      let m = abs-≤ _ _ xb in
+      let b : s * real x ≤± s * abs (real x) = linear (limits.0 ✕ ax) (reify atom) in
+      let t = approx ✕± ax in
+      let (valid, error) = rounding_error (mul_rounds binary32 a x af xf)
+            ((𝟙 + whole 6 * bit 24) * (s * abs (real x)))
+            (linear (b & t & limits.0 ✕ m & limits.1) (reify atom)) in
+      let exact = ≤±-abs (s * real x) in
+      let equality = of_≡ (abs-mul ℝ_algebra s (real x)) in
+      let positive = ≤±-abs s in
+      let same : s ≤± s = linear limits (reify atom) in
+      let smaller = abs-≤ _ _ same in
+      (valid, linear (error & t & exact & equality & positive & smaller
+          & positive ✕ ax & smaller ✕ ax) (reify atom))
+
+  pub weighted : (w z : Float) (ideal : ℝ)
+      → IsFinite w → real w ≤± whole 65536
+      → abs ideal ≤ whole 4722366482869645213696
+      → Near (abs ideal) (whole 8 * bit 24 * abs ideal + bit 147) z ideal
+      → Near (abs (real w * ideal)) (whole 16 * bit 24 * abs (real w * ideal) + bit 120)
+          (F.mul binary32 w z) (real w * ideal)
+  weighted w z ideal wf wb bounded prior =
+      let wabs = ≤±-abs (real w) in
+      let wh = abs-≤ _ _ wb in
+      let scaled_error = wabs ✕± prior.1.1 in
+      let size = wabs ✕± prior.1.0 in
+      let (valid, error) = rounding_error (mul_rounds binary32 w z wf prior.0)
+            (abs (real w) * ((𝟙 + whole 8 * bit 24) * abs ideal + bit 147))
+            (linear (size & scaled_error & wh & wh ✕ bounded & wabs ✕ bounded) (reify atom)) in
+      (valid, linear (size & scaled_error & error & wh & of_≡ (abs-mul ℝ_algebra (real w) ideal))
+          (reify atom))
+
+abbrev pub Component : Float → Float → Float → Float → Type 1
+Component w x a out =
+    (s : ℝ)
+    → IsFinite w → real w ≤± whole 65536
+    → IsFinite x → IsFinite a → real x ≤± whole 1152921504606846976
+    → (𝟘 ≤ s) × (s ≤ whole 4096)
+    → real a - s ≤± whole 6 * bit 24 * s
+    → let y = real w * (s * real x) in
+      Near (abs y) (whole 16 * bit 24 * abs y + bit 120) out y
+
+pub component_bound : (w x a : Float)
+    → Component w x a (F.mul binary32 w (F.mul binary32 a x))
+unfolding follows
+component_bound w x a s wf wb xf af xb limits approx =
+    let magnitude : s ≤± whole 4096 = linear limits (reify atom) in
+    weighted w (F.mul binary32 a x) (s * real x) wf wb
+      (abs-≤ _ _ (linear (magnitude ✕± xb) (reify atom))) (scaled x a s xf af xb limits approx)

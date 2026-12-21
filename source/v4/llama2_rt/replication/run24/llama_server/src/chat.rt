@@ -1,0 +1,285 @@
+use llama2_bpe::{Vocabulary,encode};
+use llama2_gguf::{Architecture,ModelConfig};
+use protocol::Request;
+
+#[derive(Clone,Copy)]
+pub enum Profile { Standard, LlamaJuly2024, QwenFourBillion }
+
+fn markers(file:&llama2_gguf::Gguf<'_>,llama:bool)->Option<()> {
+    let mut names=file.string_array(b"tokenizer.ggml.tokens").ok()??;
+    if llama {
+        for _ in 0..128000usize { names.next_string()?; }
+        if names.next_string()?!=b"<|begin_of_text|>" || names.next_string()?!=b"<|end_of_text|>" { return None; }
+        for _ in 0..4usize { names.next_string()?; }
+        if names.next_string()?!=b"<|start_header_id|>" || names.next_string()?!=b"<|end_header_id|>" ||
+           names.next_string()?!=b"<|eom_id|>" || names.next_string()?!=b"<|eot_id|>" { return None; }
+    } else {
+        for _ in 0..151643usize { names.next_string()?; }
+        if names.next_string()?!=b"<|endoftext|>" || names.next_string()?!=b"<|im_start|>" ||
+           names.next_string()?!=b"<|im_end|>" { return None; }
+    }
+    Some(())
+}
+
+// Identify renderers for trusted GGUFs by length and FNV-1a. Never
+// evaluate embedded Jinja. The FNV tag is not a model integrity check.
+fn variant(text:&[u8],length:usize,expected:u64)->bool {
+    if text.len()!=length { return false; }
+    let mut tag=14695981039346656037u64;
+    for &byte in text { tag=(tag ^ (byte as u64)).wrapping_mul(1099511628211); }
+    tag==expected
+}
+
+pub fn supported(file:&llama2_gguf::Gguf<'_>,config:&ModelConfig)->Option<Profile> {
+    let template=file.scalar_string(b"tokenizer.chat_template").ok()??;
+    match config.architecture {
+        Architecture::Llama => {
+            if config.bos!=Some(128000) || config.vocab<128010 { return None; }
+            markers(file,true)?;
+            if variant(template,3827,0x0ac29b9538e2befa) { return Some(Profile::Standard); }
+            if config.eos==Some(128009) && variant(template,4614,0x60848a05837ce656) { return Some(Profile::LlamaJuly2024); }
+        }
+        Architecture::Qwen2 => {
+            markers(file,false)?;
+            if variant(template,2509,0xd855c6ee5492206f) || variant(template,2507,0xc2b27ee60f1b8775) { return Some(Profile::Standard); }
+        }
+        Architecture::Qwen3 => {
+            markers(file,false)?;
+            if config.eos==Some(151645) && variant(template,4614,0x011d95a6ba549e8c) { return Some(Profile::QwenFourBillion); }
+            if variant(template,4905,0xb54ff7c6019392bd) { return Some(Profile::Standard); }
+        }
+    }
+    None
+}
+
+fn date(out:&mut Vec<u8>,stamp:u64)->Option<()> {
+    let mut days=stamp/86400;
+    if days>3000000 { return None; }
+    let mut year=1970u64;
+    let leap=loop {
+        let leap=year%4==0 && (year%100!=0 || year%400==0);
+        let n=if leap { 366u64 } else { 365u64 };
+        if days<n { break leap; }
+        days=days.checked_sub(n)?;
+        year=year.checked_add(1)?;
+    };
+    let lens=[31u64,if leap {29} else {28},31,30,31,30,31,31,30,31,30,31];
+    let names=b"JanFebMarAprMayJunJulAugSepOctNovDec";
+    for i in 0..12usize {
+        if days<lens[i] {
+            if days<9 { out.push(48); }
+            protocol::decimal(out,days.checked_add(1)?);
+            out.push(32);
+            out.extend_from_slice(names.get(i*3..i*3+3)?);
+            out.push(32);
+            protocol::decimal(out,year);
+            return Some(());
+        }
+        days=days.checked_sub(lens[i])?;
+    }
+    None
+}
+
+fn header(table:&Vocabulary<'_>,role:&[u8],ids:&mut Vec<u32>)->Option<()> {
+    ids.push(128006);
+    encode(table,role,ids)?;
+    ids.push(128007);
+    Some(())
+}
+
+fn instructions(text:&mut Vec<u8>,req:&Request,qwen:bool,explicit_format:bool) {
+    if req.definitions.is_empty() { return; }
+    if !text.is_empty() { text.extend_from_slice(b"\n\n"); }
+    text.extend_from_slice(b"# Tools\n\n<tools>\n");
+    text.extend_from_slice(&req.definitions);
+    text.extend_from_slice(b"</tools>\n");
+    // Keep the call format fixed for the lifetime of a given template.
+    if explicit_format {
+        if qwen {
+            text.extend_from_slice(b"Answer in plain text if no function is needed. To invoke tools, start a new line with <tool_call> then emit compact JSON. ");
+        } else {
+            text.extend_from_slice(b"Return only compact JSON. ");
+        }
+        text.extend_from_slice(b"One call is {\"name\":\"function_name\",\"arguments\":{}} with the actual arguments.");
+        text.extend_from_slice(b" For multiple independent calls, return one JSON array of up to four calls, starting with [{ and ending with }].");
+        return;
+    }
+    text.extend_from_slice(b"Answer directly when no tool is needed. To call a function, begin a new line with ");
+    if qwen { text.extend_from_slice(b"<tool_call>"); }
+    else { text.extend_from_slice(b"<|python_tag|>"); }
+    text.extend_from_slice(b" followed by compact JSON with fields name and arguments. For independent calls use an array of up to four calls. After receiving results, report the results in plain language. Do not repeat completed calls or describe the JSON.");
+}
+
+fn llama_history(text:&mut Vec<u8>,message:&protocol::Message,table:&Vocabulary<'_>,ids:&mut Vec<u32>)->Option<()> {
+    if message.calls.is_empty() { return Some(()); }
+    if text.last()!=Some(&10) { text.push(10); }
+    // Encode the control token directly when the vocabulary supplies it.
+    if let Some(marker)=table.tool_marker {
+        encode(table,text,ids)?;
+        ids.push(marker);
+        text.clear();
+    } else { text.extend_from_slice(b"<|python_tag|>"); }
+    let batch=message.calls.len()>1;
+    if batch { text.push(91); }
+    for i in 0..message.calls.len() {
+        if i>0 { text.push(44); }
+        let call=message.calls.get(i)?;
+        text.extend_from_slice(b"{\"name\":\"");
+        text.extend_from_slice(&call.name);
+        text.extend_from_slice(b"\",\"arguments\":");
+        text.extend_from_slice(&call.arguments);
+        text.push(125);
+    }
+    if batch { text.push(93); }
+    Some(())
+}
+
+fn qwen_history(text:&mut Vec<u8>,message:&protocol::Message) {
+    for call in &message.calls {
+        if !text.is_empty() && text.last()!=Some(&10) { text.push(10); }
+        text.extend_from_slice(b"<tool_call>\n{\"name\": \"");
+        text.extend_from_slice(&call.name);
+        text.extend_from_slice(b"\", \"arguments\": ");
+        text.extend_from_slice(&call.arguments);
+        text.extend_from_slice(b"}\n</tool_call>");
+    }
+}
+
+fn trim_lines(mut bytes:&[u8])->Option<&[u8]> {
+    while bytes.first()==Some(&10) { bytes=bytes.get(1..)?; }
+    Some(bytes)
+}
+
+fn assistant(text:&mut Vec<u8>,message:&protocol::Message,current:bool,last:bool)->Option<()> {
+    let mut content=message.text.as_slice();
+    let mut reasoning=message.reasoning.as_slice();
+    if reasoning.is_empty() {
+        let mut start=0usize;
+        let mut closed=false;
+        for i in 0..content.len() {
+            let tail=message.text.get(i..)?;
+            if !closed && tail.starts_with(b"<think>") { start=i.checked_add(7)?; }
+            if tail.starts_with(b"</think>") {
+                if !closed { reasoning=message.text.get(start..i)?; }
+                closed=true;
+                content=trim_lines(tail.get(8..)?)?;
+            }
+        }
+    }
+    if current && (last || !reasoning.is_empty()) {
+        reasoning=trim_lines(reasoning)?;
+        while reasoning.last()==Some(&10) { reasoning=reasoning.get(..reasoning.len().checked_sub(1)?)?; }
+        text.extend_from_slice(b"<think>\n");
+        text.extend_from_slice(reasoning);
+        text.extend_from_slice(b"\n</think>\n\n");
+        content=trim_lines(content)?;
+    }
+    text.extend_from_slice(content);
+    Some(())
+}
+
+pub fn prompt(table:&Vocabulary<'_>,config:&ModelConfig,req:&Request,stamp:u64,profile:Option<Profile>)->Option<Vec<u32>> {
+    if !req.chat { return llama2_bpe::encode_prompt(table,config,&req.prompt); }
+    let mut ids=Vec::new();
+    let system=req.messages.first()?.role.as_slice()==b"system";
+    if let Architecture::Llama=config.architecture {
+        ids.push(128000);
+        header(table,b"system",&mut ids)?;
+        let mut text=Vec::new();
+        text.extend_from_slice(b"\n\nCutting Knowledge Date: December 2023\nToday Date: ");
+        match profile? {
+            Profile::QwenFourBillion=>return None,
+            Profile::Standard=>date(&mut text,stamp)?,
+            Profile::LlamaJuly2024=>text.extend_from_slice(b"26 Jul 2024"),
+        }
+        text.extend_from_slice(b"\n\n");
+        if system { text.extend_from_slice(req.messages.first()?.text.as_slice().trim_ascii()); }
+        let explicit_format=match profile? {
+            Profile::LlamaJuly2024=>true,
+            _=>false,
+        };
+        instructions(&mut text,req,false,explicit_format);
+        encode(table,&text,&mut ids)?;
+        ids.push(128009);
+        for msg in &req.messages {
+            if msg.role.as_slice()==b"system" { continue; }
+            if msg.role.as_slice()==b"tool" { header(table,b"ipython",&mut ids)?; }
+            else { header(table,&msg.role,&mut ids)?; }
+            text.clear(); text.extend_from_slice(b"\n\n");
+            text.extend_from_slice(msg.text.as_slice().trim_ascii());
+            llama_history(&mut text,msg,table,&mut ids)?;
+            encode(table,&text,&mut ids)?;
+            ids.push(128009);
+        }
+        if !req.definitions.is_empty() && req.schema.is_empty() && req.messages.last()?.role.as_slice()==b"tool" {
+            header(table,b"user",&mut ids)?;
+            encode(table,b"\n\nReport all the tool results directly in plain text. No more calls.",&mut ids)?;
+            ids.push(128009);
+        }
+        header(table,b"assistant",&mut ids)?;
+        encode(table,b"\n\n",&mut ids)?;
+    } else {
+        let mut thinking=false;
+        if let Some(Profile::QwenFourBillion)=profile { thinking=true; }
+        let mut last_query=req.messages.len().checked_sub(1)?;
+        for i in 0..req.messages.len() {
+            let message=req.messages.get(i)?;
+            if message.role.as_slice()==b"user" &&
+               !(message.text.starts_with(b"<tool_response>") && message.text.ends_with(b"</tool_response>")) {
+                last_query=i;
+            }
+        }
+        let mut system_text=Vec::new();
+        if system { system_text.extend_from_slice(&req.messages.first()?.text); }
+        else if let Architecture::Qwen2=config.architecture {
+            system_text.extend_from_slice(b"You are Qwen, created by Alibaba Cloud. You are a helpful assistant.");
+        }
+        instructions(&mut system_text,req,true,thinking);
+        if system || !system_text.is_empty() {
+            ids.push(151644);
+            let mut text=Vec::new();
+            text.extend_from_slice(b"system\n");
+            text.extend_from_slice(&system_text);
+            encode(table,&text,&mut ids)?;
+            ids.push(151645);
+            encode(table,b"\n",&mut ids)?;
+        }
+        let mut index=0usize;
+        while let Some(msg)=req.messages.get(index) {
+            let position=index;
+            index=index.checked_add(1)?;
+            if msg.role.as_slice()==b"system" { continue; }
+            ids.push(151644);
+            let mut text=Vec::new();
+            if msg.role.as_slice()==b"tool" {
+                text.extend_from_slice(b"user\n<tool_response>\n");
+                text.extend_from_slice(&msg.text);
+                text.extend_from_slice(b"\n</tool_response>");
+                while let Some(next)=req.messages.get(index) {
+                    if next.role.as_slice()!=b"tool" { break; }
+                    text.extend_from_slice(b"\n<tool_response>\n");
+                    text.extend_from_slice(&next.text);
+                    text.extend_from_slice(b"\n</tool_response>");
+                    index=index.checked_add(1)?;
+                }
+                if index==req.messages.len() && !req.definitions.is_empty() && req.schema.is_empty() {
+                    text.extend_from_slice(b"\nReport all the tool results directly in plain text. No more calls.");
+                }
+            } else {
+                text.extend_from_slice(&msg.role);
+                text.push(10);
+                if thinking && msg.role.as_slice()==b"assistant" {
+                    assistant(&mut text,msg,position>last_query,index==req.messages.len())?;
+                } else { text.extend_from_slice(&msg.text); }
+                qwen_history(&mut text,msg);
+            }
+            encode(table,&text,&mut ids)?;
+            ids.push(151645);
+            encode(table,b"\n",&mut ids)?;
+        }
+        ids.push(151644);
+        if thinking { encode(table,b"assistant\n<think>\n\n</think>\n\n",&mut ids)?; }
+        else { encode(table,b"assistant\n",&mut ids)?; }
+    }
+    Some(ids)
+}

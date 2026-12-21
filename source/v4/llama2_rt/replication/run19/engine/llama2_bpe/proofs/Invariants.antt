@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use length, ◌+◌, ◌≤◌
+from Rattle.llama2_bpe.crate.given use range_index-given, range_index_wide-given
+
+abbrev pub range_index {𝓁} : range_index-given {𝓁, _}
+range_index = record {
+  loop-count = λ now. now.first + now.count ≤ length now.starts.now;
+}
+
+abbrev pub range_index_wide {𝓁} : range_index_wide-given {𝓁, _}
+range_index_wide = record {
+  loop-count = λ now. now.first + now.count ≤ length now.starts.now;
+}

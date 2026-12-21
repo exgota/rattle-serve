@@ -1,0 +1,11 @@
+load("//bazel:rules.bzl", "rattle_library")
+rattle_library(
+    name = "json_grammar",
+    visibility = ["//llama2_rt:__subpackages__"],
+    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
+    deps = [
+        "//library/std",
+        "//llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run19/engine/llama2_bpe",
+        "//llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run19/engine/llama2_gguf",
+    ],
+)

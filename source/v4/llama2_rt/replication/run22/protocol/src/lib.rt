@@ -1,0 +1,52 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+mod json;
+pub use json::{Request,Message,parse,generated_calls};
+mod http;
+pub use http::{receive,fail,listen,send,Call};
+mod response;
+pub use response::{Output,models,health,now,decimal};
+
+use std::net::{IpAddr,Ipv4Addr};
+
+fn valid_key(value:&[u8])->bool {
+    if value.is_empty() || value.len()>512 { return false; }
+    let mut padding=false;
+    for &byte in value {
+        if byte==61 {
+            if value.first()==Some(&61) { return false; }
+            padding=true;
+        } else if padding || !((byte>=48 && byte<=57) || (byte>=65 && byte<=90) ||
+            (byte>=97 && byte<=122) || b"-._~+/".contains(&byte)) { return false; }
+    }
+    true
+}
+
+pub fn arguments()->Option<(&'static [u8],&'static [u8],u16,usize,usize,usize,IpAddr,&'static [u8])> {
+    let mut args=std::env::args();
+    args.next_bytes()?;
+    let mut path:&[u8]=b"";
+    let mut name:&[u8]=b"local-model";
+    let mut host=None;
+    let mut key:&[u8]=b"";
+    let mut port=9931u16;
+    let mut threads=4usize;
+    let mut capacity=2048usize;
+    let mut slots=8usize;
+    while let Some(k)=args.next_bytes() {
+        let v=args.next_bytes()?;
+        if k==b"-m" || k==b"--model" { path=v; }
+        else if k==b"-t" || k==b"--threads" { threads=std::str::from_utf8(v).ok()?.parse::<usize>().ok()?; }
+        else if k==b"--ctx-size" || k==b"-c" { capacity=std::str::from_utf8(v).ok()?.parse::<usize>().ok()?; }
+        else if k==b"--parallel" || k==b"-np" { slots=std::str::from_utf8(v).ok()?.parse::<usize>().ok()?; }
+        else if k==b"--port" { port=std::str::from_utf8(v).ok()?.parse::<u16>().ok()?; }
+        else if k==b"--alias" || k==b"-a" { name=v; }
+        else if k==b"--host" && host.is_none() { host=Some(std::str::from_utf8(v).ok()?.parse::<IpAddr>().ok()?); }
+        else if k==b"--api-key" && key.is_empty() && valid_key(v) { key=v; }
+        else { return None; }
+    }
+    std::str::from_utf8(name).ok()?;
+    if path.is_empty() || name.is_empty() || name.len()>128 || threads==0 || threads>8 || port==0 { return None; }
+    if slots==0 || slots>8 || capacity==0 || capacity>32768 { return None; }
+    Some((path,name,port,threads,capacity,slots,host.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),key))
+}

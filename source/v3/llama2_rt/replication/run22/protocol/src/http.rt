@@ -1,0 +1,214 @@
+use std::net::{TcpListener,TcpStream,SocketAddr,IpAddr};
+use std::io::{Read,Write};
+use std::time::{Duration,Instant};
+use crate::{parse,Request};
+
+#[derive(Drop)]
+pub enum Call { Health, Models, Generate(Request) }
+
+#[unconfined]
+pub fn listen(host:IpAddr,port:u16)->Option<TcpListener> {
+    TcpListener::bind(SocketAddr::new(host,port)).ok()
+}
+
+#[unconfined]
+pub fn send(s:&mut TcpStream,data:&[u8])->Option<()> { s.write_all(data).ok() }
+
+#[unconfined]
+pub fn fail(s:&mut TcpStream,status:u16) {
+    let line:&[u8]=match status {
+        401=>b"401 Unauthorized",
+        404=>b"404 Not Found",405=>b"405 Method Not Allowed",413=>b"413 Content Too Large",
+        500=>b"500 Internal Server Error",_=>b"400 Bad Request",
+    };
+    let mut body=Vec::new();
+    body.extend_from_slice(b"{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"");
+    body.extend_from_slice(line);
+    body.extend_from_slice(b"\",\"code\":");
+    if let Some(code)=line.get(..3) { body.extend_from_slice(code); }
+    body.extend_from_slice(b"}}");
+    let mut data=Vec::new();
+    data.extend_from_slice(b"HTTP/1.1 ");
+    data.extend_from_slice(line);
+    if status==401 { data.extend_from_slice(b"\r\nWWW-Authenticate: Bearer"); }
+    data.extend_from_slice(b"\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ");
+    crate::decimal(&mut data,body.len() as u64);
+    data.extend_from_slice(b"\r\n\r\n");
+    data.extend_from_slice(&body);
+    let _=send(s,&data);
+    if status<500 {
+        // Send FIN first. Drain only queued input, bounded even for a writer
+        // that never stops. The caller drops the connection after fail().
+        let _=s.shutdown(std::net::Shutdown::Write);
+        if s.set_nonblocking(true).is_err() { return; }
+        let mut block=[0u8;4096];
+        for _ in 0..144usize {
+            match s.read(&mut block) {
+                Ok(0)=>break,
+                Ok(_)=>{},
+                Err(_)=>break,
+            }
+        }
+    }
+}
+
+fn bearer(value:&[u8],key:&[u8])->bool {
+    let Some(prefix)=value.get(..7) else { return false; };
+    if !prefix.eq_ignore_ascii_case(b"Bearer ") { return false; }
+    let Some(mut token)=value.get(7..) else { return false; };
+    while token.first()==Some(&32) {
+        let Some(rest)=token.get(1..) else { return false; };
+        token=rest;
+    }
+    if token.len()!=key.len() { return false; }
+    let mut difference=0u8;
+    for i in 0..key.len() {
+        let Some(&byte)=token.get(i) else { return false; };
+        difference |= byte ^ key[i];
+    }
+    difference==0
+}
+
+fn header(bytes:&[u8],key:&[u8])->Result<(u8,usize,bool,bool),u16> {
+    let mut lines=bytes.split(|&c| c==10);
+    let mut fields=lines.next().ok_or(400u16)?.trim_ascii().split(|&c| c==32);
+    let method=fields.next().ok_or(400u16)?;
+    let path=fields.next().ok_or(400u16)?;
+    let version=fields.next().ok_or(400u16)?;
+    if fields.next().is_some() || (version!=b"HTTP/1.1" && version!=b"HTTP/1.0") { return Err(400); }
+    let route=if path==b"/health" || path==b"/v1/health" { 0u8 }
+        else if path==b"/v1/models" { 1 }
+        else if path==b"/v1/completions" { 2 }
+        else if path==b"/v1/chat/completions" { 3 }
+        else { return Err(404); };
+    if (route<2 && method!=b"GET") || (route>=2 && method!=b"POST") { return Err(405); }
+    let mut length=None;
+    let mut expect=false;
+    let mut chunked=false;
+    let mut authorized=false;
+    for line in lines {
+        let mut pos=0usize;
+        while pos<line.len() && line[pos]!=58 {
+            if line[pos]<=32 || line[pos]>=127 { return Err(400); }
+            pos+=1;
+        }
+        if pos==0 || pos>=line.len() { return Err(400); }
+        let (name,tail)=line.split_at(pos);
+        let value=tail.get(1..).ok_or(400u16)?.trim_ascii();
+        if !key.is_empty() && name.eq_ignore_ascii_case(b"authorization") {
+            if authorized || !bearer(value,key) { return Err(401); }
+            authorized=true;
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            if chunked || length.is_some() || value.is_empty() { return Err(400); }
+            let mut size=0usize;
+            for &v in value {
+                if v<48 || v>57 { return Err(400); }
+                size=size.checked_mul(10).ok_or(413u16)?.checked_add((v-48) as usize).ok_or(413u16)?;
+                if size>262144 { return Err(413); }
+            }
+            length=Some(size);
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if length.is_some() || chunked || !value.eq_ignore_ascii_case(b"chunked") { return Err(400); }
+            chunked=true;
+        }
+        else if name.eq_ignore_ascii_case(b"expect") {
+            if !value.eq_ignore_ascii_case(b"100-continue") { return Err(400); }
+            expect=true;
+        }
+    }
+    if !key.is_empty() && !authorized { return Err(401); }
+    let size=length.unwrap_or(0);
+    if (route>=2)==(size==0 && !chunked) { return Err(400); }
+    Ok((route,size,expect,chunked))
+}
+
+#[unconfined]
+fn read_before_deadline(s:&mut TcpStream,buffer:&mut [u8],start:Instant)->Result<usize,u16> {
+    let elapsed=Instant::try_now().ok().ok_or(400u16)?.checked_duration_since(start).ok_or(400u16)?;
+    let left=Duration::from_secs(10).checked_sub(elapsed).ok_or(400u16)?;
+    if left.as_nanos()==0 { return Err(400); }
+    s.set_read_timeout(Some(left)).ok().ok_or(400u16)?;
+    let count=s.read(buffer).ok().ok_or(400u16)?;
+    if Instant::try_now().ok().ok_or(400u16)?.checked_duration_since(start).ok_or(400u16)?.as_nanos()>=10000000000u128 { return Err(400); }
+    if count==0 { return Err(400); }
+    Ok(count)
+}
+
+#[unconfined]
+pub fn receive(s:&mut TcpStream,key:&[u8])->Result<Call,u16> {
+    let start=Instant::try_now().ok().ok_or(400u16)?;
+    s.set_write_timeout(Some(Duration::from_secs(10))).ok().ok_or(400u16)?;
+    let _=s.set_nodelay(true);
+    let mut data=Vec::new();
+    let mut buffer=[0u8;4096];
+    let mut at=0usize;
+    loop {
+        let count=read_before_deadline(s,&mut buffer,start)?;
+        data.extend_from_slice(buffer.get(..count).ok_or(400u16)?);
+        while at.checked_add(4).ok_or(413u16)?<=data.len() {
+            if at>16384 { return Err(413); }
+            let end=at.checked_add(4).ok_or(413u16)?;
+            if data.get(at..end)==Some(b"\r\n\r\n".as_slice()) {
+                let (route,size,expect,chunked)=header(data.get(..at).ok_or(400u16)?,key)?;
+                if route==0 { return Ok(Call::Health); }
+                if route==1 { return Ok(Call::Models); }
+                let total=end.checked_add(size).ok_or(413u16)?;
+                if expect { send(s,b"HTTP/1.1 100 Continue\r\n\r\n").ok_or(400u16)?; }
+                if chunked {
+                    let body=chunks(s,&mut data,end,start)?;
+                    return Ok(Call::Generate(parse(&body,route==3).ok_or(400u16)?));
+                }
+                while data.len()<total {
+                    let want=total.saturating_sub(data.len()).min(4096);
+                    let n=read_before_deadline(s,buffer.get_mut(..want).ok_or(400u16)?,start)?;
+                    data.extend_from_slice(buffer.get(..n).ok_or(400u16)?);
+                }
+                let request=parse(data.get(end..total).ok_or(400u16)?,route==3).ok_or(400u16)?;
+                return Ok(Call::Generate(request));
+            }
+            at=at.checked_add(1).ok_or(413u16)?;
+        }
+    }
+}
+
+#[unconfined]
+fn fill(s:&mut TcpStream,data:&mut Vec<u8>,end:usize,received:Instant)->Result<(),u16> {
+    if end>589824 { return Err(413); }
+    let mut block=[0u8;4096];
+    while data.len()<end {
+        let n=read_before_deadline(s,&mut block,received)?;
+        data.extend_from_slice(block.get(..n).ok_or(400u16)?);
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn chunks(s:&mut TcpStream,data:&mut Vec<u8>,mut pos:usize,received:Instant)->Result<Vec<u8>,u16> {
+    let mut body=Vec::new();
+    loop {
+        let start=pos;
+        let mut size=0usize;
+        loop {
+            fill(s,data,pos.checked_add(2).ok_or(413u16)?,received)?;
+            let b=*data.get(pos).ok_or(400u16)?;
+            if b==13 {
+                if start==pos || *data.get(pos.checked_add(1).ok_or(413u16)?).ok_or(400u16)?!=10 { return Err(400); }
+                pos=pos.checked_add(2).ok_or(413u16)?;
+                break;
+            }
+            let v=if b>=48 && b<=57 { b-48 } else if b>=65 && b<=70 { b-55 }
+                else if b>=97 && b<=102 { b-87 } else { return Err(400); };
+            size=size.checked_mul(16).ok_or(413u16)?.checked_add(v as usize).ok_or(413u16)?;
+            if size>262144 || pos.saturating_sub(start)>15 { return Err(413); }
+            pos=pos.checked_add(1).ok_or(413u16)?;
+        }
+        if size.saturating_add(body.len())>262144 { return Err(413); }
+        let end=pos.checked_add(size).ok_or(413u16)?;
+        let next=end.checked_add(2).ok_or(413u16)?;
+        fill(s,data,next,received)?;
+        if data.get(end..next)!=Some(b"\r\n".as_slice()) { return Err(400); }
+        if size==0 { return Ok(body); }
+        body.extend_from_slice(data.get(pos..end).ok_or(400u16)?);
+        pos=next;
+    }
+}

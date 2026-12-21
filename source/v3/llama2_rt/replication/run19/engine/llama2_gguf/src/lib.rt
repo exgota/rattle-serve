@@ -1,0 +1,1344 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+// Shared GGUF v3 directory and tensor validation for the command-line readers.
+pub const MAXIMUM_HEADER_BYTES: usize = 32 * 1024 * 1024;
+
+pub const TYPE_UINT8: u32 = 0;
+pub const TYPE_INT8: u32 = 1;
+pub const TYPE_UINT16: u32 = 2;
+pub const TYPE_INT16: u32 = 3;
+pub const TYPE_UINT32: u32 = 4;
+pub const TYPE_INT32: u32 = 5;
+pub const TYPE_FLOAT32: u32 = 6;
+pub const TYPE_BOOL: u32 = 7;
+pub const TYPE_STRING: u32 = 8;
+pub const TYPE_ARRAY: u32 = 9;
+pub const TYPE_UINT64: u32 = 10;
+pub const TYPE_INT64: u32 = 11;
+pub const TYPE_FLOAT64: u32 = 12;
+
+pub const TENSOR_F32: u32 = 0;
+pub const TENSOR_F16: u32 = 1;
+pub const TENSOR_Q4_0: u32 = 2;
+pub const TENSOR_Q4_1: u32 = 3;
+pub const TENSOR_Q8_0: u32 = 8;
+pub const TENSOR_Q4_K: u32 = 12;
+pub const TENSOR_Q5_K: u32 = 13;
+pub const TENSOR_Q6_K: u32 = 14;
+pub const TENSOR_I8: u32 = 24;
+pub const TENSOR_BF16: u32 = 30;
+
+const SUPPORTED_VERSION: u32 = 3;
+const DEFAULT_ALIGNMENT: u64 = 32;
+const MAXIMUM_KEY_VALUE_PAIRS: u64 = 1024;
+const MAXIMUM_TENSORS: u64 = 4096;
+const MAXIMUM_KEY_LENGTH: u64 = 256;
+const MAXIMUM_TENSOR_NAME_LENGTH: u64 = 63;
+const MAXIMUM_DIMENSIONS: u32 = 4;
+const MAXIMUM_DIMENSION: u64 = 0x7fffffffffffffff;
+const MAXIMUM_SIGNED_32: u32 = 0x7fffffff;
+/// llama.cpp's token id is `typedef int32_t llama_token` (include/llama.h), so a
+/// vocabulary has at most 2^31 - 1 tokens, and every token id fits a u32.
+pub const MAXIMUM_TOKENS: u64 = 0x7fffffff;
+const LARGEST_FINITE_SINGLE: u32 = 0x7f7fffff;
+const SINGLE_ONE: u32 = 0x3f800000;
+const SINGLE_TEN_THOUSAND: u32 = 0x461c4000;
+
+#[derive(Clone, Copy)]
+pub enum Reason {
+    BadMagic,
+    TruncatedHeader,
+    Truncated,
+    UnsupportedVersion,
+    TooManyTensors,
+    TooManyKeyValuePairs,
+    KeyTooLong,
+    StringExceedsFile,
+    InvalidKey,
+    DuplicateKey,
+    InvalidValueType,
+    InvalidBool,
+    NestedArray,
+    ArrayExceedsFile,
+    AlignmentWrongType,
+    InvalidAlignment,
+    TensorNameTooLong,
+    InvalidTensorName,
+    DuplicateTensorName,
+    InvalidDimensionCount,
+    InvalidDimension,
+    ElementCountOverflow,
+    UnsupportedTensorType,
+    RowNotBlockMultiple,
+    ByteSizeOverflow,
+    MisalignedTensorOffset,
+    NoncontiguousTensorOffset,
+    TensorEndOverflow,
+    AlignmentOverflow,
+    DataSectionBeyondFile,
+    TensorDataBeyondFile,
+    MetadataWrongType,
+    MissingMetadata,
+    MetadataOutOfRange,
+    NonFiniteOrNonpositiveFloat,
+    UnsupportedArchitecture,
+    SplitFileUnsupported,
+    BlockCountExceedsTensors,
+    ZeroHeads,
+    ZeroKvHeads,
+    DimNotDivisibleByHeads,
+    HeadsNotDivisibleByKvHeads,
+    OddHeadSize,
+    HeadSizeMismatch,
+    UnsupportedRopeScaling,
+    UnsupportedTokenizer,
+    UnsupportedPreTokenizer,
+    VocabularyTooSmall,
+    VocabularyTooLarge,
+    SpecialTokenOutOfRange,
+    TokenTypeCountMismatch,
+    InvalidTokenizer,
+    MissingTensor,
+    TensorShapeMismatch,
+    TensorTypeNotSupportedByEngine,
+    VectorTensorMustBeF32,
+    NonFiniteWeight,
+    NonFiniteBlockScale,
+    NonpositiveRopeFactor,
+    // Not in the model: the model never fails to allocate.
+    AllocationFailed,
+}
+
+/// The reason as gguf_validator.py prints it.
+pub fn reason_name(reason: Reason) -> &'static [u8] {
+    match reason {
+        Reason::BadMagic => b"bad_magic",
+        Reason::TruncatedHeader => b"truncated_header",
+        Reason::Truncated => b"truncated",
+        Reason::UnsupportedVersion => b"unsupported_version",
+        Reason::TooManyTensors => b"too_many_tensors",
+        Reason::TooManyKeyValuePairs => b"too_many_key_value_pairs",
+        Reason::KeyTooLong => b"key_too_long",
+        Reason::StringExceedsFile => b"string_exceeds_file",
+        Reason::InvalidKey => b"invalid_key",
+        Reason::DuplicateKey => b"duplicate_key",
+        Reason::InvalidValueType => b"invalid_value_type",
+        Reason::InvalidBool => b"invalid_bool",
+        Reason::NestedArray => b"nested_array",
+        Reason::ArrayExceedsFile => b"array_exceeds_file",
+        Reason::AlignmentWrongType => b"alignment_wrong_type",
+        Reason::InvalidAlignment => b"invalid_alignment",
+        Reason::TensorNameTooLong => b"tensor_name_too_long",
+        Reason::InvalidTensorName => b"invalid_tensor_name",
+        Reason::DuplicateTensorName => b"duplicate_tensor_name",
+        Reason::InvalidDimensionCount => b"invalid_dimension_count",
+        Reason::InvalidDimension => b"invalid_dimension",
+        Reason::ElementCountOverflow => b"element_count_overflow",
+        Reason::UnsupportedTensorType => b"unsupported_tensor_type",
+        Reason::RowNotBlockMultiple => b"row_not_block_multiple",
+        Reason::ByteSizeOverflow => b"byte_size_overflow",
+        Reason::MisalignedTensorOffset => b"misaligned_tensor_offset",
+        Reason::NoncontiguousTensorOffset => b"noncontiguous_tensor_offset",
+        Reason::TensorEndOverflow => b"tensor_end_overflow",
+        Reason::AlignmentOverflow => b"alignment_overflow",
+        Reason::DataSectionBeyondFile => b"data_section_beyond_file",
+        Reason::TensorDataBeyondFile => b"tensor_data_beyond_file",
+        Reason::MetadataWrongType => b"metadata_wrong_type",
+        Reason::MissingMetadata => b"missing_metadata",
+        Reason::MetadataOutOfRange => b"metadata_out_of_range",
+        Reason::NonFiniteOrNonpositiveFloat => b"non_finite_or_nonpositive_float",
+        Reason::UnsupportedArchitecture => b"unsupported_architecture",
+        Reason::SplitFileUnsupported => b"split_file_unsupported",
+        Reason::BlockCountExceedsTensors => b"block_count_exceeds_tensors",
+        Reason::ZeroHeads => b"zero_heads",
+        Reason::ZeroKvHeads => b"zero_kv_heads",
+        Reason::DimNotDivisibleByHeads => b"dim_not_divisible_by_heads",
+        Reason::HeadsNotDivisibleByKvHeads => b"heads_not_divisible_by_kv_heads",
+        Reason::OddHeadSize => b"odd_head_size",
+        Reason::HeadSizeMismatch => b"head_size_mismatch",
+        Reason::UnsupportedRopeScaling => b"unsupported_rope_scaling",
+        Reason::UnsupportedTokenizer => b"unsupported_tokenizer",
+        Reason::UnsupportedPreTokenizer => b"unsupported_pre_tokenizer",
+        Reason::VocabularyTooSmall => b"vocabulary_too_small",
+        Reason::VocabularyTooLarge => b"vocabulary_too_large",
+        Reason::SpecialTokenOutOfRange => b"special_token_out_of_range",
+        Reason::TokenTypeCountMismatch => b"token_type_count_mismatch",
+        Reason::InvalidTokenizer => b"invalid_tokenizer",
+        Reason::MissingTensor => b"missing_tensor",
+        Reason::TensorShapeMismatch => b"tensor_shape_mismatch",
+        Reason::TensorTypeNotSupportedByEngine => b"tensor_type_not_supported_by_engine",
+        Reason::VectorTensorMustBeF32 => b"vector_tensor_must_be_f32",
+        Reason::NonFiniteWeight => b"non_finite_weight",
+        Reason::NonFiniteBlockScale => b"non_finite_block_scale",
+        Reason::NonpositiveRopeFactor => b"nonpositive_rope_factor",
+        Reason::AllocationFailed => b"allocation_failed",
+    }
+}
+
+/// Why a file was refused, and the file offset the check looked at, if any.
+#[derive(Clone, Copy)]
+pub struct Fault {
+    pub reason: Reason,
+    pub offset: Option<usize>,
+}
+
+fn at(reason: Reason, offset: usize) -> Fault {
+    Fault { reason, offset: Some(offset) }
+}
+
+fn anywhere(reason: Reason) -> Fault {
+    Fault { reason, offset: None }
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+    left == right
+}
+
+// ---------------------------------------------------------------------------
+// Checked little-endian reading. `position + rest.len()` is the file length.
+
+#[derive(Drop)]
+struct Cursor<'a> {
+    rest: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn remaining(&self) -> u64 {
+        self.rest.len() as u64
+    }
+
+    fn advance(&mut self, count: usize, reason: Reason) -> Result<(), Fault> {
+        let here = self.position;
+        self.position = here.checked_add(count).ok_or(at(reason, here))?;
+        Ok(())
+    }
+
+    fn take(&mut self, count: u64, reason: Reason) -> Result<&'a [u8], Fault> {
+        let here = self.position;
+        if count > self.remaining() {
+            return Err(at(reason, here));
+        }
+        let (head, tail) = self.rest.split_at_checked(count as usize).ok_or(at(reason, here))?;
+        self.rest = tail;
+        self.advance(head.len(), reason)?;
+        Ok(head)
+    }
+
+    fn byte(&mut self, reason: Reason) -> Result<u8, Fault> {
+        let here = self.position;
+        let (&first, tail) = self.rest.split_first().ok_or(at(reason, here))?;
+        self.rest = tail;
+        self.advance(1, reason)?;
+        Ok(first)
+    }
+
+    fn u32(&mut self, reason: Reason) -> Result<u32, Fault> {
+        let here = self.position;
+        let (chunk, tail) = self.rest.split_first_chunk::<4>().ok_or(at(reason, here))?;
+        self.rest = tail;
+        self.advance(4, reason)?;
+        Ok(u32::from_le_bytes(*chunk))
+    }
+
+    fn u64(&mut self, reason: Reason) -> Result<u64, Fault> {
+        let here = self.position;
+        let (chunk, tail) = self.rest.split_first_chunk::<8>().ok_or(at(reason, here))?;
+        self.rest = tail;
+        self.advance(8, reason)?;
+        Ok(u64::from_le_bytes(*chunk))
+    }
+
+    // A GGUF string: u64 length, then that many bytes. A length above `limit` is
+    // `reason` at the length's offset; a length past the end is string_exceeds_file.
+    fn string(&mut self, limit: u64, reason: Reason) -> Result<&'a [u8], Fault> {
+        let here = self.position;
+        let length = self.u64(Reason::Truncated)?;
+        if length > limit {
+            return Err(at(reason, here));
+        }
+        self.take(length, Reason::StringExceedsFile)
+    }
+}
+
+fn scalar_size(kind: u32) -> Option<u64> {
+    match kind {
+        TYPE_UINT8 | TYPE_INT8 | TYPE_BOOL => Some(1),
+        TYPE_UINT16 | TYPE_INT16 => Some(2),
+        TYPE_UINT32 | TYPE_INT32 | TYPE_FLOAT32 => Some(4),
+        TYPE_UINT64 | TYPE_INT64 | TYPE_FLOAT64 => Some(8),
+        _ => None,
+    }
+}
+
+fn skip_scalar_or_string(cursor: &mut Cursor<'_>, kind: u32) -> Result<(), Fault> {
+    if kind == TYPE_STRING {
+        let limit = cursor.remaining();
+        cursor.string(limit, Reason::StringExceedsFile)?;
+        return Ok(());
+    }
+    if kind == TYPE_BOOL {
+        let here = cursor.position;
+        if cursor.byte(Reason::Truncated)? > 1 {
+            return Err(at(Reason::InvalidBool, here));
+        }
+        return Ok(());
+    }
+    match scalar_size(kind) {
+        Some(size) => {
+            cursor.take(size, Reason::Truncated)?;
+            Ok(())
+        }
+        None => Err(at(Reason::InvalidValueType, cursor.position)),
+    }
+}
+
+// Returns (element kind, count). An array's header is u32 element kind, u64 count.
+fn read_value(cursor: &mut Cursor<'_>, kind: u32) -> Result<(u32, u64), Fault> {
+    if kind != TYPE_ARRAY {
+        skip_scalar_or_string(cursor, kind)?;
+        return Ok((kind, 1));
+    }
+    let header = cursor.position;
+    let element_kind = cursor.u32(Reason::Truncated)?;
+    let count_position = cursor.position;
+    let count = cursor.u64(Reason::Truncated)?;
+    if element_kind == TYPE_ARRAY {
+        return Err(at(Reason::NestedArray, header));
+    }
+    if element_kind == TYPE_STRING {
+        // Each string carries at least its 8-byte length.
+        if count > cursor.remaining() / 8 {
+            return Err(at(Reason::ArrayExceedsFile, count_position));
+        }
+        for _ in 0..count {
+            let limit = cursor.remaining();
+            cursor.string(limit, Reason::StringExceedsFile)?;
+        }
+    } else if element_kind == TYPE_BOOL {
+        if count > cursor.remaining() {
+            return Err(at(Reason::ArrayExceedsFile, count_position));
+        }
+        for _ in 0..count {
+            skip_scalar_or_string(cursor, TYPE_BOOL)?;
+        }
+    } else {
+        let size = scalar_size(element_kind).ok_or(at(Reason::InvalidValueType, header))?;
+        if size == 0 || count > cursor.remaining() / size {
+            return Err(at(Reason::ArrayExceedsFile, count_position));
+        }
+        let total = count.checked_mul(size).ok_or(at(Reason::ArrayExceedsFile, count_position))?;
+        cursor.take(total, Reason::Truncated)?;
+    }
+    Ok((element_kind, count))
+}
+
+// Dot-separated segments of [a-z0-9_], none empty, 1..MAXIMUM_KEY_LENGTH bytes.
+fn valid_key(key: &[u8]) -> bool {
+    if key.len() == 0 || key.len() as u64 > MAXIMUM_KEY_LENGTH {
+        return false;
+    }
+    let mut segment = 0usize;
+    for &byte in key {
+        if byte == b'.' {
+            if segment == 0 {
+                return false;
+            }
+            segment = 0;
+        } else if (byte >= b'a' && byte <= b'z') || (byte >= b'0' && byte <= b'9') || byte == b'_' {
+            segment = 1;
+        } else {
+            return false;
+        }
+    }
+    segment != 0
+}
+
+// Printable ASCII without spaces, 1..63 bytes (llama.cpp refuses >= GGML_MAX_NAME = 64).
+fn valid_tensor_name(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() as u64 > MAXIMUM_TENSOR_NAME_LENGTH {
+        return false;
+    }
+    for &byte in name {
+        if byte < 0x21 || byte > 0x7e {
+            return false;
+        }
+    }
+    true
+}
+
+/// (elements per block, bytes per block) of the tensor types the parser can size.
+fn block_shape(kind: u32) -> Option<(u64, u64)> {
+    match kind {
+        TENSOR_F32 => Some((1, 4)),
+        TENSOR_F16 => Some((1, 2)),
+        TENSOR_Q4_0 => Some((32, 18)),
+        TENSOR_Q4_1 => Some((32, 20)),
+        TENSOR_Q8_0 => Some((32, 34)),
+        TENSOR_Q4_K => Some((256, 144)),
+        TENSOR_Q5_K => Some((256, 176)),
+        TENSOR_Q6_K => Some((256, 210)),
+        TENSOR_I8 => Some((1, 1)),
+        TENSOR_BF16 => Some((1, 2)),
+        _ => None,
+    }
+}
+
+/// align_offset() from the GGUF specification, checked. `alignment` is nonzero.
+fn align_up(value: u64, alignment: u64) -> Result<u64, Fault> {
+    let remainder = value.checked_rem(alignment).ok_or(anywhere(Reason::AlignmentOverflow))?;
+    if remainder == 0 {
+        return Ok(value);
+    }
+    let padding = alignment.checked_sub(remainder).ok_or(anywhere(Reason::AlignmentOverflow))?;
+    value.checked_add(padding).ok_or(anywhere(Reason::AlignmentOverflow))
+}
+
+// ---------------------------------------------------------------------------
+// The parsed file.
+
+/// One metadata pair. `value` is the value's bytes, array header included.
+#[derive(Clone, Copy)]
+pub struct Entry<'a> {
+    pub key: &'a [u8],
+    pub kind: u32,
+    pub element_kind: u32,
+    pub count: u64,
+    pub start: usize,
+    pub value: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub struct TensorInfo<'a> {
+    pub name: &'a [u8],
+    /// ne[0..dimension_count]; unused entries are 1. ne[0] is the contiguous row length.
+    pub dimensions: [u64; 4],
+    pub dimension_count: usize,
+    pub kind: u32,
+    /// Relative to the data section.
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Drop)]
+pub struct Gguf<'a> {
+    pub bytes: &'a [u8],
+    pub alignment: u64,
+    pub entries: Vec<Entry<'a>>,
+    pub tensors: Vec<TensorInfo<'a>>,
+    pub data_start: usize,
+}
+
+pub fn parse_directory(bytes: &[u8], file_length: u64) -> Result<Gguf<'_>, Fault> {
+    let directory = bytes.get(..bytes.len().min(MAXIMUM_HEADER_BYTES)).ok_or(anywhere(Reason::Truncated))?;
+    let mut cursor = Cursor { rest: directory, position: 0 };
+    let magic = cursor.take(4, Reason::TruncatedHeader)?;
+    if !same(magic, b"GGUF") {
+        return Err(at(Reason::BadMagic, 0));
+    }
+    if cursor.u32(Reason::TruncatedHeader)? != SUPPORTED_VERSION {
+        return Err(at(Reason::UnsupportedVersion, 4));
+    }
+    let tensor_count = cursor.u64(Reason::TruncatedHeader)?;
+    let pair_count = cursor.u64(Reason::TruncatedHeader)?;
+    if tensor_count > MAXIMUM_TENSORS {
+        return Err(at(Reason::TooManyTensors, 8));
+    }
+    if pair_count > MAXIMUM_KEY_VALUE_PAIRS {
+        return Err(at(Reason::TooManyKeyValuePairs, 16));
+    }
+
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    if entries.try_reserve_exact(pair_count as usize).is_err() {
+        return Err(anywhere(Reason::AllocationFailed));
+    }
+    for _ in 0..pair_count {
+        let key_position = cursor.position;
+        let key = cursor.string(MAXIMUM_KEY_LENGTH, Reason::KeyTooLong)?;
+        if !valid_key(key) {
+            return Err(at(Reason::InvalidKey, key_position));
+        }
+        // At most 1024 keys of at most 256 bytes: the pairwise scan is bounded.
+        for entry in &entries {
+            if same(entry.key, key) {
+                return Err(at(Reason::DuplicateKey, key_position));
+            }
+        }
+        let kind = cursor.u32(Reason::Truncated)?;
+        let start = cursor.position;
+        let (element_kind, count) = read_value(&mut cursor, kind)?;
+        let value = bytes.get(start..cursor.position).ok_or(at(Reason::Truncated, start))?;
+        entries.push(Entry { key, kind, element_kind, count, start, value });
+    }
+
+    let mut alignment = DEFAULT_ALIGNMENT;
+    for entry in &entries {
+        if same(entry.key, b"general.alignment") {
+            if entry.kind != TYPE_UINT32 {
+                return Err(at(Reason::AlignmentWrongType, entry.start));
+            }
+            let value = little_u32(entry.value, entry.start)? as u64;
+            if value == 0 || (value & (value - 1)) != 0 || value % 8 != 0 {
+                return Err(at(Reason::InvalidAlignment, entry.start));
+            }
+            alignment = value;
+        }
+    }
+
+    let mut tensors: Vec<TensorInfo<'_>> = Vec::new();
+    if tensors.try_reserve_exact(tensor_count as usize).is_err() {
+        return Err(anywhere(Reason::AllocationFailed));
+    }
+    let mut running = 0u64; // the offset the next tensor must have
+    for _ in 0..tensor_count {
+        let name_position = cursor.position;
+        let name = cursor.string(MAXIMUM_TENSOR_NAME_LENGTH, Reason::TensorNameTooLong)?;
+        if !valid_tensor_name(name) {
+            return Err(at(Reason::InvalidTensorName, name_position));
+        }
+        // At most 4096 names of at most 63 bytes: the pairwise scan is bounded.
+        for tensor in &tensors {
+            if same(tensor.name, name) {
+                return Err(at(Reason::DuplicateTensorName, name_position));
+            }
+        }
+        let count_position = cursor.position;
+        let dimension_count = cursor.u32(Reason::Truncated)?;
+        if dimension_count == 0 || dimension_count > MAXIMUM_DIMENSIONS {
+            return Err(at(Reason::InvalidDimensionCount, count_position));
+        }
+        let mut dimensions = [1u64; 4];
+        let mut elements = 1u64;
+        for index in 0..dimension_count as usize {
+            let here = cursor.position;
+            let dimension = cursor.u64(Reason::Truncated)?;
+            if dimension == 0 || dimension > MAXIMUM_DIMENSION {
+                return Err(at(Reason::InvalidDimension, here));
+            }
+            let product = elements.checked_mul(dimension).ok_or(at(Reason::ElementCountOverflow, here))?;
+            if product > MAXIMUM_DIMENSION {
+                return Err(at(Reason::ElementCountOverflow, here));
+            }
+            elements = product;
+            dimensions[index] = dimension;
+        }
+        let kind_position = cursor.position;
+        let kind = cursor.u32(Reason::Truncated)?;
+        let (block_elements, block_bytes) = block_shape(kind).ok_or(at(Reason::UnsupportedTensorType, kind_position))?;
+        if block_elements == 0 || dimensions[0] % block_elements != 0 {
+            return Err(at(Reason::RowNotBlockMultiple, kind_position));
+        }
+        let blocks = elements / block_elements;
+        let size = blocks.checked_mul(block_bytes).ok_or(at(Reason::ByteSizeOverflow, kind_position))?;
+        let offset_position = cursor.position;
+        let offset = cursor.u64(Reason::Truncated)?;
+        if alignment == 0 || offset % alignment != 0 {
+            return Err(at(Reason::MisalignedTensorOffset, offset_position));
+        }
+        if offset != running {
+            return Err(at(Reason::NoncontiguousTensorOffset, offset_position));
+        }
+        let end = offset.checked_add(size).ok_or(at(Reason::TensorEndOverflow, offset_position))?;
+        running = align_up(end, alignment)?;
+        tensors.push(TensorInfo {
+            name,
+            dimensions,
+            dimension_count: dimension_count as usize,
+            kind,
+            offset,
+            size,
+        });
+    }
+
+    let data_start = align_up(cursor.position as u64, alignment)?;
+    if data_start > MAXIMUM_HEADER_BYTES as u64 { return Err(anywhere(Reason::DataSectionBeyondFile)); }
+    let length = file_length;
+    if data_start > length {
+        return Err(at(Reason::DataSectionBeyondFile, cursor.position));
+    }
+    let available = length - data_start;
+    for tensor in &tensors {
+        if tensor.offset > available || tensor.size > available - tensor.offset {
+            return Err(anywhere(Reason::TensorDataBeyondFile));
+        }
+    }
+    Ok(Gguf { bytes, alignment, entries, tensors, data_start: data_start as usize })
+}
+
+// ---------------------------------------------------------------------------
+// Typed metadata access.
+
+fn little_u16(value: &[u8], offset: usize) -> Result<u16, Fault> {
+    let (chunk, _) = value.split_first_chunk::<2>().ok_or(at(Reason::Truncated, offset))?;
+    Ok(u16::from_le_bytes(*chunk))
+}
+
+fn little_u32(value: &[u8], offset: usize) -> Result<u32, Fault> {
+    let (chunk, _) = value.split_first_chunk::<4>().ok_or(at(Reason::Truncated, offset))?;
+    Ok(u32::from_le_bytes(*chunk))
+}
+
+impl<'a> Gguf<'a> {
+    pub fn find(&self, key: &[u8]) -> Option<Entry<'a>> {
+        for entry in &self.entries {
+            if same(entry.key, key) {
+                return Some(*entry);
+            }
+        }
+        None
+    }
+
+    fn typed(&self, key: &[u8], kind: u32) -> Result<Option<Entry<'a>>, Fault> {
+        match self.find(key) {
+            None => Ok(None),
+            Some(entry) => {
+                if entry.kind != kind {
+                    return Err(at(Reason::MetadataWrongType, entry.start));
+                }
+                Ok(Some(entry))
+            }
+        }
+    }
+
+    pub fn scalar_u16(&self, key: &[u8]) -> Result<Option<u16>, Fault> {
+        match self.typed(key, TYPE_UINT16)? {
+            None => Ok(None),
+            Some(entry) => Ok(Some(little_u16(entry.value, entry.start)?)),
+        }
+    }
+
+    pub fn scalar_u32(&self, key: &[u8]) -> Result<Option<u32>, Fault> {
+        match self.typed(key, TYPE_UINT32)? {
+            None => Ok(None),
+            Some(entry) => Ok(Some(little_u32(entry.value, entry.start)?)),
+        }
+    }
+
+    /// The raw bits of a FLOAT32 value.
+    pub fn scalar_f32_bits(&self, key: &[u8]) -> Result<Option<u32>, Fault> {
+        match self.typed(key, TYPE_FLOAT32)? {
+            None => Ok(None),
+            Some(entry) => Ok(Some(little_u32(entry.value, entry.start)?)),
+        }
+    }
+
+    pub fn scalar_bool(&self, key: &[u8]) -> Result<Option<bool>, Fault> {
+        match self.typed(key, TYPE_BOOL)? {
+            None => Ok(None),
+            Some(entry) => {
+                let (&first, _) = entry.value.split_first().ok_or(at(Reason::Truncated, entry.start))?;
+                Ok(Some(first == 1))
+            }
+        }
+    }
+
+    pub fn scalar_string(&self, key: &[u8]) -> Result<Option<&'a [u8]>, Fault> {
+        match self.typed(key, TYPE_STRING)? {
+            None => Ok(None),
+            Some(entry) => Ok(Some(entry.value.get(8..).ok_or(at(Reason::Truncated, entry.start))?)),
+        }
+    }
+
+    pub fn string_array(&self, key: &[u8]) -> Result<Option<Strings<'a>>, Fault> {
+        match self.find(key) {
+            None => Ok(None),
+            Some(entry) => {
+                if entry.kind != TYPE_ARRAY || entry.element_kind != TYPE_STRING {
+                    return Err(at(Reason::MetadataWrongType, entry.start));
+                }
+                let rest = entry.value.get(12..).ok_or(at(Reason::Truncated, entry.start))?;
+                Ok(Some(Strings { rest, left: entry.count }))
+            }
+        }
+    }
+
+    pub fn int32_array(&self, key: &[u8]) -> Result<Option<Integers<'a>>, Fault> {
+        match self.find(key) {
+            None => Ok(None),
+            Some(entry) => {
+                if entry.kind != TYPE_ARRAY || entry.element_kind != TYPE_INT32 {
+                    return Err(at(Reason::MetadataWrongType, entry.start));
+                }
+                let bytes = entry.value.get(12..).ok_or(at(Reason::Truncated, entry.start))?;
+                Ok(Some(Integers { bytes, count: entry.count }))
+            }
+        }
+    }
+
+    fn offset_of(&self, key: &[u8]) -> Option<usize> {
+        match self.find(key) {
+            Some(entry) => Some(entry.start),
+            None => None,
+        }
+    }
+}
+
+/// The strings of an ARRAY of STRING, read in order. `parse` already checked that
+/// every one lies inside the file.
+#[derive(Clone, Copy)]
+pub struct Strings<'a> {
+    rest: &'a [u8],
+    left: u64,
+}
+
+impl<'a> Strings<'a> {
+    pub fn count(&self) -> u64 {
+        self.left
+    }
+
+    /// The bytes still to be read, length prefixes included.
+    pub fn byte_length(&self) -> usize {
+        self.rest.len()
+    }
+
+    pub fn next_string(&mut self) -> Option<&'a [u8]> {
+        if self.left == 0 {
+            return None;
+        }
+        let (length, tail) = self.rest.split_first_chunk::<8>()?;
+        let (text, after) = tail.split_at_checked(u64::from_le_bytes(*length) as usize)?;
+        self.rest = after;
+        self.left -= 1;
+        Some(text)
+    }
+}
+
+/// The values of an ARRAY of INT32.
+#[derive(Clone, Copy)]
+pub struct Integers<'a> {
+    bytes: &'a [u8],
+    count: u64,
+}
+
+impl<'a> Integers<'a> {
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn get(&self, index: usize) -> Option<i32> {
+        let start = index.checked_mul(4)?;
+        let (chunk, _) = self.bytes.get(start..)?.split_first_chunk::<4>()?;
+        Some(i32::from_le_bytes(*chunk))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model configuration (gguf_validator.extract_config).
+
+#[derive(Clone, Copy)]
+pub enum Architecture {
+    Llama,
+    Qwen2,
+    Qwen3,
+}
+
+#[derive(Clone, Copy)]
+pub struct ModelConfig {
+    pub architecture: Architecture,
+    pub layers: usize,
+    pub dim: usize,
+    pub hidden: usize,
+    /// From the file, so hostile: size buffers by min(requested steps, context).
+    pub context: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_size: usize,
+    pub query_dim: usize,
+    pub kv_dim: usize,
+    pub rms_epsilon: f32,
+    pub rope_base: f32,
+    pub vocab: usize,
+    pub bos: Option<u32>,
+    pub eos: Option<u32>,
+    pub add_bos: bool,
+    pub end_markers: [Option<u32>; 6],
+}
+
+// Metadata keys per architecture. The tokenizer keys are shared.
+#[derive(Clone, Copy)]
+struct Keys {
+    block_count: &'static [u8],
+    embedding_length: &'static [u8],
+    feed_forward_length: &'static [u8],
+    context_length: &'static [u8],
+    head_count: &'static [u8],
+    head_count_kv: &'static [u8],
+    key_length: &'static [u8],
+    value_length: &'static [u8],
+    rope_dimension_count: &'static [u8],
+    rms_epsilon: &'static [u8],
+    rope_freq_base: &'static [u8],
+    rope_scaling_factor: &'static [u8],
+    rope_scaling_type: &'static [u8],
+    pre_tokenizer: &'static [u8],
+}
+
+const LLAMA_KEYS: Keys = Keys {
+    block_count: b"llama.block_count",
+    embedding_length: b"llama.embedding_length",
+    feed_forward_length: b"llama.feed_forward_length",
+    context_length: b"llama.context_length",
+    head_count: b"llama.attention.head_count",
+    head_count_kv: b"llama.attention.head_count_kv",
+    key_length: b"llama.attention.key_length",
+    value_length: b"llama.attention.value_length",
+    rope_dimension_count: b"llama.rope.dimension_count",
+    rms_epsilon: b"llama.attention.layer_norm_rms_epsilon",
+    rope_freq_base: b"llama.rope.freq_base",
+    rope_scaling_factor: b"llama.rope.scaling.factor",
+    rope_scaling_type: b"llama.rope.scaling.type",
+    pre_tokenizer: b"llama-bpe",
+};
+
+const QWEN2_KEYS: Keys = Keys {
+    block_count: b"qwen2.block_count",
+    embedding_length: b"qwen2.embedding_length",
+    feed_forward_length: b"qwen2.feed_forward_length",
+    context_length: b"qwen2.context_length",
+    head_count: b"qwen2.attention.head_count",
+    head_count_kv: b"qwen2.attention.head_count_kv",
+    key_length: b"qwen2.attention.key_length",
+    value_length: b"qwen2.attention.value_length",
+    rope_dimension_count: b"qwen2.rope.dimension_count",
+    rms_epsilon: b"qwen2.attention.layer_norm_rms_epsilon",
+    rope_freq_base: b"qwen2.rope.freq_base",
+    rope_scaling_factor: b"qwen2.rope.scaling.factor",
+    rope_scaling_type: b"qwen2.rope.scaling.type",
+    pre_tokenizer: b"qwen2",
+};
+
+const QWEN3_KEYS: Keys = Keys {
+    block_count: b"qwen3.block_count",
+    embedding_length: b"qwen3.embedding_length",
+    feed_forward_length: b"qwen3.feed_forward_length",
+    context_length: b"qwen3.context_length",
+    head_count: b"qwen3.attention.head_count",
+    head_count_kv: b"qwen3.attention.head_count_kv",
+    key_length: b"qwen3.attention.key_length",
+    value_length: b"qwen3.attention.value_length",
+    rope_dimension_count: b"qwen3.rope.dimension_count",
+    rms_epsilon: b"qwen3.attention.layer_norm_rms_epsilon",
+    rope_freq_base: b"qwen3.rope.freq_base",
+    rope_scaling_factor: b"qwen3.rope.scaling.factor",
+    rope_scaling_type: b"qwen3.rope.scaling.type",
+    pre_tokenizer: b"qwen2",
+};
+
+fn required_u32(gguf: &Gguf<'_>, key: &[u8], minimum: u32) -> Result<usize, Fault> {
+    match gguf.scalar_u32(key)? {
+        None => Err(anywhere(Reason::MissingMetadata)),
+        Some(value) => {
+            if value < minimum || value > MAXIMUM_SIGNED_32 {
+                return Err(at(Reason::MetadataOutOfRange, gguf.offset_of(key).unwrap_or(0)));
+            }
+            Ok(value as usize)
+        }
+    }
+}
+
+// Finite and greater than zero, compared on the bits: 0x00000001..=0x7f7fffff.
+fn finite_positive_f32(gguf: &Gguf<'_>, key: &[u8], default: Option<u32>) -> Result<u32, Fault> {
+    match gguf.scalar_f32_bits(key)? {
+        None => default.ok_or(anywhere(Reason::MissingMetadata)),
+        Some(bits) => {
+            if bits == 0 || bits > LARGEST_FINITE_SINGLE {
+                return Err(at(Reason::NonFiniteOrNonpositiveFloat, gguf.offset_of(key).unwrap_or(0)));
+            }
+            Ok(bits)
+        }
+    }
+}
+
+fn check_head_size(gguf: &Gguf<'_>, key: &[u8], head_size: usize) -> Result<(), Fault> {
+    if let Some(value) = gguf.scalar_u32(key)? {
+        if value as usize != head_size {
+            return Err(at(Reason::HeadSizeMismatch, gguf.offset_of(key).unwrap_or(0)));
+        }
+    }
+    Ok(())
+}
+
+fn check_token_id(gguf: &Gguf<'_>, key: &[u8], token_count: u64) -> Result<(), Fault> {
+    if let Some(value) = gguf.scalar_u32(key)? {
+        if value as u64 >= token_count {
+            return Err(at(Reason::SpecialTokenOutOfRange, gguf.offset_of(key).unwrap_or(0)));
+        }
+    }
+    Ok(())
+}
+
+pub fn extract_config(gguf: &Gguf<'_>) -> Result<ModelConfig, Fault> {
+    let name = gguf.scalar_string(b"general.architecture")?.unwrap_or(b"");
+    let architecture = if same(name, b"llama") {
+        Architecture::Llama
+    } else if same(name, b"qwen2") {
+        Architecture::Qwen2
+    } else if same(name, b"qwen3") {
+        Architecture::Qwen3
+    } else {
+        return Err(anywhere(Reason::UnsupportedArchitecture));
+    };
+    let keys = match architecture {
+        Architecture::Llama => LLAMA_KEYS,
+        Architecture::Qwen2 => QWEN2_KEYS,
+        Architecture::Qwen3 => QWEN3_KEYS,
+    };
+    if let Some(parts) = gguf.scalar_u16(b"split.count")? {
+        if parts > 1 {
+            return Err(at(Reason::SplitFileUnsupported, gguf.offset_of(b"split.count").unwrap_or(0)));
+        }
+    }
+    let layers = required_u32(gguf, keys.block_count, 1)?;
+    // Each layer needs nine tensors, so a larger count cannot be satisfied by this file.
+    if layers > gguf.tensors.len() / 9 {
+        return Err(at(Reason::BlockCountExceedsTensors, gguf.offset_of(keys.block_count).unwrap_or(0)));
+    }
+    let dim = required_u32(gguf, keys.embedding_length, 1)?;
+    let hidden = required_u32(gguf, keys.feed_forward_length, 1)?;
+    let context = required_u32(gguf, keys.context_length, 1)?;
+    let heads = required_u32(gguf, keys.head_count, 0)?;
+    if heads == 0 {
+        return Err(at(Reason::ZeroHeads, gguf.offset_of(keys.head_count).unwrap_or(0)));
+    }
+    let kv_heads = match gguf.scalar_u32(keys.head_count_kv)? {
+        None => heads,
+        Some(value) => value as usize,
+    };
+    if kv_heads == 0 {
+        return Err(at(Reason::ZeroKvHeads, gguf.offset_of(keys.head_count_kv).unwrap_or(0)));
+    }
+    if dim % heads != 0 {
+        return Err(anywhere(Reason::DimNotDivisibleByHeads));
+    }
+    if heads % kv_heads != 0 {
+        return Err(anywhere(Reason::HeadsNotDivisibleByKvHeads));
+    }
+    let head_size = match architecture {
+        Architecture::Qwen3 => required_u32(gguf, keys.key_length, 2)?,
+        _ => dim / heads,
+    };
+    let query_dim = head_size.checked_mul(heads).ok_or(anywhere(Reason::MetadataOutOfRange))?;
+    if head_size % 2 != 0 {
+        return Err(anywhere(Reason::OddHeadSize));
+    }
+    check_head_size(gguf, keys.key_length, head_size)?;
+    check_head_size(gguf, keys.value_length, head_size)?;
+    check_head_size(gguf, keys.rope_dimension_count, head_size)?;
+    let kv_dim = head_size.checked_mul(kv_heads).ok_or(anywhere(Reason::MetadataOutOfRange))?;
+    let rms_epsilon = finite_positive_f32(gguf, keys.rms_epsilon, None)?;
+    let rope_base = finite_positive_f32(gguf, keys.rope_freq_base, Some(SINGLE_TEN_THOUSAND))?;
+    let rope_scale = finite_positive_f32(gguf, keys.rope_scaling_factor, Some(SINGLE_ONE))?;
+    // None of the five target files carries rope.scaling.*; Llama 3.2 scales through the
+    // rope_freqs tensor. The engine applies no other scaling, so it refuses any.
+    let scaling = gguf.scalar_string(keys.rope_scaling_type)?;
+    let scaling_is_none = match scaling {
+        None => true,
+        Some(text) => same(text, b"none"),
+    };
+    if rope_scale != SINGLE_ONE || !scaling_is_none {
+        return Err(anywhere(Reason::UnsupportedRopeScaling));
+    }
+
+    let tokens = gguf.string_array(b"tokenizer.ggml.tokens")?;
+    let kinds = gguf.int32_array(b"tokenizer.ggml.token_type")?;
+    let merges = gguf.string_array(b"tokenizer.ggml.merges")?;
+    let model = gguf.scalar_string(b"tokenizer.ggml.model")?;
+    let pre = gguf.scalar_string(b"tokenizer.ggml.pre")?;
+    let model_is_gpt2 = match model {
+        None => false,
+        Some(text) => same(text, b"gpt2"),
+    };
+    let token_count = match tokens {
+        Some(strings) => strings.count(),
+        None => return Err(anywhere(Reason::UnsupportedTokenizer)),
+    };
+    if merges.is_none() || !model_is_gpt2 {
+        return Err(anywhere(Reason::UnsupportedTokenizer));
+    }
+    let pre_matches = match pre {
+        None => false,
+        Some(text) => same(text, keys.pre_tokenizer),
+    };
+    if !pre_matches {
+        return Err(anywhere(Reason::UnsupportedPreTokenizer));
+    }
+    if token_count < 256 {
+        return Err(anywhere(Reason::VocabularyTooSmall));
+    }
+    if token_count > MAXIMUM_TOKENS {
+        return Err(anywhere(Reason::VocabularyTooLarge));
+    }
+    check_token_id(gguf, b"tokenizer.ggml.bos_token_id", token_count)?;
+    check_token_id(gguf, b"tokenizer.ggml.eos_token_id", token_count)?;
+    let kinds_match = match kinds {
+        None => false,
+        Some(integers) => integers.count() == token_count,
+    };
+    if !kinds_match {
+        return Err(anywhere(Reason::TokenTypeCountMismatch));
+    }
+    let bos = gguf.scalar_u32(b"tokenizer.ggml.bos_token_id")?;
+    let eos = gguf.scalar_u32(b"tokenizer.ggml.eos_token_id")?;
+    // llama-vocab.cpp: pre "llama-bpe" sets add_bos, "qwen2" leaves it false; the key overrides both.
+    let add_bos = match gguf.scalar_bool(b"tokenizer.ggml.add_bos_token")? {
+        Some(value) => value,
+        None => match architecture {
+            Architecture::Llama => true,
+            Architecture::Qwen2 => false,
+            Architecture::Qwen3 => false,
+        },
+    };
+    if add_bos && bos.is_none() {
+        return Err(anywhere(Reason::MissingMetadata));
+    }
+    let mut end_markers = [None; 6];
+    let qwen = match architecture { Architecture::Llama => false, _ => true };
+    if qwen {
+        let mut names = gguf.string_array(b"tokenizer.ggml.tokens")?.ok_or(anywhere(Reason::UnsupportedTokenizer))?;
+        for i in 0..token_count as usize {
+            let piece = names.next_string().ok_or(anywhere(Reason::Truncated))?;
+            if i > 0xffffffff { return Err(anywhere(Reason::VocabularyTooLarge)); }
+            let id = Some(i as u32);
+            if piece == b"</s>" { end_markers[0] = id; }
+            if piece == b"<|endoftext|>" { end_markers[1] = id; }
+            if piece == b"<|im_end|>" { end_markers[2] = id; }
+            if piece == b"<|fim_pad|>" { end_markers[3] = id; }
+            if piece == b"<|repo_name|>" { end_markers[4] = id; }
+            if piece == b"<|file_sep|>" { end_markers[5] = id; }
+        }
+    }
+    Ok(ModelConfig {
+        end_markers,
+        architecture,
+        layers,
+        dim,
+        hidden,
+        context,
+        heads,
+        kv_heads,
+        head_size,
+        query_dim,
+        kv_dim,
+        rms_epsilon: f32::from_bits(rms_epsilon),
+        rope_base: f32::from_bits(rope_base),
+        vocab: token_count as usize,
+        bos,
+        eos,
+        add_bos,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tensors (gguf_validator.validate_model).
+
+impl<'a> Gguf<'a> {
+    pub fn tensor(&self, name: &[u8]) -> Option<TensorInfo<'a>> {
+        for tensor in &self.tensors {
+            if same(tensor.name, name) {
+                return Some(*tensor);
+            }
+        }
+        None
+    }
+
+    pub fn tensor_bytes(&self, tensor: &TensorInfo<'_>) -> Option<&'a [u8]> {
+        let start = self.data_start.checked_add(tensor.offset as usize)?;
+        self.bytes.get(start..start.checked_add(tensor.size as usize)?)
+    }
+}
+
+/// IEEE 754 binary16 to binary32, with integer operations only. Exact for every input.
+pub fn half_to_single(half: u16) -> f32 {
+    let half = half as u32;
+    let sign = (half >> 15) << 31;
+    let exponent = (half >> 10) & 0x1f;
+    let mantissa = half & 0x3ff;
+    let bits = if exponent == 0x1f {
+        sign | 0x7f800000 | (mantissa << 13)
+    } else if exponent != 0 {
+        sign | ((exponent + 112) << 23) | (mantissa << 13)
+    } else if mantissa == 0 {
+        sign
+    } else {
+        // A subnormal half: shift the leading one up to bit 10 (1..=10 places).
+        let shift = mantissa.leading_zeros().saturating_sub(21).min(10);
+        sign | ((113 - shift) << 23) | (((mantissa << shift) & 0x3ff) << 13)
+    };
+    f32::from_bits(bits)
+}
+
+pub fn push_decimal(value: usize, output: &mut Vec<u8>) {
+    let mut digits = [0u8; 20];
+    let mut count = 0usize;
+    let mut rest = value;
+    while count < 20 {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 || count == 20 {
+            break;
+        }
+    }
+    for index in 0..count.min(20) {
+        output.push(digits[count.min(20) - 1 - index]);
+    }
+}
+
+// One expected tensor: present (and then exactly this shape, an engine type, F32 if a
+// vector, finite) or, if not required, absent.
+fn expect<'a>(
+    gguf: &Gguf<'a>,
+    name: &[u8],
+    shape: &[u64],
+    required: bool,
+) -> Result<Option<TensorInfo<'a>>, Fault> {
+    let tensor = match gguf.tensor(name) {
+        Some(tensor) => tensor,
+        None => {
+            if required {
+                return Err(anywhere(Reason::MissingTensor));
+            }
+            return Ok(None);
+        }
+    };
+    if shape.len() > 4 { return Err(anywhere(Reason::TensorShapeMismatch)); }
+    let mut matches = tensor.dimension_count == shape.len();
+    let mut index = 0usize;
+    while matches && index < shape.len() {
+        matches = tensor.dimensions[index] == shape[index];
+        index += 1;
+    }
+    if !matches {
+        return Err(anywhere(Reason::TensorShapeMismatch));
+    }
+    if tensor.kind != TENSOR_F32 && tensor.kind != TENSOR_Q4_0 && tensor.kind != TENSOR_Q8_0 && tensor.kind != TENSOR_Q6_K && tensor.kind != TENSOR_Q4_K && tensor.kind != TENSOR_Q5_K && tensor.kind != TENSOR_Q4_1 {
+        return Err(anywhere(Reason::TensorTypeNotSupportedByEngine));
+    }
+    if shape.len() == 1 && tensor.kind != TENSOR_F32 {
+        return Err(anywhere(Reason::VectorTensorMustBeF32));
+    }
+    // The streaming reader validates finite values at decode time.
+    Ok(Some(tensor))
+}
+
+/// Checks every tensor the model needs. Returns true when the output projection is
+/// tied to the token embedding (no `output.weight`).
+pub fn validate_shapes(gguf: &Gguf<'_>, config: &ModelConfig) -> Result<bool, Fault> {
+    let dim = config.dim as u64;
+    let hidden = config.hidden as u64;
+    let kv_dim = config.kv_dim as u64;
+    let vocab = config.vocab as u64;
+    expect(gguf, b"token_embd.weight", &[dim, vocab], true)?;
+    expect(gguf, b"output_norm.weight", &[dim], true)?;
+    let output = expect(gguf, b"output.weight", &[dim, vocab], false)?;
+
+    if let Architecture::Llama = config.architecture {
+        let _ = expect(gguf, b"rope_freqs.weight", &[(config.head_size / 2) as u64], false)?;
+    }
+    let mut name: Vec<u8> = Vec::new();
+    if name.try_reserve_exact(64).is_err() {
+        return Err(anywhere(Reason::AllocationFailed));
+    }
+    // The model's order: nine tensors per layer, then Qwen's three biases.
+    for layer in 0..config.layers {
+        expect_in_layer(gguf, layer, b"attn_norm.weight", &[dim], &mut name)?;
+        expect_in_layer(gguf, layer, b"attn_q.weight", &[dim, config.query_dim as u64], &mut name)?;
+        expect_in_layer(gguf, layer, b"attn_k.weight", &[dim, kv_dim], &mut name)?;
+        expect_in_layer(gguf, layer, b"attn_v.weight", &[dim, kv_dim], &mut name)?;
+        expect_in_layer(gguf, layer, b"attn_output.weight", &[config.query_dim as u64, dim], &mut name)?;
+        expect_in_layer(gguf, layer, b"ffn_norm.weight", &[dim], &mut name)?;
+        expect_in_layer(gguf, layer, b"ffn_gate.weight", &[dim, hidden], &mut name)?;
+        expect_in_layer(gguf, layer, b"ffn_up.weight", &[dim, hidden], &mut name)?;
+        expect_in_layer(gguf, layer, b"ffn_down.weight", &[hidden, dim], &mut name)?;
+        if let Architecture::Qwen3 = config.architecture {
+            expect_in_layer(gguf, layer, b"attn_q_norm.weight", &[config.head_size as u64], &mut name)?;
+            expect_in_layer(gguf, layer, b"attn_k_norm.weight", &[config.head_size as u64], &mut name)?;
+        }
+        if let Architecture::Qwen2 = config.architecture {
+            expect_in_layer(gguf, layer, b"attn_q.bias", &[dim], &mut name)?;
+            expect_in_layer(gguf, layer, b"attn_k.bias", &[kv_dim], &mut name)?;
+            expect_in_layer(gguf, layer, b"attn_v.bias", &[kv_dim], &mut name)?;
+        }
+    }
+    Ok(output.is_none())
+}
+
+// "blk.{layer}.{suffix}", which is required and must have `shape`.
+fn expect_in_layer(
+    gguf: &Gguf<'_>,
+    layer: usize,
+    suffix: &[u8],
+    shape: &[u64],
+    name: &mut Vec<u8>,
+) -> Result<(), Fault> {
+    name.clear();
+    name.extend_from_slice(b"blk.");
+    push_decimal(layer, name);
+    name.push(b'.');
+    name.extend_from_slice(suffix);
+    expect(gguf, name, shape, true)?;
+    Ok(())
+}
+
+impl Gguf<'_> {
+    pub fn boolean_at(&self, key: &[u8], index: usize, length: usize) -> Option<bool> {
+        let entry = self.find(key)?;
+        if entry.kind != TYPE_ARRAY || entry.element_kind != TYPE_BOOL || entry.count != length as u64 { return None; }
+        match *entry.value.get(index.checked_add(12)?)? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+pub fn end_token(config: &ModelConfig, id: u32) -> bool {
+    if config.eos == Some(id) { return true; }
+    match config.architecture {
+        Architecture::Llama => id == 128001 || id == 128008,
+        _ => {
+            for &marker in &config.end_markers {
+                if marker == Some(id) { return true; }
+            }
+            false
+        }
+    }
+}
+
+// The standalone checker has the complete buffer. The streaming loader performs
+// the same finite-value checks while it reads individual rows.
+pub fn validate_payloads(file: &Gguf<'_>) -> Result<(), Fault> {
+    for tensor in &file.tensors {
+        let (stride, scale) = match tensor.kind {
+            TENSOR_F32 => (4usize, 0usize),
+            TENSOR_Q4_0 => (18, 0),
+            TENSOR_Q4_1 => (20, 0),
+            TENSOR_Q4_K => (144, 0),
+            TENSOR_Q5_K => (176, 0),
+            TENSOR_Q6_K => (210, 208),
+            TENSOR_Q8_0 => (34, 0),
+            _ => return Err(anywhere(Reason::TensorTypeNotSupportedByEngine)),
+        };
+        let mut remaining = file.tensor_bytes(tensor).ok_or(anywhere(Reason::TensorDataBeyondFile))?;
+        let mut offset = file.data_start.checked_add(tensor.offset as usize).ok_or(anywhere(Reason::TensorDataBeyondFile))?;
+        while !remaining.is_empty() {
+            let (block, tail) = remaining.split_at_checked(stride).ok_or(anywhere(Reason::TensorDataBeyondFile))?;
+            if tensor.kind == TENSOR_F32 {
+                let bits = little_u32(block,offset)?;
+                if bits & 0x7f800000 == 0x7f800000 { return Err(at(Reason::NonFiniteWeight,offset)); }
+                if tensor.name == b"rope_freqs.weight" && f32::from_bits(bits) <= 0.0 {
+                    return Err(at(Reason::NonFiniteOrNonpositiveFloat,offset));
+                }
+            } else {
+                let value = block.get(scale..).ok_or(anywhere(Reason::TensorDataBeyondFile))?;
+                if little_u16(value,offset)? & 0x7c00 == 0x7c00 {
+                    return Err(at(Reason::NonFiniteBlockScale,offset.saturating_add(scale)));
+                }
+                if tensor.kind == TENSOR_Q4_1 || tensor.kind == TENSOR_Q4_K || tensor.kind == TENSOR_Q5_K {
+                    let minimum = block.get(2..).ok_or(anywhere(Reason::TensorDataBeyondFile))?;
+                    if little_u16(minimum,offset)? & 0x7c00 == 0x7c00 {
+                        return Err(at(Reason::NonFiniteBlockScale,offset.saturating_add(2)));
+                    }
+                }
+            }
+            offset = offset.checked_add(stride).ok_or(anywhere(Reason::TensorDataBeyondFile))?;
+            remaining = tail;
+        }
+    }
+    Ok(())
+}
+
+pub fn name(layer: usize, suffix: &[u8]) -> Vec<u8> {
+    let mut text = Vec::new();
+    text.extend_from_slice(b"blk.");
+    push_decimal(layer, &mut text);
+    text.push(b'.');
+    text.extend_from_slice(suffix);
+    text
+}
+
+pub fn shape(file: &Gguf<'_>, label: &[u8], kind: u32, dims: &[usize]) -> Option<()> {
+    let tensor = file.tensor(label)?;
+    if tensor.kind != kind || tensor.dimension_count != dims.len() { return None; }
+    for i in 0..dims.len() {
+        if *tensor.dimensions.get(i)? != dims[i] as u64 { return None; }
+    }
+    Some(())
+}
+
+pub fn integer(file: &Gguf<'_>, key: &[u8]) -> Option<usize> {
+    Some(file.scalar_u32(key).ok()?? as usize)
+}
+
+pub fn positive(file: &Gguf<'_>, key: &[u8]) -> Option<f32> {
+    let value = f32::from_bits(file.scalar_f32_bits(key).ok()??);
+    if !value.is_finite() || value <= 0.0 { return None; }
+    Some(value)
+}
+
+// The checker and both text engines enter through this descriptor validation.
+pub fn gemma_layout(file: &Gguf<'_>) -> Option<(usize,usize,usize)>
+{
+    if file.scalar_string(b"general.architecture").ok()?? != b"gemma4" ||
+       file.scalar_string(b"tokenizer.ggml.model").ok()?? != b"gemma4" ||
+       integer(file,b"tokenizer.ggml.bos_token_id")? != 2 || integer(file,b"tokenizer.ggml.eos_token_id")? != 1 ||
+       integer(file,b"gemma4.attention.head_count")? != 16 ||
+       integer(file,b"gemma4.attention.key_length")? != 512 ||
+       integer(file,b"gemma4.attention.value_length")? != 512 ||
+       integer(file,b"gemma4.attention.key_length_swa")? != 256 ||
+       integer(file,b"gemma4.attention.value_length_swa")? != 256 ||
+       integer(file,b"gemma4.attention.shared_kv_layers")? != 0 ||
+       integer(file,b"gemma4.embedding_length_per_layer_input")? != 0 ||
+       file.tensor(b"output.weight").is_some() { return None; }
+    let dim = integer(file,b"gemma4.embedding_length")?;
+    let hidden = integer(file,b"gemma4.feed_forward_length")?;
+    let count = integer(file,b"gemma4.block_count")?;
+    if count == 30 {
+        if dim != 2816 || hidden != 2112 || integer(file,b"gemma4.expert_count")? != 128 ||
+           integer(file,b"gemma4.expert_used_count")? != 8 || integer(file,b"gemma4.expert_feed_forward_length")? != 704 { return None; }
+    } else if count != 48 || dim != 3840 || hidden != 15360 { return None; }
+    shape(file,b"output_norm.weight",TENSOR_F32,&[dim])?;
+    shape(file,b"token_embd.weight",TENSOR_Q6_K,&[dim,262144])?;
+    shape(file,b"rope_freqs.weight",TENSOR_F32,&[256])?;
+    if integer(file,b"gemma4.attention.sliding_window")? == 0 ||
+       integer(file,b"gemma4.context_length")? == 0 { return None; }
+    positive(file,b"gemma4.attention.layer_norm_rms_epsilon")?;
+    positive(file,b"gemma4.final_logit_softcapping")?;
+    positive(file,b"gemma4.rope.freq_base_swa")?;
+    positive(file,b"gemma4.rope.freq_base")?;
+    let routed = count == 30;
+    for i in 0..count {
+        let local = file.boolean_at(b"gemma4.attention.sliding_window_pattern", i, count)?;
+        let sizes = file.int32_array(b"gemma4.attention.head_count_kv").ok()??;
+        if sizes.count() != count as u64 { return None; }
+        let size = if local { 256usize } else { 512usize };
+        let kv_heads = if local { 8usize } else if routed { 2usize } else { 1usize };
+        if sizes.get(i)? != kv_heads as i32 { return None; }
+        let kv = size.checked_mul(kv_heads)?;
+        let query = size.checked_mul(16)?;
+        if routed { shape(file, &name(i,b"ffn_gate_inp.weight"), TENSOR_F32, &[dim,128])?; }
+        if routed { shape(file, &name(i,b"ffn_gate_inp.scale"), TENSOR_F32, &[dim])?; }
+        if routed { shape(file, &name(i,b"pre_ffw_norm_2.weight"), TENSOR_F32, &[dim])?; }
+        if routed { shape(file, &name(i,b"post_ffw_norm_1.weight"), TENSOR_F32, &[dim])?; }
+        if routed { shape(file, &name(i,b"post_ffw_norm_2.weight"), TENSOR_F32, &[dim])?; }
+        if routed { shape(file, &name(i,b"ffn_gate_up_exps.weight"), TENSOR_Q4_0, &[dim,1408,128])?; }
+        if routed { shape(file, &name(i,b"ffn_down_exps.weight"), TENSOR_Q4_0, &[704,dim,128])?; }
+        if routed { shape(file, &name(i,b"ffn_down_exps.scale"), TENSOR_F32, &[128])?; }
+        shape(file, &name(i,b"attn_norm.weight"), TENSOR_F32, &[dim])?;
+        shape(file, &name(i,b"attn_q.weight"), TENSOR_Q4_0, &[dim,query])?;
+        shape(file, &name(i,b"attn_k.weight"), TENSOR_Q4_0, &[dim,kv])?;
+        if local { shape(file, &name(i,b"attn_v.weight"), TENSOR_Q4_0, &[dim,kv])?; }
+        shape(file, &name(i,b"attn_q_norm.weight"), TENSOR_F32, &[size])?;
+        shape(file, &name(i,b"attn_k_norm.weight"), TENSOR_F32, &[size])?;
+        shape(file, &name(i,b"attn_output.weight"), TENSOR_Q4_0, &[query,dim])?;
+        shape(file, &name(i,b"post_attention_norm.weight"), TENSOR_F32, &[dim])?;
+        shape(file, &name(i,b"ffn_norm.weight"), TENSOR_F32, &[dim])?;
+        shape(file, &name(i,b"ffn_gate.weight"), TENSOR_Q4_0, &[dim,hidden])?;
+        shape(file, &name(i,b"ffn_up.weight"), TENSOR_Q4_0, &[dim,hidden])?;
+        shape(file, &name(i,b"ffn_down.weight"), TENSOR_Q4_0, &[hidden,dim])?;
+        shape(file, &name(i,b"post_ffw_norm.weight"), TENSOR_F32, &[dim])?;
+        shape(file, &name(i,b"layer_output_scale.weight"), TENSOR_F32, &[1])?;
+    }
+    Some((dim,hidden,count))
+}

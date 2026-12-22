@@ -1,7 +1,9 @@
-use crate::{Arc, AtomicU32, Ordering, Inputs, Matrix, Worker, Weights, RUN, empty, scatter, scatter_add, superblocks, single, silu_quantize_k_block};
+use crate::{Arc, AtomicU32, Ordering, Inputs, accumulate, Matrix, Worker, Weights, RUN, empty, scatter, scatter_add, records, superblocks, single, silu_quantize_k_block, silu_rows};
+use records::{Columns, Need};
+use superblocks::Panel;
 
 // Output partitions are independent multiples of the 16-row weight tile.
-// Window tasks use AtomicU32 dynamic work-stealing across 32-row blocks (projections)
+// Window and single-row tasks use AtomicU32 dynamic work-stealing across blocks of rows (projections)
 // and split-window 256-row superblocks (fused FFN) to eliminate straggler barriers.
 #[derive(Clone,Copy)]
 pub struct Group<'a> {
@@ -11,6 +13,31 @@ pub struct Group<'a> {
     pub count:usize,
     pub positions:usize,
     pub fuse_ffn:bool,
+}
+
+// The inputs of a window's chunks: panels for K5, columns for matrices of records.
+fn window_product(out:&mut [f32],panels:&[Panel],columns:&[Columns],widths:&[usize],weights:&Weights,
+                  row_start:usize,row_count:usize,first:&mut Vec<u32>)->Option<()> {
+    if records::holds(weights) { return records::product_window(out,columns,weights,row_start,row_count); }
+    superblocks::product_window(out,panels,widths,weights,row_start,row_count,first)
+}
+
+// The same for up to 28 positions. `start` counts outputs.
+fn panel_product(out:&mut [f32],panel:&Option<Panel>,columns:&Option<Columns>,weights:&Weights,
+                 start:usize,positions:usize,first:&mut Vec<u32>)->Option<()> {
+    if records::holds(weights) { return records::product(out,columns.as_ref()?,weights,start.checked_div(positions)?,false); }
+    superblocks::product(out,panel.as_ref()?,weights,start,positions,first,false)
+}
+
+// The same for one position. `start` counts rows.
+fn single_product(out:&mut [f32],panel:&Option<single::SinglePanel>,columns:&Option<Columns>,weights:&Weights,
+                  start:usize,first:&mut Vec<u32>)->Option<()> {
+    if records::holds(weights) { return records::product(out,columns.as_ref()?,weights,start,false); }
+    single::mixed_rows_packed(out,panel.as_ref()?,weights,start,first)
+}
+
+fn chunk_of<T>(all:&[T],start:usize,end:usize)->Option<&[T]> {
+    if all.is_empty() { Some(all) } else { all.get(start..end) }
 }
 
 impl Group<'_> {
@@ -47,7 +74,10 @@ impl Group<'_> {
                 total_tiles=total_tiles.saturating_add(self.heights[i]/16);
             }
         }
-        if total_tiles >= self.count.saturating_mul(12) { 32 } else { 16 }
+        // One row reads the weights straight from memory, and longer runs of them read faster.
+        if self.positions==1 {
+            if total_tiles >= self.count.saturating_mul(64) { 64 } else { 32 }
+        } else if total_tiles >= self.count.saturating_mul(12) { 32 } else { 16 }
     }
 
     fn window_block_counts(&self,blk:usize)->Option<([usize;3],usize)> {
@@ -93,7 +123,7 @@ impl Group<'_> {
 
     pub fn run(&self,task:&Inputs,shard:&mut Vec<f32>,first:&mut Vec<u32>,done:&mut Vec<usize>)->Option<()> {
         match task {
-            Inputs::Window(main_panels,six_panels,widths,cursor)=>{
+            Inputs::Window(panels,columns,widths,cursor)=>{
                 let blk=self.window_block_rows();
                 let (counts,total_blocks)=self.window_block_counts(blk)?;
                 shard.clear();
@@ -103,18 +133,17 @@ impl Group<'_> {
                     if bid >= total_blocks { break; }
                     let (mat,row_start,row_count)=self.decode_window_block(bid,blk,&counts)?;
                     let Some(weights)=*self.weights.get(mat)? else { return None; };
-                    let panels=if weights.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
                     let need=self.positions.checked_mul(row_count)?;
                     let out_start=shard.len();
                     let out_end=out_start.checked_add(need)?;
                     shard.try_resize(out_end,0.0).ok()?;
                     let out=shard.get_mut(out_start..out_end)?;
-                    superblocks::product_window(out,panels,widths,weights,row_start,row_count,first)?;
+                    window_product(out,panels,columns,widths,weights,row_start,row_count,first)?;
                     done.push(bid);
                 }
                 Some(())
             }
-            Inputs::Panel(main_panel,six_panel)=>{
+            Inputs::Panel(panel,columns)=>{
                 let mut total=0usize;
                 for i in 0..3usize {total=total.checked_add(self.bounds(i)?.1)?;}
                 shard.try_resize(total,0.0).ok()?;
@@ -123,23 +152,33 @@ impl Group<'_> {
                     let Some(weights)=self.weights[i] else {continue;};
                     let (start,length)=self.bounds(i)?;
                     let (out,tail)=rest.split_at_mut_checked(length)?;
-                    let panel=if weights.kind==14 { six_panel.as_ref()? } else { main_panel.as_ref()? };
-                    superblocks::product(out,panel,weights,start,self.positions,first,false)?;
+                    panel_product(out,panel,columns,weights,start,self.positions,first)?;
                     rest=tail;
                 }
                 Some(())
             }
-            Inputs::SingleGroup(single_panel)=>{
-                let mut total=0usize;
-                for i in 0..3usize {total=total.checked_add(self.bounds(i)?.1)?;}
-                shard.try_resize(total,0.0).ok()?;
-                let mut rest=shard.as_mut_slice();
-                for i in 0..3usize {
-                    let Some(weights)=self.weights[i] else {continue;};
-                    let (start,length)=self.bounds(i)?;
-                    let (out,tail)=rest.split_at_mut_checked(length)?;
-                    single::mixed_rows_packed(out,single_panel,weights,start,first)?;
-                    rest=tail;
+            Inputs::SingleGroup(panel,columns,cursor)=>{
+                let blk=self.window_block_rows();
+                let (counts,total_blocks)=self.window_block_counts(blk)?;
+                shard.clear();
+                done.clear();
+                loop {
+                    let bid=cursor.fetch_add(1,Ordering::Relaxed) as usize;
+                    if bid >= total_blocks { break; }
+                    let (mat,row_start,row_count)=self.decode_window_block(bid,blk,&counts)?;
+                    let out_start=shard.len();
+                    let out_end=out_start.checked_add(row_count)?;
+                    if self.fuse_ffn {
+                        shard.try_resize(out_end.checked_add(row_count)?,0.0).ok()?;
+                        let (out,up)=shard.get_mut(out_start..)?.split_at_mut_checked(row_count)?;
+                        self.gate_rows(panel,columns,row_start,out,up,first)?;
+                        shard.truncate(out_end);
+                    } else {
+                        let Some(weights)=*self.weights.get(mat)? else { return None; };
+                        shard.try_resize(out_end,0.0).ok()?;
+                        single_product(shard.get_mut(out_start..out_end)?,panel,columns,weights,row_start,first)?;
+                    }
+                    done.push(bid);
                 }
                 Some(())
             }
@@ -147,8 +186,45 @@ impl Group<'_> {
         }
     }
 
+    // One input row times a block of rows of the gate and of the other factor, then SiLU.
+    fn gate_rows(&self,panel:&Option<single::SinglePanel>,columns:&Option<Columns>,row_start:usize,
+                 out:&mut [f32],up:&mut [f32],first:&mut Vec<u32>)->Option<()> {
+        let Some(w_gate)=self.weights[0] else { return None; };
+        let Some(w_up)=self.weights[1] else { return None; };
+        single_product(out,panel,columns,w_gate,row_start,first)?;
+        single_product(up,panel,columns,w_up,row_start,first)?;
+        silu_rows(out,up)
+    }
+
+    // The leader's share of a single row's blocks, written where they belong.
+    fn run_single_direct(&self,task:&Inputs,scratch:&mut Vec<f32>,first:&mut Vec<u32>,dest:&mut [&mut [f32];3],add:bool)->Option<()> {
+        let Inputs::SingleGroup(panel,columns,cursor)=task else { return None; };
+        let blk=self.window_block_rows();
+        let (counts,total_blocks)=self.window_block_counts(blk)?;
+        scratch.try_resize(blk,0.0).ok()?;
+        loop {
+            let bid=cursor.fetch_add(1,Ordering::Relaxed) as usize;
+            if bid >= total_blocks { break; }
+            let (mat,row_start,row_count)=self.decode_window_block(bid,blk,&counts)?;
+            let other=scratch.get_mut(..row_count)?;
+            let out=dest.get_mut(mat)?.get_mut(row_start..row_start.checked_add(row_count)?)?;
+            if self.fuse_ffn {
+                self.gate_rows(panel,columns,row_start,out,other,first)?;
+                continue;
+            }
+            let Some(weights)=*self.weights.get(mat)? else { return None; };
+            if add {
+                single_product(other,panel,columns,weights,row_start,first)?;
+                accumulate(out,other,1.0)?;
+            } else {
+                single_product(out,panel,columns,weights,row_start,first)?;
+            }
+        }
+        Some(())
+    }
+
     fn run_window_direct(&self,task:&Inputs,scratch:&mut Vec<f32>,first:&mut Vec<u32>,dest:&mut [&mut [f32];3],add:bool)->Option<()> {
-        let Inputs::Window(main_panels,six_panels,widths,cursor)=task else { return None; };
+        let Inputs::Window(panels,columns,widths,cursor)=task else { return None; };
         let blk=self.window_block_rows();
         let (counts,total_blocks)=self.window_block_counts(blk)?;
         let max_len=self.positions.checked_mul(blk)?;
@@ -158,10 +234,9 @@ impl Group<'_> {
             if bid >= total_blocks { break; }
             let (mat,row_start,row_count)=self.decode_window_block(bid,blk,&counts)?;
             let Some(weights)=*self.weights.get(mat)? else { return None; };
-            let panels=if weights.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
             let need=self.positions.checked_mul(row_count)?;
             let out=scratch.get_mut(..need)?;
-            superblocks::product_window(out,panels,widths,weights,row_start,row_count,first)?;
+            window_product(out,panels,columns,widths,weights,row_start,row_count,first)?;
             let start=row_start.checked_mul(self.positions)?;
             if add {
                 scatter_add(dest.get_mut(mat)?,out,start,self.positions)?;
@@ -196,12 +271,13 @@ impl Group<'_> {
     // Dynamic work-stealing Fused Gate+Up -> SiLU*mul -> Q8_K quantization for Window tasks.
     pub fn run_ffn_fused(&self,task:&Inputs,shard:&mut Vec<f32>,first:&mut Vec<u32>,encoded:&mut Matrix,done:&mut Vec<usize>)->Option<()> {
         if self.count==0 { return None; }
+        if let Inputs::SingleGroup(_,_,_)=task { return self.run(task,shard,first,done); }
         let Some(w_gate)=self.weights[0] else {return None;};
         let Some(w_up)=self.weights[1] else {return None;};
         let total_sb=(*self.heights.get(0)?).checked_div(256)?;
         let positions=self.positions;
 
-        if let Inputs::Window(main_panels,six_panels,widths,cursor)=task {
+        if let Inputs::Window(panels,columns,widths,cursor)=task {
             let splits=Self::ffn_window_splits(widths);
             let total_tasks=total_sb.checked_mul(splits)?;
             encoded.codes.clear();
@@ -209,8 +285,6 @@ impl Group<'_> {
             done.clear();
             let sb_floats=positions.checked_mul(256)?;
             shard.try_resize(sb_floats.checked_mul(2)?,0.0).ok()?;
-            let gp_all=if w_gate.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
-            let up_all=if w_up.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
             loop {
                 let tid=cursor.fetch_add(1,Ordering::Relaxed) as usize;
                 if tid >= total_tasks { break; }
@@ -227,10 +301,10 @@ impl Group<'_> {
                 let gate_buf=gate_all.get_mut(..sub_floats)?;
                 let up_buf=up_all_buf.get_mut(..sub_floats)?;
                 let w_sub=widths.get(c0..c1)?;
-                let gp_sub=gp_all.get(c0..c1)?;
-                let up_sub=up_all.get(c0..c1)?;
-                superblocks::product_window(gate_buf,gp_sub,w_sub,w_gate,row_start,256,first)?;
-                superblocks::product_window(up_buf,up_sub,w_sub,w_up,row_start,256,first)?;
+                let some_panels=chunk_of(panels,c0,c1)?;
+                let some_columns=chunk_of(columns,c0,c1)?;
+                window_product(gate_buf,some_panels,some_columns,w_sub,w_gate,row_start,256,first)?;
+                window_product(up_buf,some_panels,some_columns,w_sub,w_up,row_start,256,first)?;
 
                 let c_base=encoded.codes.len();
                 let s_base=encoded.scales.len();
@@ -263,12 +337,10 @@ impl Group<'_> {
         for sb in 0..sb_count {
             let row_start=sb_start.checked_add(sb)?.checked_mul(256)?;
             match task {
-                Inputs::Panel(main_panel,six_panel)=>{
+                Inputs::Panel(panel,columns)=>{
                     let start_off=row_start.checked_mul(positions)?;
-                    let gp=if w_gate.kind==14 { six_panel.as_ref()? } else { main_panel.as_ref()? };
-                    superblocks::product(gate_buf,gp,w_gate,start_off,positions,first,false)?;
-                    let up=if w_up.kind==14 { six_panel.as_ref()? } else { main_panel.as_ref()? };
-                    superblocks::product(up_buf,up,w_up,start_off,positions,first,false)?;
+                    panel_product(gate_buf,panel,columns,w_gate,start_off,positions,first)?;
+                    panel_product(up_buf,panel,columns,w_up,start_off,positions,first)?;
                 }
                 _=>return None,
             }
@@ -290,7 +362,7 @@ impl Group<'_> {
     fn run_ffn_fused_window_direct(
         &self,task:&Inputs,shard:&mut Vec<f32>,first:&mut Vec<u32>,result:&mut Matrix,total_sb:usize,
     )->Option<()> {
-        let Inputs::Window(main_panels,six_panels,widths,cursor)=task else { return None; };
+        let Inputs::Window(panels,columns,widths,cursor)=task else { return None; };
         let Some(w_gate)=self.weights[0] else {return None;};
         let Some(w_up)=self.weights[1] else {return None;};
         let splits=Self::ffn_window_splits(widths);
@@ -299,8 +371,6 @@ impl Group<'_> {
         let total_scales=total_sb.checked_mul(8)?;
         let sb_floats=self.positions.checked_mul(256)?;
         shard.try_resize(sb_floats.checked_mul(2)?,0.0).ok()?;
-        let gp_all=if w_gate.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
-        let up_all=if w_up.kind==14 { six_panels.as_slice() } else { main_panels.as_slice() };
         loop {
             let tid=cursor.fetch_add(1,Ordering::Relaxed) as usize;
             if tid >= total_tasks { break; }
@@ -314,10 +384,10 @@ impl Group<'_> {
             let gate_buf=gate_all.get_mut(..sub_floats)?;
             let up_buf=up_all_buf.get_mut(..sub_floats)?;
             let w_sub=widths.get(c0..c1)?;
-            let gp_sub=gp_all.get(c0..c1)?;
-            let up_sub=up_all.get(c0..c1)?;
-            superblocks::product_window(gate_buf,gp_sub,w_sub,w_gate,row_start,256,first)?;
-            superblocks::product_window(up_buf,up_sub,w_sub,w_up,row_start,256,first)?;
+            let some_panels=chunk_of(panels,c0,c1)?;
+            let some_columns=chunk_of(columns,c0,c1)?;
+            window_product(gate_buf,some_panels,some_columns,w_sub,w_gate,row_start,256,first)?;
+            window_product(up_buf,some_panels,some_columns,w_sub,w_up,row_start,256,first)?;
             let sb_c_off=sb.checked_mul(256)?;
             let sb_s_off=sb.checked_mul(8)?;
             for lp in 0..p_cnt {
@@ -413,7 +483,7 @@ impl Group<'_> {
     }
 }
 
-fn window_widths(positions:usize)->Option<Vec<usize>> {
+fn window_widths(positions:usize,any_tail:bool)->Option<Vec<usize>> {
     if positions<=28 || positions>512 { return None; }
     let full=positions/28;
     let rem=positions%28;
@@ -421,76 +491,99 @@ fn window_widths(positions:usize)->Option<Vec<usize>> {
     widths.try_reserve_exact(full.checked_add(1)?).ok()?;
     for _ in 0..full { widths.push(28); }
     if rem>0 {
-        if rem!=5 && rem!=8 && rem!=16 { return None; }
+        if !any_tail && rem!=5 && rem!=8 && rem!=16 { return None; }
         widths.push(rem);
     }
     Some(widths)
 }
 
-fn pack_input_task(workers:&[Worker<'_>],input:&mut Matrix,positions:usize,need_main:bool,need_six:bool)->Option<Arc<Inputs>> {
+// Packs chunks `start..end` of a window. A list that no matrix needs stays empty.
+pub fn pack_chunks(input:&Matrix,widths:&[usize],groups:usize,start:usize,end:usize,need:Need,
+                   panels:&mut Vec<Panel>,columns:&mut Vec<Columns>)->Option<()> {
+    panels.clear();
+    columns.clear();
+    let mut position=0usize;
+    for c in 0..end {
+        let width=*widths.get(c)?;
+        let from=position.checked_mul(groups)?;
+        position=position.checked_add(width)?;
+        if c<start { continue; }
+        let to=position.checked_mul(groups)?;
+        let codes=input.codes.get(from.checked_mul(32)?..to.checked_mul(32)?)?;
+        let scales=input.scales.get(from..to)?;
+        if need.panel { panels.push(superblocks::pack(codes,scales,width)?); }
+        if need.four || need.six { columns.push(records::pack(codes,scales,width,need)?); }
+    }
+    Some(())
+}
+
+fn pack_input_task(workers:&[Worker<'_>],input:&mut Matrix,positions:usize,need:Need)->Option<Arc<Inputs>> {
+    let columns=need.four || need.six;
     if positions==1 {
-        return Some(Arc::new(Inputs::SingleGroup(single::pack_single(input,need_main,need_six)?)));
+        return Some(Arc::new(Inputs::SingleGroup(
+            if need.panel { Some(single::pack_single(input)?) } else { None },
+            if columns { Some(records::pack(&input.codes,&input.scales,1,need)?) } else { None },AtomicU32::new(0))));
     }
-    if positions>28 {
-        let widths=window_widths(positions)?;
-        if workers.is_empty() || widths.len()<2 {
-            let (main_panels,six_panels)=superblocks::pack_window(input,&widths,need_main,need_six)?;
-            return Some(Arc::new(Inputs::Window(main_panels,six_panels,widths,AtomicU32::new(0))));
-        }
-        let groups=input.scales.len().checked_div(positions)?;
-        if groups==0 || groups%8!=0 || groups.checked_mul(positions)?!=input.scales.len() || input.codes.len()!=input.scales.len().checked_mul(32)? {
-            return None;
-        }
-        let chunks=widths.len();
-        let threads=workers.len().checked_add(1)?;
-        let pack_task=Arc::new(Inputs::PackWindow(std::mem::replace(input,empty()),widths,groups,need_main,need_six));
-        for i in 0..workers.len() {
-            let start_c=chunks.checked_mul(i)?.checked_div(threads)?;
-            let end_c=chunks.checked_mul(i.checked_add(1)?)?.checked_div(threads)?;
-            let worker=&workers[i];
-            worker.wait();
-            {
-                let mut job=worker.job.lock();
-                job.start=start_c;
-                job.batch=end_c;
-                job.task=Some(pack_task.clone());
-            }
-            worker.trigger(RUN);
-        }
-        let leader_start=chunks.checked_mul(workers.len())?.checked_div(threads)?;
-        let mut leader_main=Vec::new();
-        let mut leader_six=Vec::new();
+    if positions<=28 {
+        return Some(Arc::new(Inputs::Panel(
+            if need.panel { Some(superblocks::pack(&input.codes,&input.scales,positions)?) } else { None },
+            if columns { Some(records::pack(&input.codes,&input.scales,positions,need)?) } else { None })));
+    }
+    let widths=window_widths(positions,!need.panel)?;
+    let groups=input.scales.len().checked_div(positions)?;
+    if groups==0 || groups%8!=0 || groups.checked_mul(positions)?!=input.scales.len() || input.codes.len()!=input.scales.len().checked_mul(32)? {
+        return None;
+    }
+    let chunks=widths.len();
+    if workers.is_empty() || chunks<2 {
+        let mut all_panels=Vec::new();
+        let mut all_columns=Vec::new();
+        pack_chunks(input,&widths,groups,0,chunks,need,&mut all_panels,&mut all_columns)?;
+        return Some(Arc::new(Inputs::Window(all_panels,all_columns,widths,AtomicU32::new(0))));
+    }
+    let threads=workers.len().checked_add(1)?;
+    let pack_task=Arc::new(Inputs::PackWindow(std::mem::replace(input,empty()),widths,groups,need));
+    for i in 0..workers.len() {
+        let start_c=chunks.checked_mul(i)?.checked_div(threads)?;
+        let end_c=chunks.checked_mul(i.checked_add(1)?)?.checked_div(threads)?;
+        let worker=&workers[i];
+        worker.wait();
         {
-            let Inputs::PackWindow(shared_in,shared_w,_,_,_)=pack_task.as_ref() else { return None; };
-            superblocks::pack_window_range(shared_in,shared_w,groups,leader_start,chunks,need_main,need_six,&mut leader_main,&mut leader_six)?;
-        }
-        let mut all_main=Vec::new();
-        let mut all_six=Vec::new();
-        if need_main { all_main.try_reserve_exact(chunks).ok()?; }
-        if need_six { all_six.try_reserve_exact(chunks).ok()?; }
-        for i in 0..workers.len() {
-            let worker=&workers[i];
-            worker.wait();
             let mut job=worker.job.lock();
-            if !job.success { return None; }
-            all_main.append(&mut job.packed_main);
-            all_six.append(&mut job.packed_six);
+            job.start=start_c;
+            job.batch=end_c;
+            job.task=Some(pack_task.clone());
         }
-        all_main.append(&mut leader_main);
-        all_six.append(&mut leader_six);
-        let Inputs::PackWindow(restored_in,restored_w,_,_,_)=Arc::into_inner(pack_task)? else { return None; };
-        *input=restored_in;
-        return Some(Arc::new(Inputs::Window(all_main,all_six,restored_w,AtomicU32::new(0))));
+        worker.trigger(RUN);
     }
-    let (p_main,p_six)=superblocks::pack_pair(input,positions,need_main,need_six)?;
-    Some(Arc::new(Inputs::Panel(p_main,p_six)))
+    let leader_start=chunks.checked_mul(workers.len())?.checked_div(threads)?;
+    let mut leader_panels=Vec::new();
+    let mut leader_columns=Vec::new();
+    {
+        let Inputs::PackWindow(shared_in,shared_w,_,_)=pack_task.as_ref() else { return None; };
+        pack_chunks(shared_in,shared_w,groups,leader_start,chunks,need,&mut leader_panels,&mut leader_columns)?;
+    }
+    let mut all_panels=Vec::new();
+    let mut all_columns=Vec::new();
+    for i in 0..workers.len() {
+        let worker=&workers[i];
+        worker.wait();
+        let mut job=worker.job.lock();
+        if !job.success { return None; }
+        all_panels.append(&mut job.panels);
+        all_columns.append(&mut job.columns);
+    }
+    all_panels.append(&mut leader_panels);
+    all_columns.append(&mut leader_columns);
+    let Inputs::PackWindow(restored_in,restored_w,_,_)=Arc::into_inner(pack_task)? else { return None; };
+    *input=restored_in;
+    Some(Arc::new(Inputs::Window(all_panels,all_columns,restored_w,AtomicU32::new(0))))
 }
 
 pub fn project_group<'a>(workers:&[Worker<'a>],input:&mut Matrix,scratch:&mut Vec<f32>,first:&mut Vec<u32>,
     weights:[Option<&'a Weights>;3],mut dest:[&mut [f32];3],positions:usize)->Option<()> {
     let mut heights=[0usize;3];
-    let mut need_main=false;
-    let mut need_six=false;
+    let mut need=Need::none();
     for i in 0..3usize {
         let Some(w)=weights[i] else {continue;};
         let len=dest[i].len();
@@ -498,10 +591,24 @@ pub fn project_group<'a>(workers:&[Worker<'a>],input:&mut Matrix,scratch:&mut Ve
         if h%16!=0 || h.checked_mul(positions)?!=len ||
             h.checked_mul(input.codes.len())?!=qwen_weights::groups(w).checked_mul(32)?.checked_mul(positions)? {return None;}
         heights[i]=h;
-        if w.kind==14 {need_six=true;} else {need_main=true;}
+        need=need.with(w);
     }
-    let task=pack_input_task(workers,input,positions,need_main,need_six)?;
-    run_window_group(workers,scratch,first,weights,heights,&mut dest,positions,task,false)
+    let task=pack_input_task(workers,input,positions,need)?;
+    run_window_group(workers,scratch,first,weights,heights,&mut dest,positions,task,false,false)
+}
+
+// The gated half of the FFN for one row. Whoever computes a block of rows also applies SiLU to it, so
+// the leader has only the quantization left.
+pub fn project_gate_one<'a>(workers:&[Worker<'a>],input:&mut Matrix,scratch:&mut Vec<f32>,first:&mut Vec<u32>,
+    gate:&'a Weights,up:&'a Weights,output:&mut [f32])->Option<()> {
+    let hidden=output.len();
+    if hidden==0 || hidden%16!=0 || workers.len()>7 ||
+        !qwen_weights::uses_superblocks(gate.kind) || !qwen_weights::uses_superblocks(up.kind) { return None; }
+    let size=hidden.checked_mul(input.codes.len())?;
+    if size!=qwen_weights::groups(gate).checked_mul(32)? || size!=qwen_weights::groups(up).checked_mul(32)? { return None; }
+    let task=pack_input_task(workers,input,1,Need::none().with(gate).with(up))?;
+    let mut outs:[&mut [f32];3]=[output,&mut [],&mut []];
+    run_window_group(workers,scratch,first,[Some(gate),Some(up),None],[hidden,0,0],&mut outs,1,task,false,true)
 }
 
 // Project a single superblock weight matrix and fuse residual accumulate (dst += proj) directly in commit.
@@ -512,11 +619,10 @@ pub fn project_add<'a>(workers:&[Worker<'a>],input:&mut Matrix,scratch:&mut Vec<
     let h=len.checked_div(positions)?;
     if h%16!=0 || h.checked_mul(positions)?!=len ||
         h.checked_mul(input.codes.len())?!=qwen_weights::groups(weights).checked_mul(32)?.checked_mul(positions)? { return None; }
-    let need_main=weights.kind!=14;
-    let need_six=weights.kind==14;
-    let task=pack_input_task(workers,input,positions,need_main,need_six)?;
+    let need=Need::none().with(weights);
+    let task=pack_input_task(workers,input,positions,need)?;
     let mut outs:[&mut [f32];3]=[dest,&mut [],&mut []];
-    run_window_group(workers,scratch,first,[Some(weights),None,None],[h,0,0],&mut outs,positions,task,true)
+    run_window_group(workers,scratch,first,[Some(weights),None,None],[h,0,0],&mut outs,positions,task,true,false)
 }
 
 pub fn project_ffn_fused<'a>(
@@ -527,9 +633,8 @@ pub fn project_ffn_fused<'a>(
     let expect_codes=qwen_weights::groups(gate).checked_mul(32)?.checked_mul(positions)?;
     if hidden.checked_mul(input.codes.len())?!=expect_codes { return None; }
     if hidden.checked_mul(input.codes.len())?!=qwen_weights::groups(up).checked_mul(32)?.checked_mul(positions)? { return None; }
-    let need_main=gate.kind!=14 || up.kind!=14;
-    let need_six=gate.kind==14 || up.kind==14;
-    let task=pack_input_task(workers,input,positions,need_main,need_six)?;
+    let need=Need::none().with(gate).with(up);
+    let task=pack_input_task(workers,input,positions,need)?;
     let weights=[Some(gate),Some(up),None];
     let heights=[hidden,hidden,0];
     let total_sb=hidden/256;
@@ -576,8 +681,8 @@ pub fn project_ffn_fused<'a>(
 }
 
 fn run_window_group<'a>(workers:&[Worker<'a>],scratch:&mut Vec<f32>,first:&mut Vec<u32>,
-    weights:[Option<&'a Weights>;3],heights:[usize;3],dest:&mut [&mut [f32];3],positions:usize,task:Arc<Inputs>,add:bool)->Option<()> {
-    let mut group=Group {weights,heights,index:0,count:workers.len().checked_add(1)?,positions,fuse_ffn:false};
+    weights:[Option<&'a Weights>;3],heights:[usize;3],dest:&mut [&mut [f32];3],positions:usize,task:Arc<Inputs>,add:bool,fuse_ffn:bool)->Option<()> {
+    let mut group=Group {weights,heights,index:0,count:workers.len().checked_add(1)?,positions,fuse_ffn};
     for i in 0..workers.len() {
         let worker=&workers[i];
         worker.wait();
@@ -590,8 +695,18 @@ fn run_window_group<'a>(workers:&[Worker<'a>],scratch:&mut Vec<f32>,first:&mut V
         worker.trigger(RUN);
     }
     group.index=workers.len();
-    if let Inputs::Window(_,_,_,_)=task.as_ref() {
-        group.run_window_direct(task.as_ref(),scratch,first,dest,add)?;
+    let direct=match task.as_ref() {
+        Inputs::Window(_,_,_,_)=>{
+            group.run_window_direct(task.as_ref(),scratch,first,dest,add)?;
+            true
+        }
+        Inputs::SingleGroup(_,_,_)=>{
+            group.run_single_direct(task.as_ref(),scratch,first,dest,add)?;
+            true
+        }
+        _=>false,
+    };
+    if direct {
         for i in 0..workers.len() {
             let worker=&workers[i];
             worker.wait();

@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+mod Scan
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+use Rattle.narrow_codes.crate.assembly as assembly
+use Rattle.narrow_codes.crate.needs as needs
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.narrow_codes.specs use IsNarrow
+from native.List use get_elem?-eq-get_or, get_or
+from std.Logic use inl, inr
+from std.Path use ◌∙◌
+
+pub are_narrow-asm-by_hand {𝓁} : assembly.are_narrow {𝓁}
+are_narrow-asm-by_hand _ words valid whole = Scan.implements {𝓁} words.now valid whole
+
+pub are_narrow-loop-index-preserved {𝓁} : needs.are_narrow-loop-index-preserved-goal {𝓁}
+are_narrow-loop-index-preserved known =
+    let before = known.loop-index.invariant.1 in
+    (omega, elim known.if-words-ne0.branch [
+      | inl w ↦
+          (λ never. absurd (grind_qf only (never, w.all-is)),
+            λ all. absurd (grind (w.if-words-ne0.is, all known.loop-index.index omega, known.element-words.is, get_elem?-eq-get_or {A = ℕ} _ 0)))
+      | inr w ↦
+          (λ is_all i is_before.
+              let earlier = before.0 (grind_qf only (is_all, w.all-is)) in
+              grind (earlier i, w.if-words-ne0.is, known.element-words.is, get_elem?-eq-get_or {A = ℕ} _ 0),
+            λ all. w.all-is ∙ before.1 (λ i is_before. all i (omega known.loop-index.invariant.0)))
+    ])
+
+pub are_narrow-returns {𝓁} : needs.are_narrow-returns-goal {𝓁}
+are_narrow-returns known =
+    let before = known.loop-index.invariant.1 in
+    (λ is_all i is_in. before.0 is_all i omega, λ all. before.1 (λ i is_before. all i (omega known.loop-index.invariant.0)))

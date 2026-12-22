@@ -1,0 +1,1320 @@
+-- direct_q6_8: written by the kernel generator, one lemma for each label of the schedule.
+from RattleGenerated.Prelude use ThisTarget
+mod Tile {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, passed, shared_slice, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, lane, r8, rax, rdi, rdx, size32
+use Rattle.direct_q6_8.crate.assembly as assembly
+from Rattle.direct_q6_8.specs use add_word, byte_of, byte_shifted, code, cvt32, direct_out, dot, fma32, group_value, high_bits, low_bits, mul32, pair_shifted, rate, sums, group_0, group_1, group_2, group_3, group_4, group_5, group_6, group_7, finish
+from native.Bits use bit_xor_self
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from native.Nat use mod-lt
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod_again : (x : ℕ) → x % 4294967296 % 4294967296 ≡ x % 4294967296
+mod_again x = omega
+
+first_word : (x : ℕ) → lane size32 0 x ≡ x % 4294967296
+first_word x = lane-first size32 0 x omega
+
+value-lt : (x : ℕ) → x % 4294967296 < 4294967296
+value-lt x = mod-lt x omega
+
+abbrev Lanes : ℕ → (ℕ → ℕ) → Type 0
+Lanes vector values = (k : ℕ) → k < 16 → lane size32 k vector ≡ values k
+
+mod _ (to packed input : List ℕ) where
+  abbrev old : ℕ → ℕ
+  old j = get_or to j 0
+
+  abbrev pub wanted : ℕ → ℕ
+  wanted = direct_out to packed input
+
+  abbrev pub arguments : List Argument
+  arguments = [ unique_slice (unsigned size32) to, shared_slice (unsigned size32) packed,
+      shared_slice (unsigned size32) input ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated (length to) wanted, tt)
+
+  wanted_at : (p k i : ℕ) → i ≡ p * 16 + k → k < 16 → wanted i ≡ sums to packed input 8 p k
+  wanted_at p k i is_at lane_fits =
+      let at_lane : i % 16 ≡ k = omega in
+      let at_position : i / 16 ≡ p = omega in
+      rw (at_lane, at_position) refl
+
+  record Held (entry : Entry) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general r8 ≡ entry.general r8)
+    has_packed : (j : ℕ) → c 1 j ≡ get_or packed j 0
+    has_input : (j : ℕ) → c 2 j ≡ get_or input j 0
+    has_to : (j : ℕ) → c 0 j ≡ get_or to j 0
+
+  mod _ (valid : AreValid arguments) (entry : Entry)
+      (bounds : ((length to ≡ 128) × (length packed ≡ 848) × (length input ≡ 704))
+        × entry.general rdi + 4 * length to < 2 ^ 64
+        × entry.general rdx + 4 * length packed < 2 ^ 64
+        × entry.general r8 + 4 * length input < 2 ^ 64) where
+    abbrev this : Job
+    this = job (assembly.multiply-body {𝓁}).code call none entry
+
+    record_word : (j : ℕ) → j < 848 → get_or packed j 0 % 4294967296 ≡ get_or packed j 0
+    record_word j is_in = grind_qf only (valid.1.0.1 j omega)
+
+    input_word : (j : ℕ) → j < 704 → get_or input j 0 % 4294967296 ≡ get_or input j 0
+    input_word j is_in = grind_qf only (valid.1.1.0.1 j omega)
+
+    by_finish : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 8 0 k)
+        → Lanes (s.vector 1) (λ k. sums to packed input 8 1 k)
+        → Lanes (s.vector 2) (λ k. sums to packed input 8 2 k)
+        → Lanes (s.vector 3) (λ k. sums to packed input 8 3 k)
+        → Lanes (s.vector 4) (λ k. sums to packed input 8 4 k)
+        → Lanes (s.vector 5) (λ k. sums to packed input 8 5 k)
+        → Lanes (s.vector 6) (λ k. sums to packed input 8 6 k)
+        → Lanes (s.vector 7) (λ k. sums to packed input 8 7 k)
+        → From this finish s c
+    by_finish s c now a0 a1 a2 a3 a4 a5 a6 a7 =
+        let registers = now.registers in
+        run (
+          within 0 0 omega (
+          within 0 16 omega (
+          within 0 32 omega (
+          within 0 48 omega (
+          within 0 64 omega (
+          within 0 80 omega (
+          within 0 96 omega (
+          within 0 112 omega (
+            (now.kept, tt,
+              ((λ j is_in. (fills {index = 112} {before = c 0} {after = wanted} (fills {index = 96} {before = c 0} {after = wanted} (fills {index = 80} {before = c 0} {after = wanted} (fills {index = 64} {before = c 0} {after = wanted} (fills {index = 48} {before = c 0} {after = wanted} (fills {index = 32} {before = c 0} {after = wanted} (fills {index = 16} {before = c 0} {after = wanted} (fills {index = 0} {before = c 0} {after = wanted} unfilled
+              (λ k is_in. a0 k is_in ∙ sym (wanted_at 0 k (0 + k) omega is_in)))
+              (λ k is_in. a1 k is_in ∙ sym (wanted_at 1 k (16 + k) omega is_in)))
+              (λ k is_in. a2 k is_in ∙ sym (wanted_at 2 k (32 + k) omega is_in)))
+              (λ k is_in. a3 k is_in ∙ sym (wanted_at 3 k (48 + k) omega is_in)))
+              (λ k is_in. a4 k is_in ∙ sym (wanted_at 4 k (64 + k) omega is_in)))
+              (λ k is_in. a5 k is_in ∙ sym (wanted_at 5 k (80 + k) omega is_in)))
+              (λ k is_in. a6 k is_in ∙ sym (wanted_at 6 k (96 + k) omega is_in)))
+              (λ k is_in. a7 k is_in ∙ sym (wanted_at 7 k (112 + k) omega is_in))).below j omega ∙ sym (get_or-tabulated _ wanted j is_in)), tt)))))))))))
+
+    by_group_7 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 7 0 k)
+        → Lanes (s.vector 1) (λ k. sums to packed input 7 1 k)
+        → Lanes (s.vector 2) (λ k. sums to packed input 7 2 k)
+        → Lanes (s.vector 3) (λ k. sums to packed input 7 3 k)
+        → Lanes (s.vector 4) (λ k. sums to packed input 7 4 k)
+        → Lanes (s.vector 5) (λ k. sums to packed input 7 5 k)
+        → Lanes (s.vector 6) (λ k. sums to packed input 7 6 k)
+        → Lanes (s.vector 7) (λ k. sums to packed input 7 7 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 28) (λ _. 808464432)
+        → Lanes (s.vector 27) (λ _. 128)
+        → Lanes (s.vector 29) (λ k. get_or packed (832 + k) 0)
+        → From this group_7 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_7 s c now a0 a1 a2 a3 a4 a5 a6 a7 m31 m30 m28 m27 d29 =
+        let registers = now.registers in
+        run (
+          within 2 680 omega (
+          within 2 681 omega (
+          within 2 682 omega (
+          within 2 683 omega (
+          within 2 684 omega (
+          within 2 685 omega (
+          within 2 686 omega (
+          within 2 687 omega (
+          within 2 688 omega (
+          within 2 689 omega (
+          within 2 690 omega (
+          within 2 691 omega (
+          within 2 692 omega (
+          within 2 693 omega (
+          within 2 694 omega (
+          within 2 695 omega (
+          within 1 448 omega (
+          within 1 736 omega (
+          within 2 616 omega (
+          within 2 617 omega (
+          within 2 618 omega (
+          within 2 619 omega (
+          within 2 620 omega (
+          within 2 621 omega (
+          within 2 622 omega (
+          within 2 623 omega (
+          within 1 464 omega (
+          within 1 752 omega (
+          within 2 624 omega (
+          within 2 625 omega (
+          within 2 626 omega (
+          within 2 627 omega (
+          within 2 628 omega (
+          within 2 629 omega (
+          within 2 630 omega (
+          within 2 631 omega (
+          within 1 480 omega (
+          within 1 736 omega (
+          within 2 632 omega (
+          within 2 633 omega (
+          within 2 634 omega (
+          within 2 635 omega (
+          within 2 636 omega (
+          within 2 637 omega (
+          within 2 638 omega (
+          within 2 639 omega (
+          within 1 496 omega (
+          within 1 752 omega (
+          within 2 640 omega (
+          within 2 641 omega (
+          within 2 642 omega (
+          within 2 643 omega (
+          within 2 644 omega (
+          within 2 645 omega (
+          within 2 646 omega (
+          within 2 647 omega (
+          within 1 448 omega (
+          within 1 736 omega (
+          within 2 648 omega (
+          within 2 649 omega (
+          within 2 650 omega (
+          within 2 651 omega (
+          within 2 652 omega (
+          within 2 653 omega (
+          within 2 654 omega (
+          within 2 655 omega (
+          within 1 464 omega (
+          within 1 752 omega (
+          within 2 656 omega (
+          within 2 657 omega (
+          within 2 658 omega (
+          within 2 659 omega (
+          within 2 660 omega (
+          within 2 661 omega (
+          within 2 662 omega (
+          within 2 663 omega (
+          within 1 480 omega (
+          within 1 736 omega (
+          within 2 664 omega (
+          within 2 665 omega (
+          within 2 666 omega (
+          within 2 667 omega (
+          within 2 668 omega (
+          within 2 669 omega (
+          within 2 670 omega (
+          within 2 671 omega (
+          within 1 496 omega (
+          within 1 752 omega (
+          within 2 672 omega (
+          within 2 673 omega (
+          within 2 674 omega (
+          within 2 675 omega (
+          within 2 676 omega (
+          within 2 677 omega (
+          within 2 678 omega (
+          within 2 679 omega (
+          within 1 784 omega (
+          within 1 816 omega (
+          within 2 696 omega (
+          within 2 697 omega (
+          within 2 698 omega (
+          within 2 699 omega (
+          within 2 700 omega (
+          within 2 701 omega (
+          within 2 702 omega (
+          within 2 703 omega (
+            by_finish _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (448 + k) omega, record_word (464 + k) omega, record_word (480 + k) omega, record_word (496 + k) omega, record_word (736 + k) omega, record_word (752 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 616 omega, input_word 624 omega, input_word 632 omega, input_word 640 omega, input_word 648 omega, input_word 656 omega, input_word 664 omega, input_word 672 omega, input_word 680 omega, input_word 688 omega, input_word 696 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a1 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (448 + k) omega, record_word (464 + k) omega, record_word (480 + k) omega, record_word (496 + k) omega, record_word (736 + k) omega, record_word (752 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 617 omega, input_word 625 omega, input_word 633 omega, input_word 641 omega, input_word 649 omega, input_word 657 omega, input_word 665 omega, input_word 673 omega, input_word 681 omega, input_word 689 omega, input_word 697 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a2 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (448 + k) omega, record_word (464 + k) omega, record_word (480 + k) omega, record_word (496 + k) omega, record_word (736 + k) omega, record_word (752 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 618 omega, input_word 626 omega, input_word 634 omega, input_word 642 omega, input_word 650 omega, input_word 658 omega, input_word 666 omega, input_word 674 omega, input_word 682 omega, input_word 690 omega, input_word 698 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a3 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (448 + k) omega, record_word (464 + k) omega, record_word (480 + k) omega, record_word (496 + k) omega, record_word (736 + k) omega, record_word (752 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 619 omega, input_word 627 omega, input_word 635 omega, input_word 643 omega, input_word 651 omega, input_word 659 omega, input_word 667 omega, input_word 675 omega, input_word 683 omega, input_word 691 omega, input_word 699 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a4 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (448 + k) omega, record_word (464 + k) omega, record_word (480 + k) omega, record_word (496 + k) omega, record_word (736 + k) omega, record_word (752 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 620 omega, input_word 628 omega, input_word 636 omega, input_word 644 omega, input_word 652 omega, input_word 660 omega, input_word 668 omega, input_word 676 omega, input_word 684 omega, input_word 692 omega, input_word 700 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a5 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (448 + k) omega, record_word (464 + k) omega, record_word (480 + k) omega, record_word (496 + k) omega, record_word (736 + k) omega, record_word (752 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 621 omega, input_word 629 omega, input_word 637 omega, input_word 645 omega, input_word 653 omega, input_word 661 omega, input_word 669 omega, input_word 677 omega, input_word 685 omega, input_word 693 omega, input_word 701 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a6 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (448 + k) omega, record_word (464 + k) omega, record_word (480 + k) omega, record_word (496 + k) omega, record_word (736 + k) omega, record_word (752 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 622 omega, input_word 630 omega, input_word 638 omega, input_word 646 omega, input_word 654 omega, input_word 662 omega, input_word 670 omega, input_word 678 omega, input_word 686 omega, input_word 694 omega, input_word 702 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a7 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (448 + k) omega, record_word (464 + k) omega, record_word (480 + k) omega, record_word (496 + k) omega, record_word (736 + k) omega, record_word (752 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 623 omega, input_word 631 omega, input_word 639 omega, input_word 647 omega, input_word 655 omega, input_word 663 omega, input_word 671 omega, input_word 679 omega, input_word 687 omega, input_word 695 omega, input_word 703 omega) refl))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+    by_group_6 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 6 0 k)
+        → Lanes (s.vector 1) (λ k. sums to packed input 6 1 k)
+        → Lanes (s.vector 2) (λ k. sums to packed input 6 2 k)
+        → Lanes (s.vector 3) (λ k. sums to packed input 6 3 k)
+        → Lanes (s.vector 4) (λ k. sums to packed input 6 4 k)
+        → Lanes (s.vector 5) (λ k. sums to packed input 6 5 k)
+        → Lanes (s.vector 6) (λ k. sums to packed input 6 6 k)
+        → Lanes (s.vector 7) (λ k. sums to packed input 6 7 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 28) (λ _. 808464432)
+        → Lanes (s.vector 27) (λ _. 128)
+        → Lanes (s.vector 29) (λ k. get_or packed (832 + k) 0)
+        → From this group_6 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_6 s c now a0 a1 a2 a3 a4 a5 a6 a7 m31 m30 m28 m27 d29 =
+        let registers = now.registers in
+        run (
+          within 2 592 omega (
+          within 2 593 omega (
+          within 2 594 omega (
+          within 2 595 omega (
+          within 2 596 omega (
+          within 2 597 omega (
+          within 2 598 omega (
+          within 2 599 omega (
+          within 2 600 omega (
+          within 2 601 omega (
+          within 2 602 omega (
+          within 2 603 omega (
+          within 2 604 omega (
+          within 2 605 omega (
+          within 2 606 omega (
+          within 2 607 omega (
+          within 1 384 omega (
+          within 1 704 omega (
+          within 2 528 omega (
+          within 2 529 omega (
+          within 2 530 omega (
+          within 2 531 omega (
+          within 2 532 omega (
+          within 2 533 omega (
+          within 2 534 omega (
+          within 2 535 omega (
+          within 1 400 omega (
+          within 1 720 omega (
+          within 2 536 omega (
+          within 2 537 omega (
+          within 2 538 omega (
+          within 2 539 omega (
+          within 2 540 omega (
+          within 2 541 omega (
+          within 2 542 omega (
+          within 2 543 omega (
+          within 1 416 omega (
+          within 1 704 omega (
+          within 2 544 omega (
+          within 2 545 omega (
+          within 2 546 omega (
+          within 2 547 omega (
+          within 2 548 omega (
+          within 2 549 omega (
+          within 2 550 omega (
+          within 2 551 omega (
+          within 1 432 omega (
+          within 1 720 omega (
+          within 2 552 omega (
+          within 2 553 omega (
+          within 2 554 omega (
+          within 2 555 omega (
+          within 2 556 omega (
+          within 2 557 omega (
+          within 2 558 omega (
+          within 2 559 omega (
+          within 1 384 omega (
+          within 1 704 omega (
+          within 2 560 omega (
+          within 2 561 omega (
+          within 2 562 omega (
+          within 2 563 omega (
+          within 2 564 omega (
+          within 2 565 omega (
+          within 2 566 omega (
+          within 2 567 omega (
+          within 1 400 omega (
+          within 1 720 omega (
+          within 2 568 omega (
+          within 2 569 omega (
+          within 2 570 omega (
+          within 2 571 omega (
+          within 2 572 omega (
+          within 2 573 omega (
+          within 2 574 omega (
+          within 2 575 omega (
+          within 1 416 omega (
+          within 1 704 omega (
+          within 2 576 omega (
+          within 2 577 omega (
+          within 2 578 omega (
+          within 2 579 omega (
+          within 2 580 omega (
+          within 2 581 omega (
+          within 2 582 omega (
+          within 2 583 omega (
+          within 1 432 omega (
+          within 1 720 omega (
+          within 2 584 omega (
+          within 2 585 omega (
+          within 2 586 omega (
+          within 2 587 omega (
+          within 2 588 omega (
+          within 2 589 omega (
+          within 2 590 omega (
+          within 2 591 omega (
+          within 1 784 omega (
+          within 1 816 omega (
+          within 2 608 omega (
+          within 2 609 omega (
+          within 2 610 omega (
+          within 2 611 omega (
+          within 2 612 omega (
+          within 2 613 omega (
+          within 2 614 omega (
+          within 2 615 omega (
+            by_group_7 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (384 + k) omega, record_word (400 + k) omega, record_word (416 + k) omega, record_word (432 + k) omega, record_word (704 + k) omega, record_word (720 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 528 omega, input_word 536 omega, input_word 544 omega, input_word 552 omega, input_word 560 omega, input_word 568 omega, input_word 576 omega, input_word 584 omega, input_word 592 omega, input_word 600 omega, input_word 608 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a1 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (384 + k) omega, record_word (400 + k) omega, record_word (416 + k) omega, record_word (432 + k) omega, record_word (704 + k) omega, record_word (720 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 529 omega, input_word 537 omega, input_word 545 omega, input_word 553 omega, input_word 561 omega, input_word 569 omega, input_word 577 omega, input_word 585 omega, input_word 593 omega, input_word 601 omega, input_word 609 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a2 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (384 + k) omega, record_word (400 + k) omega, record_word (416 + k) omega, record_word (432 + k) omega, record_word (704 + k) omega, record_word (720 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 530 omega, input_word 538 omega, input_word 546 omega, input_word 554 omega, input_word 562 omega, input_word 570 omega, input_word 578 omega, input_word 586 omega, input_word 594 omega, input_word 602 omega, input_word 610 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a3 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (384 + k) omega, record_word (400 + k) omega, record_word (416 + k) omega, record_word (432 + k) omega, record_word (704 + k) omega, record_word (720 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 531 omega, input_word 539 omega, input_word 547 omega, input_word 555 omega, input_word 563 omega, input_word 571 omega, input_word 579 omega, input_word 587 omega, input_word 595 omega, input_word 603 omega, input_word 611 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a4 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (384 + k) omega, record_word (400 + k) omega, record_word (416 + k) omega, record_word (432 + k) omega, record_word (704 + k) omega, record_word (720 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 532 omega, input_word 540 omega, input_word 548 omega, input_word 556 omega, input_word 564 omega, input_word 572 omega, input_word 580 omega, input_word 588 omega, input_word 596 omega, input_word 604 omega, input_word 612 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a5 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (384 + k) omega, record_word (400 + k) omega, record_word (416 + k) omega, record_word (432 + k) omega, record_word (704 + k) omega, record_word (720 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 533 omega, input_word 541 omega, input_word 549 omega, input_word 557 omega, input_word 565 omega, input_word 573 omega, input_word 581 omega, input_word 589 omega, input_word 597 omega, input_word 605 omega, input_word 613 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a6 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (384 + k) omega, record_word (400 + k) omega, record_word (416 + k) omega, record_word (432 + k) omega, record_word (704 + k) omega, record_word (720 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 534 omega, input_word 542 omega, input_word 550 omega, input_word 558 omega, input_word 566 omega, input_word 574 omega, input_word 582 omega, input_word 590 omega, input_word 598 omega, input_word 606 omega, input_word 614 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a7 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (384 + k) omega, record_word (400 + k) omega, record_word (416 + k) omega, record_word (432 + k) omega, record_word (704 + k) omega, record_word (720 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 535 omega, input_word 543 omega, input_word 551 omega, input_word 559 omega, input_word 567 omega, input_word 575 omega, input_word 583 omega, input_word 591 omega, input_word 599 omega, input_word 607 omega, input_word 615 omega) refl)))
+              m31 m30 m28 m27 d29)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+    by_group_5 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 5 0 k)
+        → Lanes (s.vector 1) (λ k. sums to packed input 5 1 k)
+        → Lanes (s.vector 2) (λ k. sums to packed input 5 2 k)
+        → Lanes (s.vector 3) (λ k. sums to packed input 5 3 k)
+        → Lanes (s.vector 4) (λ k. sums to packed input 5 4 k)
+        → Lanes (s.vector 5) (λ k. sums to packed input 5 5 k)
+        → Lanes (s.vector 6) (λ k. sums to packed input 5 6 k)
+        → Lanes (s.vector 7) (λ k. sums to packed input 5 7 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 28) (λ _. 808464432)
+        → Lanes (s.vector 27) (λ _. 128)
+        → Lanes (s.vector 29) (λ k. get_or packed (832 + k) 0)
+        → From this group_5 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_5 s c now a0 a1 a2 a3 a4 a5 a6 a7 m31 m30 m28 m27 d29 =
+        let registers = now.registers in
+        run (
+          within 2 504 omega (
+          within 2 505 omega (
+          within 2 506 omega (
+          within 2 507 omega (
+          within 2 508 omega (
+          within 2 509 omega (
+          within 2 510 omega (
+          within 2 511 omega (
+          within 2 512 omega (
+          within 2 513 omega (
+          within 2 514 omega (
+          within 2 515 omega (
+          within 2 516 omega (
+          within 2 517 omega (
+          within 2 518 omega (
+          within 2 519 omega (
+          within 1 320 omega (
+          within 1 672 omega (
+          within 2 440 omega (
+          within 2 441 omega (
+          within 2 442 omega (
+          within 2 443 omega (
+          within 2 444 omega (
+          within 2 445 omega (
+          within 2 446 omega (
+          within 2 447 omega (
+          within 1 336 omega (
+          within 1 688 omega (
+          within 2 448 omega (
+          within 2 449 omega (
+          within 2 450 omega (
+          within 2 451 omega (
+          within 2 452 omega (
+          within 2 453 omega (
+          within 2 454 omega (
+          within 2 455 omega (
+          within 1 352 omega (
+          within 1 672 omega (
+          within 2 456 omega (
+          within 2 457 omega (
+          within 2 458 omega (
+          within 2 459 omega (
+          within 2 460 omega (
+          within 2 461 omega (
+          within 2 462 omega (
+          within 2 463 omega (
+          within 1 368 omega (
+          within 1 688 omega (
+          within 2 464 omega (
+          within 2 465 omega (
+          within 2 466 omega (
+          within 2 467 omega (
+          within 2 468 omega (
+          within 2 469 omega (
+          within 2 470 omega (
+          within 2 471 omega (
+          within 1 320 omega (
+          within 1 672 omega (
+          within 2 472 omega (
+          within 2 473 omega (
+          within 2 474 omega (
+          within 2 475 omega (
+          within 2 476 omega (
+          within 2 477 omega (
+          within 2 478 omega (
+          within 2 479 omega (
+          within 1 336 omega (
+          within 1 688 omega (
+          within 2 480 omega (
+          within 2 481 omega (
+          within 2 482 omega (
+          within 2 483 omega (
+          within 2 484 omega (
+          within 2 485 omega (
+          within 2 486 omega (
+          within 2 487 omega (
+          within 1 352 omega (
+          within 1 672 omega (
+          within 2 488 omega (
+          within 2 489 omega (
+          within 2 490 omega (
+          within 2 491 omega (
+          within 2 492 omega (
+          within 2 493 omega (
+          within 2 494 omega (
+          within 2 495 omega (
+          within 1 368 omega (
+          within 1 688 omega (
+          within 2 496 omega (
+          within 2 497 omega (
+          within 2 498 omega (
+          within 2 499 omega (
+          within 2 500 omega (
+          within 2 501 omega (
+          within 2 502 omega (
+          within 2 503 omega (
+          within 1 784 omega (
+          within 1 816 omega (
+          within 2 520 omega (
+          within 2 521 omega (
+          within 2 522 omega (
+          within 2 523 omega (
+          within 2 524 omega (
+          within 2 525 omega (
+          within 2 526 omega (
+          within 2 527 omega (
+            by_group_6 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (320 + k) omega, record_word (336 + k) omega, record_word (352 + k) omega, record_word (368 + k) omega, record_word (672 + k) omega, record_word (688 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 440 omega, input_word 448 omega, input_word 456 omega, input_word 464 omega, input_word 472 omega, input_word 480 omega, input_word 488 omega, input_word 496 omega, input_word 504 omega, input_word 512 omega, input_word 520 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a1 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (320 + k) omega, record_word (336 + k) omega, record_word (352 + k) omega, record_word (368 + k) omega, record_word (672 + k) omega, record_word (688 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 441 omega, input_word 449 omega, input_word 457 omega, input_word 465 omega, input_word 473 omega, input_word 481 omega, input_word 489 omega, input_word 497 omega, input_word 505 omega, input_word 513 omega, input_word 521 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a2 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (320 + k) omega, record_word (336 + k) omega, record_word (352 + k) omega, record_word (368 + k) omega, record_word (672 + k) omega, record_word (688 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 442 omega, input_word 450 omega, input_word 458 omega, input_word 466 omega, input_word 474 omega, input_word 482 omega, input_word 490 omega, input_word 498 omega, input_word 506 omega, input_word 514 omega, input_word 522 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a3 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (320 + k) omega, record_word (336 + k) omega, record_word (352 + k) omega, record_word (368 + k) omega, record_word (672 + k) omega, record_word (688 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 443 omega, input_word 451 omega, input_word 459 omega, input_word 467 omega, input_word 475 omega, input_word 483 omega, input_word 491 omega, input_word 499 omega, input_word 507 omega, input_word 515 omega, input_word 523 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a4 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (320 + k) omega, record_word (336 + k) omega, record_word (352 + k) omega, record_word (368 + k) omega, record_word (672 + k) omega, record_word (688 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 444 omega, input_word 452 omega, input_word 460 omega, input_word 468 omega, input_word 476 omega, input_word 484 omega, input_word 492 omega, input_word 500 omega, input_word 508 omega, input_word 516 omega, input_word 524 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a5 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (320 + k) omega, record_word (336 + k) omega, record_word (352 + k) omega, record_word (368 + k) omega, record_word (672 + k) omega, record_word (688 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 445 omega, input_word 453 omega, input_word 461 omega, input_word 469 omega, input_word 477 omega, input_word 485 omega, input_word 493 omega, input_word 501 omega, input_word 509 omega, input_word 517 omega, input_word 525 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a6 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (320 + k) omega, record_word (336 + k) omega, record_word (352 + k) omega, record_word (368 + k) omega, record_word (672 + k) omega, record_word (688 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 446 omega, input_word 454 omega, input_word 462 omega, input_word 470 omega, input_word 478 omega, input_word 486 omega, input_word 494 omega, input_word 502 omega, input_word 510 omega, input_word 518 omega, input_word 526 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a7 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (320 + k) omega, record_word (336 + k) omega, record_word (352 + k) omega, record_word (368 + k) omega, record_word (672 + k) omega, record_word (688 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 447 omega, input_word 455 omega, input_word 463 omega, input_word 471 omega, input_word 479 omega, input_word 487 omega, input_word 495 omega, input_word 503 omega, input_word 511 omega, input_word 519 omega, input_word 527 omega) refl)))
+              m31 m30 m28 m27 d29)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+    by_group_4 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 4 0 k)
+        → Lanes (s.vector 1) (λ k. sums to packed input 4 1 k)
+        → Lanes (s.vector 2) (λ k. sums to packed input 4 2 k)
+        → Lanes (s.vector 3) (λ k. sums to packed input 4 3 k)
+        → Lanes (s.vector 4) (λ k. sums to packed input 4 4 k)
+        → Lanes (s.vector 5) (λ k. sums to packed input 4 5 k)
+        → Lanes (s.vector 6) (λ k. sums to packed input 4 6 k)
+        → Lanes (s.vector 7) (λ k. sums to packed input 4 7 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 28) (λ _. 808464432)
+        → Lanes (s.vector 27) (λ _. 128)
+        → Lanes (s.vector 29) (λ k. get_or packed (832 + k) 0)
+        → From this group_4 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_4 s c now a0 a1 a2 a3 a4 a5 a6 a7 m31 m30 m28 m27 d29 =
+        let registers = now.registers in
+        run (
+          within 2 416 omega (
+          within 2 417 omega (
+          within 2 418 omega (
+          within 2 419 omega (
+          within 2 420 omega (
+          within 2 421 omega (
+          within 2 422 omega (
+          within 2 423 omega (
+          within 2 424 omega (
+          within 2 425 omega (
+          within 2 426 omega (
+          within 2 427 omega (
+          within 2 428 omega (
+          within 2 429 omega (
+          within 2 430 omega (
+          within 2 431 omega (
+          within 1 256 omega (
+          within 1 640 omega (
+          within 2 352 omega (
+          within 2 353 omega (
+          within 2 354 omega (
+          within 2 355 omega (
+          within 2 356 omega (
+          within 2 357 omega (
+          within 2 358 omega (
+          within 2 359 omega (
+          within 1 272 omega (
+          within 1 656 omega (
+          within 2 360 omega (
+          within 2 361 omega (
+          within 2 362 omega (
+          within 2 363 omega (
+          within 2 364 omega (
+          within 2 365 omega (
+          within 2 366 omega (
+          within 2 367 omega (
+          within 1 288 omega (
+          within 1 640 omega (
+          within 2 368 omega (
+          within 2 369 omega (
+          within 2 370 omega (
+          within 2 371 omega (
+          within 2 372 omega (
+          within 2 373 omega (
+          within 2 374 omega (
+          within 2 375 omega (
+          within 1 304 omega (
+          within 1 656 omega (
+          within 2 376 omega (
+          within 2 377 omega (
+          within 2 378 omega (
+          within 2 379 omega (
+          within 2 380 omega (
+          within 2 381 omega (
+          within 2 382 omega (
+          within 2 383 omega (
+          within 1 256 omega (
+          within 1 640 omega (
+          within 2 384 omega (
+          within 2 385 omega (
+          within 2 386 omega (
+          within 2 387 omega (
+          within 2 388 omega (
+          within 2 389 omega (
+          within 2 390 omega (
+          within 2 391 omega (
+          within 1 272 omega (
+          within 1 656 omega (
+          within 2 392 omega (
+          within 2 393 omega (
+          within 2 394 omega (
+          within 2 395 omega (
+          within 2 396 omega (
+          within 2 397 omega (
+          within 2 398 omega (
+          within 2 399 omega (
+          within 1 288 omega (
+          within 1 640 omega (
+          within 2 400 omega (
+          within 2 401 omega (
+          within 2 402 omega (
+          within 2 403 omega (
+          within 2 404 omega (
+          within 2 405 omega (
+          within 2 406 omega (
+          within 2 407 omega (
+          within 1 304 omega (
+          within 1 656 omega (
+          within 2 408 omega (
+          within 2 409 omega (
+          within 2 410 omega (
+          within 2 411 omega (
+          within 2 412 omega (
+          within 2 413 omega (
+          within 2 414 omega (
+          within 2 415 omega (
+          within 1 784 omega (
+          within 1 816 omega (
+          within 2 432 omega (
+          within 2 433 omega (
+          within 2 434 omega (
+          within 2 435 omega (
+          within 2 436 omega (
+          within 2 437 omega (
+          within 2 438 omega (
+          within 2 439 omega (
+            by_group_5 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (256 + k) omega, record_word (272 + k) omega, record_word (288 + k) omega, record_word (304 + k) omega, record_word (640 + k) omega, record_word (656 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 352 omega, input_word 360 omega, input_word 368 omega, input_word 376 omega, input_word 384 omega, input_word 392 omega, input_word 400 omega, input_word 408 omega, input_word 416 omega, input_word 424 omega, input_word 432 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a1 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (256 + k) omega, record_word (272 + k) omega, record_word (288 + k) omega, record_word (304 + k) omega, record_word (640 + k) omega, record_word (656 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 353 omega, input_word 361 omega, input_word 369 omega, input_word 377 omega, input_word 385 omega, input_word 393 omega, input_word 401 omega, input_word 409 omega, input_word 417 omega, input_word 425 omega, input_word 433 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a2 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (256 + k) omega, record_word (272 + k) omega, record_word (288 + k) omega, record_word (304 + k) omega, record_word (640 + k) omega, record_word (656 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 354 omega, input_word 362 omega, input_word 370 omega, input_word 378 omega, input_word 386 omega, input_word 394 omega, input_word 402 omega, input_word 410 omega, input_word 418 omega, input_word 426 omega, input_word 434 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a3 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (256 + k) omega, record_word (272 + k) omega, record_word (288 + k) omega, record_word (304 + k) omega, record_word (640 + k) omega, record_word (656 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 355 omega, input_word 363 omega, input_word 371 omega, input_word 379 omega, input_word 387 omega, input_word 395 omega, input_word 403 omega, input_word 411 omega, input_word 419 omega, input_word 427 omega, input_word 435 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a4 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (256 + k) omega, record_word (272 + k) omega, record_word (288 + k) omega, record_word (304 + k) omega, record_word (640 + k) omega, record_word (656 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 356 omega, input_word 364 omega, input_word 372 omega, input_word 380 omega, input_word 388 omega, input_word 396 omega, input_word 404 omega, input_word 412 omega, input_word 420 omega, input_word 428 omega, input_word 436 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a5 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (256 + k) omega, record_word (272 + k) omega, record_word (288 + k) omega, record_word (304 + k) omega, record_word (640 + k) omega, record_word (656 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 357 omega, input_word 365 omega, input_word 373 omega, input_word 381 omega, input_word 389 omega, input_word 397 omega, input_word 405 omega, input_word 413 omega, input_word 421 omega, input_word 429 omega, input_word 437 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a6 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (256 + k) omega, record_word (272 + k) omega, record_word (288 + k) omega, record_word (304 + k) omega, record_word (640 + k) omega, record_word (656 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 358 omega, input_word 366 omega, input_word 374 omega, input_word 382 omega, input_word 390 omega, input_word 398 omega, input_word 406 omega, input_word 414 omega, input_word 422 omega, input_word 430 omega, input_word 438 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a7 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (256 + k) omega, record_word (272 + k) omega, record_word (288 + k) omega, record_word (304 + k) omega, record_word (640 + k) omega, record_word (656 + k) omega, record_word (784 + k) omega, record_word (816 + k) omega, input_word 359 omega, input_word 367 omega, input_word 375 omega, input_word 383 omega, input_word 391 omega, input_word 399 omega, input_word 407 omega, input_word 415 omega, input_word 423 omega, input_word 431 omega, input_word 439 omega) refl)))
+              m31 m30 m28 m27 d29)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+    by_group_3 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 3 0 k)
+        → Lanes (s.vector 1) (λ k. sums to packed input 3 1 k)
+        → Lanes (s.vector 2) (λ k. sums to packed input 3 2 k)
+        → Lanes (s.vector 3) (λ k. sums to packed input 3 3 k)
+        → Lanes (s.vector 4) (λ k. sums to packed input 3 4 k)
+        → Lanes (s.vector 5) (λ k. sums to packed input 3 5 k)
+        → Lanes (s.vector 6) (λ k. sums to packed input 3 6 k)
+        → Lanes (s.vector 7) (λ k. sums to packed input 3 7 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 28) (λ _. 808464432)
+        → Lanes (s.vector 27) (λ _. 128)
+        → Lanes (s.vector 29) (λ k. get_or packed (832 + k) 0)
+        → From this group_3 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_3 s c now a0 a1 a2 a3 a4 a5 a6 a7 m31 m30 m28 m27 d29 =
+        let registers = now.registers in
+        run (
+          within 2 328 omega (
+          within 2 329 omega (
+          within 2 330 omega (
+          within 2 331 omega (
+          within 2 332 omega (
+          within 2 333 omega (
+          within 2 334 omega (
+          within 2 335 omega (
+          within 2 336 omega (
+          within 2 337 omega (
+          within 2 338 omega (
+          within 2 339 omega (
+          within 2 340 omega (
+          within 2 341 omega (
+          within 2 342 omega (
+          within 2 343 omega (
+          within 1 192 omega (
+          within 1 608 omega (
+          within 2 264 omega (
+          within 2 265 omega (
+          within 2 266 omega (
+          within 2 267 omega (
+          within 2 268 omega (
+          within 2 269 omega (
+          within 2 270 omega (
+          within 2 271 omega (
+          within 1 208 omega (
+          within 1 624 omega (
+          within 2 272 omega (
+          within 2 273 omega (
+          within 2 274 omega (
+          within 2 275 omega (
+          within 2 276 omega (
+          within 2 277 omega (
+          within 2 278 omega (
+          within 2 279 omega (
+          within 1 224 omega (
+          within 1 608 omega (
+          within 2 280 omega (
+          within 2 281 omega (
+          within 2 282 omega (
+          within 2 283 omega (
+          within 2 284 omega (
+          within 2 285 omega (
+          within 2 286 omega (
+          within 2 287 omega (
+          within 1 240 omega (
+          within 1 624 omega (
+          within 2 288 omega (
+          within 2 289 omega (
+          within 2 290 omega (
+          within 2 291 omega (
+          within 2 292 omega (
+          within 2 293 omega (
+          within 2 294 omega (
+          within 2 295 omega (
+          within 1 192 omega (
+          within 1 608 omega (
+          within 2 296 omega (
+          within 2 297 omega (
+          within 2 298 omega (
+          within 2 299 omega (
+          within 2 300 omega (
+          within 2 301 omega (
+          within 2 302 omega (
+          within 2 303 omega (
+          within 1 208 omega (
+          within 1 624 omega (
+          within 2 304 omega (
+          within 2 305 omega (
+          within 2 306 omega (
+          within 2 307 omega (
+          within 2 308 omega (
+          within 2 309 omega (
+          within 2 310 omega (
+          within 2 311 omega (
+          within 1 224 omega (
+          within 1 608 omega (
+          within 2 312 omega (
+          within 2 313 omega (
+          within 2 314 omega (
+          within 2 315 omega (
+          within 2 316 omega (
+          within 2 317 omega (
+          within 2 318 omega (
+          within 2 319 omega (
+          within 1 240 omega (
+          within 1 624 omega (
+          within 2 320 omega (
+          within 2 321 omega (
+          within 2 322 omega (
+          within 2 323 omega (
+          within 2 324 omega (
+          within 2 325 omega (
+          within 2 326 omega (
+          within 2 327 omega (
+          within 1 768 omega (
+          within 1 800 omega (
+          within 2 344 omega (
+          within 2 345 omega (
+          within 2 346 omega (
+          within 2 347 omega (
+          within 2 348 omega (
+          within 2 349 omega (
+          within 2 350 omega (
+          within 2 351 omega (
+            by_group_4 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (192 + k) omega, record_word (208 + k) omega, record_word (224 + k) omega, record_word (240 + k) omega, record_word (608 + k) omega, record_word (624 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 264 omega, input_word 272 omega, input_word 280 omega, input_word 288 omega, input_word 296 omega, input_word 304 omega, input_word 312 omega, input_word 320 omega, input_word 328 omega, input_word 336 omega, input_word 344 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a1 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (192 + k) omega, record_word (208 + k) omega, record_word (224 + k) omega, record_word (240 + k) omega, record_word (608 + k) omega, record_word (624 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 265 omega, input_word 273 omega, input_word 281 omega, input_word 289 omega, input_word 297 omega, input_word 305 omega, input_word 313 omega, input_word 321 omega, input_word 329 omega, input_word 337 omega, input_word 345 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a2 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (192 + k) omega, record_word (208 + k) omega, record_word (224 + k) omega, record_word (240 + k) omega, record_word (608 + k) omega, record_word (624 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 266 omega, input_word 274 omega, input_word 282 omega, input_word 290 omega, input_word 298 omega, input_word 306 omega, input_word 314 omega, input_word 322 omega, input_word 330 omega, input_word 338 omega, input_word 346 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a3 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (192 + k) omega, record_word (208 + k) omega, record_word (224 + k) omega, record_word (240 + k) omega, record_word (608 + k) omega, record_word (624 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 267 omega, input_word 275 omega, input_word 283 omega, input_word 291 omega, input_word 299 omega, input_word 307 omega, input_word 315 omega, input_word 323 omega, input_word 331 omega, input_word 339 omega, input_word 347 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a4 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (192 + k) omega, record_word (208 + k) omega, record_word (224 + k) omega, record_word (240 + k) omega, record_word (608 + k) omega, record_word (624 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 268 omega, input_word 276 omega, input_word 284 omega, input_word 292 omega, input_word 300 omega, input_word 308 omega, input_word 316 omega, input_word 324 omega, input_word 332 omega, input_word 340 omega, input_word 348 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a5 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (192 + k) omega, record_word (208 + k) omega, record_word (224 + k) omega, record_word (240 + k) omega, record_word (608 + k) omega, record_word (624 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 269 omega, input_word 277 omega, input_word 285 omega, input_word 293 omega, input_word 301 omega, input_word 309 omega, input_word 317 omega, input_word 325 omega, input_word 333 omega, input_word 341 omega, input_word 349 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a6 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (192 + k) omega, record_word (208 + k) omega, record_word (224 + k) omega, record_word (240 + k) omega, record_word (608 + k) omega, record_word (624 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 270 omega, input_word 278 omega, input_word 286 omega, input_word 294 omega, input_word 302 omega, input_word 310 omega, input_word 318 omega, input_word 326 omega, input_word 334 omega, input_word 342 omega, input_word 350 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a7 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (192 + k) omega, record_word (208 + k) omega, record_word (224 + k) omega, record_word (240 + k) omega, record_word (608 + k) omega, record_word (624 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 271 omega, input_word 279 omega, input_word 287 omega, input_word 295 omega, input_word 303 omega, input_word 311 omega, input_word 319 omega, input_word 327 omega, input_word 335 omega, input_word 343 omega, input_word 351 omega) refl)))
+              m31 m30 m28 m27 d29)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+    by_group_2 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 2 0 k)
+        → Lanes (s.vector 1) (λ k. sums to packed input 2 1 k)
+        → Lanes (s.vector 2) (λ k. sums to packed input 2 2 k)
+        → Lanes (s.vector 3) (λ k. sums to packed input 2 3 k)
+        → Lanes (s.vector 4) (λ k. sums to packed input 2 4 k)
+        → Lanes (s.vector 5) (λ k. sums to packed input 2 5 k)
+        → Lanes (s.vector 6) (λ k. sums to packed input 2 6 k)
+        → Lanes (s.vector 7) (λ k. sums to packed input 2 7 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 28) (λ _. 808464432)
+        → Lanes (s.vector 27) (λ _. 128)
+        → Lanes (s.vector 29) (λ k. get_or packed (832 + k) 0)
+        → From this group_2 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_2 s c now a0 a1 a2 a3 a4 a5 a6 a7 m31 m30 m28 m27 d29 =
+        let registers = now.registers in
+        run (
+          within 2 240 omega (
+          within 2 241 omega (
+          within 2 242 omega (
+          within 2 243 omega (
+          within 2 244 omega (
+          within 2 245 omega (
+          within 2 246 omega (
+          within 2 247 omega (
+          within 2 248 omega (
+          within 2 249 omega (
+          within 2 250 omega (
+          within 2 251 omega (
+          within 2 252 omega (
+          within 2 253 omega (
+          within 2 254 omega (
+          within 2 255 omega (
+          within 1 128 omega (
+          within 1 576 omega (
+          within 2 176 omega (
+          within 2 177 omega (
+          within 2 178 omega (
+          within 2 179 omega (
+          within 2 180 omega (
+          within 2 181 omega (
+          within 2 182 omega (
+          within 2 183 omega (
+          within 1 144 omega (
+          within 1 592 omega (
+          within 2 184 omega (
+          within 2 185 omega (
+          within 2 186 omega (
+          within 2 187 omega (
+          within 2 188 omega (
+          within 2 189 omega (
+          within 2 190 omega (
+          within 2 191 omega (
+          within 1 160 omega (
+          within 1 576 omega (
+          within 2 192 omega (
+          within 2 193 omega (
+          within 2 194 omega (
+          within 2 195 omega (
+          within 2 196 omega (
+          within 2 197 omega (
+          within 2 198 omega (
+          within 2 199 omega (
+          within 1 176 omega (
+          within 1 592 omega (
+          within 2 200 omega (
+          within 2 201 omega (
+          within 2 202 omega (
+          within 2 203 omega (
+          within 2 204 omega (
+          within 2 205 omega (
+          within 2 206 omega (
+          within 2 207 omega (
+          within 1 128 omega (
+          within 1 576 omega (
+          within 2 208 omega (
+          within 2 209 omega (
+          within 2 210 omega (
+          within 2 211 omega (
+          within 2 212 omega (
+          within 2 213 omega (
+          within 2 214 omega (
+          within 2 215 omega (
+          within 1 144 omega (
+          within 1 592 omega (
+          within 2 216 omega (
+          within 2 217 omega (
+          within 2 218 omega (
+          within 2 219 omega (
+          within 2 220 omega (
+          within 2 221 omega (
+          within 2 222 omega (
+          within 2 223 omega (
+          within 1 160 omega (
+          within 1 576 omega (
+          within 2 224 omega (
+          within 2 225 omega (
+          within 2 226 omega (
+          within 2 227 omega (
+          within 2 228 omega (
+          within 2 229 omega (
+          within 2 230 omega (
+          within 2 231 omega (
+          within 1 176 omega (
+          within 1 592 omega (
+          within 2 232 omega (
+          within 2 233 omega (
+          within 2 234 omega (
+          within 2 235 omega (
+          within 2 236 omega (
+          within 2 237 omega (
+          within 2 238 omega (
+          within 2 239 omega (
+          within 1 768 omega (
+          within 1 800 omega (
+          within 2 256 omega (
+          within 2 257 omega (
+          within 2 258 omega (
+          within 2 259 omega (
+          within 2 260 omega (
+          within 2 261 omega (
+          within 2 262 omega (
+          within 2 263 omega (
+            by_group_3 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (128 + k) omega, record_word (144 + k) omega, record_word (160 + k) omega, record_word (176 + k) omega, record_word (576 + k) omega, record_word (592 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 176 omega, input_word 184 omega, input_word 192 omega, input_word 200 omega, input_word 208 omega, input_word 216 omega, input_word 224 omega, input_word 232 omega, input_word 240 omega, input_word 248 omega, input_word 256 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a1 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (128 + k) omega, record_word (144 + k) omega, record_word (160 + k) omega, record_word (176 + k) omega, record_word (576 + k) omega, record_word (592 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 177 omega, input_word 185 omega, input_word 193 omega, input_word 201 omega, input_word 209 omega, input_word 217 omega, input_word 225 omega, input_word 233 omega, input_word 241 omega, input_word 249 omega, input_word 257 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a2 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (128 + k) omega, record_word (144 + k) omega, record_word (160 + k) omega, record_word (176 + k) omega, record_word (576 + k) omega, record_word (592 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 178 omega, input_word 186 omega, input_word 194 omega, input_word 202 omega, input_word 210 omega, input_word 218 omega, input_word 226 omega, input_word 234 omega, input_word 242 omega, input_word 250 omega, input_word 258 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a3 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (128 + k) omega, record_word (144 + k) omega, record_word (160 + k) omega, record_word (176 + k) omega, record_word (576 + k) omega, record_word (592 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 179 omega, input_word 187 omega, input_word 195 omega, input_word 203 omega, input_word 211 omega, input_word 219 omega, input_word 227 omega, input_word 235 omega, input_word 243 omega, input_word 251 omega, input_word 259 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a4 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (128 + k) omega, record_word (144 + k) omega, record_word (160 + k) omega, record_word (176 + k) omega, record_word (576 + k) omega, record_word (592 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 180 omega, input_word 188 omega, input_word 196 omega, input_word 204 omega, input_word 212 omega, input_word 220 omega, input_word 228 omega, input_word 236 omega, input_word 244 omega, input_word 252 omega, input_word 260 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a5 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (128 + k) omega, record_word (144 + k) omega, record_word (160 + k) omega, record_word (176 + k) omega, record_word (576 + k) omega, record_word (592 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 181 omega, input_word 189 omega, input_word 197 omega, input_word 205 omega, input_word 213 omega, input_word 221 omega, input_word 229 omega, input_word 237 omega, input_word 245 omega, input_word 253 omega, input_word 261 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a6 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (128 + k) omega, record_word (144 + k) omega, record_word (160 + k) omega, record_word (176 + k) omega, record_word (576 + k) omega, record_word (592 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 182 omega, input_word 190 omega, input_word 198 omega, input_word 206 omega, input_word 214 omega, input_word 222 omega, input_word 230 omega, input_word 238 omega, input_word 246 omega, input_word 254 omega, input_word 262 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a7 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (128 + k) omega, record_word (144 + k) omega, record_word (160 + k) omega, record_word (176 + k) omega, record_word (576 + k) omega, record_word (592 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 183 omega, input_word 191 omega, input_word 199 omega, input_word 207 omega, input_word 215 omega, input_word 223 omega, input_word 231 omega, input_word 239 omega, input_word 247 omega, input_word 255 omega, input_word 263 omega) refl)))
+              m31 m30 m28 m27 d29)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+    by_group_1 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 1 0 k)
+        → Lanes (s.vector 1) (λ k. sums to packed input 1 1 k)
+        → Lanes (s.vector 2) (λ k. sums to packed input 1 2 k)
+        → Lanes (s.vector 3) (λ k. sums to packed input 1 3 k)
+        → Lanes (s.vector 4) (λ k. sums to packed input 1 4 k)
+        → Lanes (s.vector 5) (λ k. sums to packed input 1 5 k)
+        → Lanes (s.vector 6) (λ k. sums to packed input 1 6 k)
+        → Lanes (s.vector 7) (λ k. sums to packed input 1 7 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 28) (λ _. 808464432)
+        → Lanes (s.vector 27) (λ _. 128)
+        → Lanes (s.vector 29) (λ k. get_or packed (832 + k) 0)
+        → From this group_1 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_1 s c now a0 a1 a2 a3 a4 a5 a6 a7 m31 m30 m28 m27 d29 =
+        let registers = now.registers in
+        run (
+          within 2 152 omega (
+          within 2 153 omega (
+          within 2 154 omega (
+          within 2 155 omega (
+          within 2 156 omega (
+          within 2 157 omega (
+          within 2 158 omega (
+          within 2 159 omega (
+          within 2 160 omega (
+          within 2 161 omega (
+          within 2 162 omega (
+          within 2 163 omega (
+          within 2 164 omega (
+          within 2 165 omega (
+          within 2 166 omega (
+          within 2 167 omega (
+          within 1 64 omega (
+          within 1 544 omega (
+          within 2 88 omega (
+          within 2 89 omega (
+          within 2 90 omega (
+          within 2 91 omega (
+          within 2 92 omega (
+          within 2 93 omega (
+          within 2 94 omega (
+          within 2 95 omega (
+          within 1 80 omega (
+          within 1 560 omega (
+          within 2 96 omega (
+          within 2 97 omega (
+          within 2 98 omega (
+          within 2 99 omega (
+          within 2 100 omega (
+          within 2 101 omega (
+          within 2 102 omega (
+          within 2 103 omega (
+          within 1 96 omega (
+          within 1 544 omega (
+          within 2 104 omega (
+          within 2 105 omega (
+          within 2 106 omega (
+          within 2 107 omega (
+          within 2 108 omega (
+          within 2 109 omega (
+          within 2 110 omega (
+          within 2 111 omega (
+          within 1 112 omega (
+          within 1 560 omega (
+          within 2 112 omega (
+          within 2 113 omega (
+          within 2 114 omega (
+          within 2 115 omega (
+          within 2 116 omega (
+          within 2 117 omega (
+          within 2 118 omega (
+          within 2 119 omega (
+          within 1 64 omega (
+          within 1 544 omega (
+          within 2 120 omega (
+          within 2 121 omega (
+          within 2 122 omega (
+          within 2 123 omega (
+          within 2 124 omega (
+          within 2 125 omega (
+          within 2 126 omega (
+          within 2 127 omega (
+          within 1 80 omega (
+          within 1 560 omega (
+          within 2 128 omega (
+          within 2 129 omega (
+          within 2 130 omega (
+          within 2 131 omega (
+          within 2 132 omega (
+          within 2 133 omega (
+          within 2 134 omega (
+          within 2 135 omega (
+          within 1 96 omega (
+          within 1 544 omega (
+          within 2 136 omega (
+          within 2 137 omega (
+          within 2 138 omega (
+          within 2 139 omega (
+          within 2 140 omega (
+          within 2 141 omega (
+          within 2 142 omega (
+          within 2 143 omega (
+          within 1 112 omega (
+          within 1 560 omega (
+          within 2 144 omega (
+          within 2 145 omega (
+          within 2 146 omega (
+          within 2 147 omega (
+          within 2 148 omega (
+          within 2 149 omega (
+          within 2 150 omega (
+          within 2 151 omega (
+          within 1 768 omega (
+          within 1 800 omega (
+          within 2 168 omega (
+          within 2 169 omega (
+          within 2 170 omega (
+          within 2 171 omega (
+          within 2 172 omega (
+          within 2 173 omega (
+          within 2 174 omega (
+          within 2 175 omega (
+            by_group_2 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (64 + k) omega, record_word (80 + k) omega, record_word (96 + k) omega, record_word (112 + k) omega, record_word (544 + k) omega, record_word (560 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 88 omega, input_word 96 omega, input_word 104 omega, input_word 112 omega, input_word 120 omega, input_word 128 omega, input_word 136 omega, input_word 144 omega, input_word 152 omega, input_word 160 omega, input_word 168 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a1 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (64 + k) omega, record_word (80 + k) omega, record_word (96 + k) omega, record_word (112 + k) omega, record_word (544 + k) omega, record_word (560 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 89 omega, input_word 97 omega, input_word 105 omega, input_word 113 omega, input_word 121 omega, input_word 129 omega, input_word 137 omega, input_word 145 omega, input_word 153 omega, input_word 161 omega, input_word 169 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a2 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (64 + k) omega, record_word (80 + k) omega, record_word (96 + k) omega, record_word (112 + k) omega, record_word (544 + k) omega, record_word (560 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 90 omega, input_word 98 omega, input_word 106 omega, input_word 114 omega, input_word 122 omega, input_word 130 omega, input_word 138 omega, input_word 146 omega, input_word 154 omega, input_word 162 omega, input_word 170 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a3 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (64 + k) omega, record_word (80 + k) omega, record_word (96 + k) omega, record_word (112 + k) omega, record_word (544 + k) omega, record_word (560 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 91 omega, input_word 99 omega, input_word 107 omega, input_word 115 omega, input_word 123 omega, input_word 131 omega, input_word 139 omega, input_word 147 omega, input_word 155 omega, input_word 163 omega, input_word 171 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a4 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (64 + k) omega, record_word (80 + k) omega, record_word (96 + k) omega, record_word (112 + k) omega, record_word (544 + k) omega, record_word (560 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 92 omega, input_word 100 omega, input_word 108 omega, input_word 116 omega, input_word 124 omega, input_word 132 omega, input_word 140 omega, input_word 148 omega, input_word 156 omega, input_word 164 omega, input_word 172 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a5 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (64 + k) omega, record_word (80 + k) omega, record_word (96 + k) omega, record_word (112 + k) omega, record_word (544 + k) omega, record_word (560 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 93 omega, input_word 101 omega, input_word 109 omega, input_word 117 omega, input_word 125 omega, input_word 133 omega, input_word 141 omega, input_word 149 omega, input_word 157 omega, input_word 165 omega, input_word 173 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a6 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (64 + k) omega, record_word (80 + k) omega, record_word (96 + k) omega, record_word (112 + k) omega, record_word (544 + k) omega, record_word (560 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 94 omega, input_word 102 omega, input_word 110 omega, input_word 118 omega, input_word 126 omega, input_word 134 omega, input_word 142 omega, input_word 150 omega, input_word 158 omega, input_word 166 omega, input_word 174 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a7 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (64 + k) omega, record_word (80 + k) omega, record_word (96 + k) omega, record_word (112 + k) omega, record_word (544 + k) omega, record_word (560 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 95 omega, input_word 103 omega, input_word 111 omega, input_word 119 omega, input_word 127 omega, input_word 135 omega, input_word 143 omega, input_word 151 omega, input_word 159 omega, input_word 167 omega, input_word 175 omega) refl)))
+              m31 m30 m28 m27 d29)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+    by_group_0 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 0 0 k)
+        → Lanes (s.vector 1) (λ k. sums to packed input 0 1 k)
+        → Lanes (s.vector 2) (λ k. sums to packed input 0 2 k)
+        → Lanes (s.vector 3) (λ k. sums to packed input 0 3 k)
+        → Lanes (s.vector 4) (λ k. sums to packed input 0 4 k)
+        → Lanes (s.vector 5) (λ k. sums to packed input 0 5 k)
+        → Lanes (s.vector 6) (λ k. sums to packed input 0 6 k)
+        → Lanes (s.vector 7) (λ k. sums to packed input 0 7 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 28) (λ _. 808464432)
+        → Lanes (s.vector 27) (λ _. 128)
+        → Lanes (s.vector 29) (λ k. get_or packed (832 + k) 0)
+        → From this group_0 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_0 s c now a0 a1 a2 a3 a4 a5 a6 a7 m31 m30 m28 m27 d29 =
+        let registers = now.registers in
+        run (
+          within 2 64 omega (
+          within 2 65 omega (
+          within 2 66 omega (
+          within 2 67 omega (
+          within 2 68 omega (
+          within 2 69 omega (
+          within 2 70 omega (
+          within 2 71 omega (
+          within 2 72 omega (
+          within 2 73 omega (
+          within 2 74 omega (
+          within 2 75 omega (
+          within 2 76 omega (
+          within 2 77 omega (
+          within 2 78 omega (
+          within 2 79 omega (
+          within 1 0 omega (
+          within 1 512 omega (
+          within 2 0 omega (
+          within 2 1 omega (
+          within 2 2 omega (
+          within 2 3 omega (
+          within 2 4 omega (
+          within 2 5 omega (
+          within 2 6 omega (
+          within 2 7 omega (
+          within 1 16 omega (
+          within 1 528 omega (
+          within 2 8 omega (
+          within 2 9 omega (
+          within 2 10 omega (
+          within 2 11 omega (
+          within 2 12 omega (
+          within 2 13 omega (
+          within 2 14 omega (
+          within 2 15 omega (
+          within 1 32 omega (
+          within 1 512 omega (
+          within 2 16 omega (
+          within 2 17 omega (
+          within 2 18 omega (
+          within 2 19 omega (
+          within 2 20 omega (
+          within 2 21 omega (
+          within 2 22 omega (
+          within 2 23 omega (
+          within 1 48 omega (
+          within 1 528 omega (
+          within 2 24 omega (
+          within 2 25 omega (
+          within 2 26 omega (
+          within 2 27 omega (
+          within 2 28 omega (
+          within 2 29 omega (
+          within 2 30 omega (
+          within 2 31 omega (
+          within 1 0 omega (
+          within 1 512 omega (
+          within 2 32 omega (
+          within 2 33 omega (
+          within 2 34 omega (
+          within 2 35 omega (
+          within 2 36 omega (
+          within 2 37 omega (
+          within 2 38 omega (
+          within 2 39 omega (
+          within 1 16 omega (
+          within 1 528 omega (
+          within 2 40 omega (
+          within 2 41 omega (
+          within 2 42 omega (
+          within 2 43 omega (
+          within 2 44 omega (
+          within 2 45 omega (
+          within 2 46 omega (
+          within 2 47 omega (
+          within 1 32 omega (
+          within 1 512 omega (
+          within 2 48 omega (
+          within 2 49 omega (
+          within 2 50 omega (
+          within 2 51 omega (
+          within 2 52 omega (
+          within 2 53 omega (
+          within 2 54 omega (
+          within 2 55 omega (
+          within 1 48 omega (
+          within 1 528 omega (
+          within 2 56 omega (
+          within 2 57 omega (
+          within 2 58 omega (
+          within 2 59 omega (
+          within 2 60 omega (
+          within 2 61 omega (
+          within 2 62 omega (
+          within 2 63 omega (
+          within 1 768 omega (
+          within 1 800 omega (
+          within 2 80 omega (
+          within 2 81 omega (
+          within 2 82 omega (
+          within 2 83 omega (
+          within 2 84 omega (
+          within 2 85 omega (
+          within 2 86 omega (
+          within 2 87 omega (
+            by_group_1 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (0 + k) omega, record_word (16 + k) omega, record_word (32 + k) omega, record_word (48 + k) omega, record_word (512 + k) omega, record_word (528 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 0 omega, input_word 8 omega, input_word 16 omega, input_word 24 omega, input_word 32 omega, input_word 40 omega, input_word 48 omega, input_word 56 omega, input_word 64 omega, input_word 72 omega, input_word 80 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a1 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (0 + k) omega, record_word (16 + k) omega, record_word (32 + k) omega, record_word (48 + k) omega, record_word (512 + k) omega, record_word (528 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 1 omega, input_word 9 omega, input_word 17 omega, input_word 25 omega, input_word 33 omega, input_word 41 omega, input_word 49 omega, input_word 57 omega, input_word 65 omega, input_word 73 omega, input_word 81 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a2 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (0 + k) omega, record_word (16 + k) omega, record_word (32 + k) omega, record_word (48 + k) omega, record_word (512 + k) omega, record_word (528 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 2 omega, input_word 10 omega, input_word 18 omega, input_word 26 omega, input_word 34 omega, input_word 42 omega, input_word 50 omega, input_word 58 omega, input_word 66 omega, input_word 74 omega, input_word 82 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a3 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (0 + k) omega, record_word (16 + k) omega, record_word (32 + k) omega, record_word (48 + k) omega, record_word (512 + k) omega, record_word (528 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 3 omega, input_word 11 omega, input_word 19 omega, input_word 27 omega, input_word 35 omega, input_word 43 omega, input_word 51 omega, input_word 59 omega, input_word 67 omega, input_word 75 omega, input_word 83 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a4 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (0 + k) omega, record_word (16 + k) omega, record_word (32 + k) omega, record_word (48 + k) omega, record_word (512 + k) omega, record_word (528 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 4 omega, input_word 12 omega, input_word 20 omega, input_word 28 omega, input_word 36 omega, input_word 44 omega, input_word 52 omega, input_word 60 omega, input_word 68 omega, input_word 76 omega, input_word 84 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a5 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (0 + k) omega, record_word (16 + k) omega, record_word (32 + k) omega, record_word (48 + k) omega, record_word (512 + k) omega, record_word (528 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 5 omega, input_word 13 omega, input_word 21 omega, input_word 29 omega, input_word 37 omega, input_word 45 omega, input_word 53 omega, input_word 61 omega, input_word 69 omega, input_word 77 omega, input_word 85 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a6 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (0 + k) omega, record_word (16 + k) omega, record_word (32 + k) omega, record_word (48 + k) omega, record_word (512 + k) omega, record_word (528 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 6 omega, input_word 14 omega, input_word 22 omega, input_word 30 omega, input_word 38 omega, input_word 46 omega, input_word 54 omega, input_word 62 omega, input_word 70 omega, input_word 78 omega, input_word 86 omega) refl)))
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a7 k is_in, mod_again, m31 k is_in, m30 k is_in, m28 k is_in, m27 k is_in, d29 k is_in, record_word (0 + k) omega, record_word (16 + k) omega, record_word (32 + k) omega, record_word (48 + k) omega, record_word (512 + k) omega, record_word (528 + k) omega, record_word (768 + k) omega, record_word (800 + k) omega, input_word 7 omega, input_word 15 omega, input_word 23 omega, input_word 31 omega, input_word 39 omega, input_word 47 omega, input_word 55 omega, input_word 63 omega, input_word 71 omega, input_word 79 omega, input_word 87 omega) refl)))
+              m31 m30 m28 m27 d29)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+  wanted-lt : (i : ℕ) → wanted i < 4294967296
+  unfolding sums group_value fma32
+  wanted-lt i = value-lt _
+
+  pub implements :
+      AreValid arguments
+      → (length to ≡ 128) × (length packed ≡ 848) × (length input ≡ 704)
+      → Implements (assembly.multiply-body {𝓁}) arguments none
+          λ _ left. (i : ℕ) → i < length to → get_or left.0 i 0 ≡ wanted i
+  unfolding sums
+  implements valid same_length = record {
+    result = tt;
+    left = (tabulated (length to) wanted, tt);
+    is_valid =
+        (tt, ((length-tabulated _ _,
+          λ i is_in. rw (get_or-tabulated _ wanted i is_in) (wanted-lt i)), tt));
+    is_allowed = get_or-tabulated _ wanted;
+    is_only = λ _ others fit each.
+        let same = is_tabulated _ wanted others.0 fit.1.0.0 each in (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        let loaded_word : (j : ℕ) → j < 848 → get_or packed j 0 % 4294967296 ≡ get_or packed j 0 =
+          λ j is_in. grind_qf only (valid.1.0.1 j omega) in
+        let loaded_sum : (j : ℕ) → j < 128 → get_or to j 0 % 4294967296 ≡ get_or to j 0 =
+          λ j is_in. grind_qf only (valid.0.1 j omega) in
+        within 1 832 omega ( within 0 0 omega ( within 0 16 omega ( within 0 32 omega ( within 0 48 omega ( within 0 64 omega ( within 0 80 omega ( within 0 96 omega ( within 0 112 omega ( by_group_0 valid entry omega _ _
+            (record { kept = refl; registers = omega; has_packed = λ _. refl; has_input = λ _. refl; has_to = λ _. refl; })
+            (λ k is_in. simp lane-joined (loaded_sum (0 + k) omega))
+            (λ k is_in. simp lane-joined (loaded_sum (16 + k) omega))
+            (λ k is_in. simp lane-joined (loaded_sum (32 + k) omega))
+            (λ k is_in. simp lane-joined (loaded_sum (48 + k) omega))
+            (λ k is_in. simp lane-joined (loaded_sum (64 + k) omega))
+            (λ k is_in. simp lane-joined (loaded_sum (80 + k) omega))
+            (λ k is_in. simp lane-joined (loaded_sum (96 + k) omega))
+            (λ k is_in. simp lane-joined (loaded_sum (112 + k) omega))
+            (λ k is_in. simp lane-joined refl)
+            (λ k is_in. simp lane-joined refl)
+            (λ k is_in. simp lane-joined refl)
+            (λ k is_in. simp lane-joined refl)
+            (λ k is_in. simp lane-joined (loaded_word (832 + k) omega)))))))))));
+  }

@@ -1,0 +1,214 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+mod Tile
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleAssembly.Floats use first_nan, result, value
+from RattleAssembly.Operands use width32
+from RattleIeee.Arithmetic use mul, mul_add
+from RattleIeee.Bits use of_bits, of_fields, to_bits
+from RattleIeee.Float use Float, binary32, canonical_nan, canonicalize, fin, inf, is_nan, nan
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleSep.Proofs.Ieee.Bits use odd_no_nan, to_bits-of_bits
+from RattleSep.Proofs.Ieee.Nan use is_nan-of_int
+use Rattle.KERNEL.crate.assembly as assembly
+use Rattle.KERNEL.crate.needs as needs
+from Rattle.KERNEL.specs use cvt32, dot, fma32, group_value, mul32, sums
+from native.List use get_elem?-eq-get_or, get_or-set-ne, get_or-set_same
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+canon_not_nan : (x y : Float) → is_nan y ≡ false → canonicalize x ≡ y → x ≡ y
+canon_not_nan (fin _ _ _) _ _ h = h
+canon_not_nan (inf _) _ _ h = h
+canon_not_nan (nan _ _ _) y no_nan h = absurd (grind_qf only (no_nan, ap is_nan h))
+
+is_nan_canon : (x : Float) → is_nan (canonicalize x) ≡ is_nan x
+is_nan_canon (fin _ _ _) = refl
+is_nan_canon (inf _) = refl
+is_nan_canon (nan _ _ _) = refl
+
+mul_canon : (x y : Float) → mul binary32 (canonicalize x) (canonicalize y) ≡ mul binary32 x y
+mul_canon (nan _ _ _) _ = refl
+mul_canon (fin _ _ _) (nan _ _ _) = refl
+mul_canon (inf _) (nan _ _ _) = refl
+mul_canon (fin _ _ _) (fin _ _ _) = refl
+mul_canon (fin _ _ _) (inf _) = refl
+mul_canon (inf _) (fin _ _ _) = refl
+mul_canon (inf _) (inf _) = refl
+
+first_nan_cons_yes : (x : Float) (xs : List Float) → is_nan x ≡ true → first_nan (x ∷ xs) ≡ first_nan [ x ]
+first_nan_cons_yes (nan _ _ _) _ _ = refl
+first_nan_cons_yes (fin _ _ _) _ h = absurd (grind_qf only h)
+first_nan_cons_yes (inf _) _ h = absurd (grind_qf only h)
+
+first_nan_cons_no : (x : Float) (xs : List Float) → is_nan x ≡ false → first_nan (x ∷ xs) ≡ first_nan xs
+first_nan_cons_no (fin _ _ _) _ _ = refl
+first_nan_cons_no (inf _) _ _ = refl
+first_nan_cons_no (nan _ _ _) _ h = absurd (grind_qf only h)
+
+pub tile-asm-by_hand {𝓁} : assembly.tile {𝓁}
+tile-asm-by_hand _ to weights input valid same_length =
+    Tile.implements {𝓁} to.old weights.now input.now valid same_length
+
+pub tile-loop-index-preserved {𝓁} : needs.tile-loop-index-preserved-goal {𝓁}
+unfolding sums
+tile-loop-index-preserved known =
+    let (same_end, done, left) = known.loop-index.invariant in
+    (same_end,
+      λ i is_done. grind (get_elem?-eq-get_or {A = ℕ} _ 0, get_or-set-ne, get_or-set_same),
+      λ i is_left is_in. grind get_or-set-ne)
+
+pub tile-returns {𝓁} : needs.tile-returns-goal {𝓁}
+tile-returns known i is_in =
+    grind (known.loop-index.invariant.1, known.loop-index.invariant.2, known.end-to)
+
+pub group_step-returns {𝓁} : needs.group_step-returns-goal {𝓁}
+unfolding group_value dot
+group_step-returns known =
+    grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+
+pub quiet_nan-returns {𝓁} : needs.quiet_nan-returns-goal {𝓁}
+quiet_nan-returns known =
+    let a = known.args.a in
+    let r = known.ranges.a in
+    let hn = known.requires in
+    grind (odd_no_nan 24, r, hn)
+
+pub x86_cvt32-returns {𝓁} : needs.x86_cvt32-returns-goal {𝓁}
+unfolding cvt32
+x86_cvt32-returns known =
+    let a = known.args.a in
+    let ra = known.ranges.a in
+    let s = known.if-a-ge2147483648.signed in
+    let zeq : s ≡ cond (RattleAssembly.Operands.is_negative RattleAssembly.State.size32 a)
+        (negsuc (RattleAssembly.Operands.invert RattleAssembly.State.size32 a)) (pos a) =
+      elim known.if-a-ge2147483648.branch [
+        | inl w ↦ grind_qf only (w.signed-is, w.signed.is, w.if-a-ge2147483648.is, ra)
+        | inr w ↦ grind_qf only (w.signed-is, w.signed.is, w.if-a-ge2147483648.is, ra)
+      ] in
+    let no_nan = is_nan-of_int binary32 s in
+    let eq_f : of_bits binary32 known.to_bits.result ≡ RattleIeee.Convert.of_int binary32 s =
+      canon_not_nan _ _ no_nan (known.to_bits.ensures.value ∙ known.cast-f.ensures.value) in
+    let back : to_bits binary32 (of_bits binary32 known.to_bits.result) ≡ known.to_bits.result =
+      to_bits-of_bits binary32 known.to_bits.result (omega known.to_bits.range) in
+    let bits_eq : known.to_bits.result ≡ to_bits binary32 (RattleIeee.Convert.of_int binary32 s) =
+      sym back ∙ ap (to_bits binary32) eq_f in
+    grind_qf only (bits_eq, zeq, known.to_bits.range)
+
+pub x86_mul32-returns {𝓁} : needs.x86_mul32-returns-goal {𝓁}
+unfolding result mul32
+x86_mul32-returns known =
+    let a = known.args.a in
+    let b = known.args.b in
+    let va = of_bits binary32 a in
+    let vb = of_bits binary32 b in
+    let prod_eq : known.r.result ≡ mul binary32 va vb =
+      known.r.is
+        ∙ ap (λ x. mul binary32 x known.from-2.result) (known.from.ensures.value ∙ ap canonicalize known.from_bits.ensures.value)
+        ∙ ap (λ y. mul binary32 (canonicalize va) y) (known.from-2.ensures.value ∙ ap canonicalize known.from_bits-2.ensures.value)
+        ∙ mul_canon va vb in
+    let bits = known.to_bits-bits.result in
+    let cbits : canonicalize (of_bits binary32 bits) ≡ mul binary32 va vb =
+      known.to_bits-bits.ensures.value ∙ prod_eq in
+    let nan_eq : known.is_nan.result ≡ is_nan (mul binary32 va vb) =
+      known.is_nan.ensures.value
+        ∙ ap is_nan known.from_bits-3.ensures.value
+        ∙ sym (is_nan_canon (of_bits binary32 bits))
+        ∙ ap is_nan cbits in
+    elim known.if-is_nan.branch [
+      | inl w ↦
+          let is_n : is_nan (mul binary32 va vb) ≡ true = sym nan_eq ∙ w.if-is_nan.is in
+          let fn_a = w.is_nan-then-is_nan.ensures.value ∙ ap is_nan w.from_bits-then-is_nan.ensures.value in
+          elim w.if-is_nan-then-is_nan.branch [
+            | inl wa ↦
+                let ha : is_nan va ≡ true = sym fn_a ∙ wa.if-is_nan-then-is_nan.is in
+                let step = first_nan_cons_yes va [ vb ] ha in
+                grind_qf only (w.value-is, wa.value-is, wa.quiet_nan.ensures.value, is_n, step)
+            | inr wa ↦
+                let ha : is_nan va ≡ false = sym fn_a ∙ wa.if-is_nan-then-is_nan.is in
+                let step1 = first_nan_cons_no va [ vb ] ha in
+                let fn_b = wa.is_nan-else-is_nan.ensures.value ∙ ap is_nan wa.from_bits-else-is_nan.ensures.value in
+                elim wa.if-is_nan-else-is_nan.branch [
+                  | inl wb ↦
+                      let hb : is_nan vb ≡ true = sym fn_b ∙ wb.if-is_nan-else-is_nan.is in
+                      grind_qf only (w.value-is, wa.value-is, wb.value-is, wb.quiet_nan-then-is_nan.ensures.value, is_n, step1)
+                  | inr wb ↦
+                      let hb : is_nan vb ≡ false = sym fn_b ∙ wb.if-is_nan-else-is_nan.is in
+                      let step2 = first_nan_cons_no vb [] hb in
+                      grind_qf only (w.value-is, wa.value-is, wb.value-is, is_n, step1, step2)
+                ]
+          ]
+      | inr w ↦
+          let no_n : is_nan (mul binary32 va vb) ≡ false = sym nan_eq ∙ w.if-is_nan.is in
+          let eq_f : of_bits binary32 bits ≡ mul binary32 va vb = canon_not_nan _ _ no_n cbits in
+          let back : to_bits binary32 (of_bits binary32 bits) ≡ bits =
+            to_bits-of_bits binary32 bits (omega known.to_bits-bits.range) in
+          let bits_eq : bits ≡ to_bits binary32 (mul binary32 va vb) = sym back ∙ ap (to_bits binary32) eq_f in
+          grind_qf only (w.value-is, bits_eq, no_n, known.to_bits-bits.range)
+    ]
+
+pub x86_fma32-returns {𝓁} : needs.x86_fma32-returns-goal {𝓁}
+unfolding result fma32
+x86_fma32-returns known =
+    let a = known.args.a in
+    let b = known.args.b in
+    let old = known.args.old in
+    let va = of_bits binary32 a in
+    let vb = of_bits binary32 b in
+    let vo = of_bits binary32 old in
+    let target = mul_add binary32 va vb vo in
+    let c_eq : canonicalize known.mul_add-r.result ≡ target =
+      known.mul_add-r.ensures.value
+        ∙ ap (λ x. mul_add binary32 x known.from_bits-2.result known.from_bits-3.result) known.from_bits.ensures.value
+        ∙ ap (λ y. mul_add binary32 va y known.from_bits-3.result) known.from_bits-2.ensures.value
+        ∙ ap (λ z. mul_add binary32 va vb z) known.from_bits-3.ensures.value in
+    let nan_eq : known.is_nan.result ≡ is_nan target =
+      known.is_nan.ensures.value ∙ sym (is_nan_canon known.mul_add-r.result) ∙ ap is_nan c_eq in
+    elim known.if-is_nan.branch [
+      | inl w ↦
+          let is_n : is_nan target ≡ true = sym nan_eq ∙ w.if-is_nan.is in
+          let fn_a = w.is_nan-then-is_nan.ensures.value ∙ ap is_nan w.from_bits-then-is_nan.ensures.value in
+          elim w.if-is_nan-then-is_nan.branch [
+            | inl wa ↦
+                let ha : is_nan va ≡ true = sym fn_a ∙ wa.if-is_nan-then-is_nan.is in
+                let step = first_nan_cons_yes va [ vb, vo ] ha in
+                grind_qf only (w.value-is, wa.value-is, wa.quiet_nan.ensures.value, is_n, step)
+            | inr wa ↦
+                let ha : is_nan va ≡ false = sym fn_a ∙ wa.if-is_nan-then-is_nan.is in
+                let step1 = first_nan_cons_no va [ vb, vo ] ha in
+                let fn_b = wa.is_nan-else-is_nan.ensures.value ∙ ap is_nan wa.from_bits-else-is_nan.ensures.value in
+                elim wa.if-is_nan-else-is_nan.branch [
+                  | inl wb ↦
+                      let hb : is_nan vb ≡ true = sym fn_b ∙ wb.if-is_nan-else-is_nan.is in
+                      let step2 = first_nan_cons_yes vb [ vo ] hb in
+                      grind_qf only (w.value-is, wa.value-is, wb.value-is, wb.quiet_nan-then-is_nan.ensures.value, is_n, step1, step2)
+                  | inr wb ↦
+                      let hb : is_nan vb ≡ false = sym fn_b ∙ wb.if-is_nan-else-is_nan.is in
+                      let step2 = first_nan_cons_no vb [ vo ] hb in
+                      let fn_o = wb.is_nan-else-is_nan-2.ensures.value ∙ ap is_nan wb.from_bits-else-is_nan-2.ensures.value in
+                      elim wb.if-is_nan-else-is_nan-2.branch [
+                        | inl wo ↦
+                            let ho : is_nan vo ≡ true = sym fn_o ∙ wo.if-is_nan-else-is_nan-2.is in
+                            grind_qf only (w.value-is, wa.value-is, wb.value-is, wo.value-is, wo.quiet_nan-then-is_nan-2.ensures.value, is_n, step1, step2)
+                        | inr wo ↦
+                            let ho : is_nan vo ≡ false = sym fn_o ∙ wo.if-is_nan-else-is_nan-2.is in
+                            let step3 = first_nan_cons_no vo [] ho in
+                            grind_qf only (w.value-is, wa.value-is, wb.value-is, wo.value-is, is_n, step1, step2, step3)
+                      ]
+                ]
+          ]
+      | inr w ↦
+          let no_n : is_nan target ≡ false = sym nan_eq ∙ w.if-is_nan.is in
+          let eq_f : known.mul_add-r.result ≡ target = canon_not_nan _ _ no_n c_eq in
+          let bits_eq : w.to_bits.result ≡ to_bits binary32 target =
+            w.to_bits.ensures.value ∙ ap (to_bits binary32) eq_f in
+          grind_qf only (w.value-is, bits_eq, no_n, w.to_bits.range)
+    ]
+
+pub accumulate-returns {𝓁} : needs.accumulate-returns-goal {𝓁}
+unfolding RattleAssembly.State.lane
+accumulate-returns known = grind_qf

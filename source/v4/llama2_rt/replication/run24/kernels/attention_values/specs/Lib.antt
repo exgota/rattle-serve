@@ -1,0 +1,40 @@
+-- attention_values: see the kernel generator's attention.py for the layout of the slices.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from RattleAssembly.Floats use first_nan, fused, on_floats, roles231, sum, value
+from RattleAssembly.Operands use width32
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use binary32, is_nan
+from native.List use get_or, length
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub is_nan_f32 : ℕ → Bool
+is_nan_f32 a = is_nan (value width32 a)
+
+abbrev pub quiet_bits : ℕ → ℕ
+quiet_bits a = to_bits binary32 (first_nan [ value width32 a ]) % 4294967296
+
+unfoldable pub fma32 : ℕ → ℕ → ℕ → ℕ
+fma32 old a b = on_floats (fused false false roles231) width32 old a b % 4294967296
+
+-- One output after `rows` rows: each row adds its value times the query's weight, with one rounding.
+unfoldable pub mixed : List ℕ → List ℕ → List ℕ → (q dimension rows : ℕ) → ℕ
+mixed to weights values q dimension zero = get_or to (q * 128 + dimension) 0
+mixed to weights values q dimension (suc t) =
+    fma32 (mixed to weights values q dimension t) (get_or weights (t * 16 + q) 0)
+      (get_or values (t * 128 + dimension) 0)
+
+abbrev pub result_at : List ℕ → List ℕ → List ℕ → ℕ → ℕ
+result_at to weights values i = mixed to weights values (i / 128) (i % 128) (length values / 128)
+
+abbrev pub IsResult : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+IsResult to weights values result =
+    (i : ℕ) → i < length to → get_or result i 0 ≡ result_at to weights values i
+
+abbrev pub test : ℕ
+test = 0
+abbrev pub row : ℕ
+row = 1
+abbrev pub finish : ℕ
+finish = 2

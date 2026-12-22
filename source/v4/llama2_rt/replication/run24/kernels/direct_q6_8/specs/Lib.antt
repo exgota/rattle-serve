@@ -1,0 +1,115 @@
+-- direct_q6_8: 8 positions by one record of 16 rows by 256 weights.
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from RattleAssembly.Floats use first_nan, from_integer, fused, of_float, on_floats, product, roles231, value
+from RattleAssembly.Operands use sign_extended, width32
+from RattleAssembly.State use size32, size8
+from RattleAssembly.Wide use byte_products
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use binary32, is_nan
+from native.List use get_or, length
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub extended : ℕ → ℕ
+extended = sign_extended size8 size32
+
+abbrev pub is_nan_f32 : ℕ → Bool
+is_nan_f32 a = is_nan (value width32 a)
+
+abbrev pub quiet_bits : ℕ → ℕ
+quiet_bits a = to_bits binary32 (first_nan [ value width32 a ]) % 4294967296
+
+abbrev pub add_word : ℕ → ℕ → ℕ → ℕ
+add_word sum a b = (sum + byte_products a b) % 4294967296
+
+unfoldable pub cvt32 : ℕ → ℕ
+cvt32 a = of_float from_integer width32 a % 4294967296
+
+unfoldable pub mul32 : ℕ → ℕ → ℕ
+mul32 a b = on_floats product width32 0 a b % 4294967296
+
+unfoldable pub fma32 : ℕ → ℕ → ℕ → ℕ
+fma32 old a b = on_floats (fused false false roles231) width32 old a b % 4294967296
+
+-- The low four bits of the four codes in a word.
+abbrev pub low_bits : (word quad : ℕ) → ℕ
+low_bits word quad =
+    bit_and (cond (ltb quad 4) word (word / 16 % 4294967296)) 252645135 % 4294967296
+
+-- The two high bits of the four codes in a word, in place.
+abbrev pub pair_shifted : (word quad : ℕ) → ℕ
+pair_shifted word quad =
+    cond (ltb quad 2) word (cond (ltb quad 4) (word / 4 % 4294967296)
+      (cond (ltb quad 6) (word / 16 % 4294967296) (word / 64 % 4294967296)))
+
+abbrev pub high_bits : (word quad : ℕ) → ℕ
+high_bits word quad =
+    bit_and (pair_shifted word quad * 16 % 4294967296) 808464432 % 4294967296
+
+-- Four codes of row `lane`, one in each byte.
+abbrev pub code : List ℕ → (g quad lane : ℕ) → ℕ
+code packed g quad lane =
+    bit_or (low_bits (get_or packed (g * 64 + quad % 4 * 16 + lane) 0) quad)
+      (high_bits (get_or packed (512 + g * 32 + quad % 2 * 16 + lane) 0) quad) % 4294967296
+
+-- One byte of a word: the small integer of group g.
+abbrev pub byte_shifted : (word g : ℕ) → ℕ
+byte_shifted word g =
+    cond (eqb (g % 4) 0) word (cond (eqb (g % 4) 1) (word / 256 % 4294967296)
+      (cond (eqb (g % 4) 2) (word / 65536 % 4294967296) (word / 16777216 % 4294967296)))
+
+abbrev pub byte_of : (word g : ℕ) → ℕ
+byte_of word g = bit_and (byte_shifted word g) 255 % 4294967296
+
+-- The multiplier (kind 0) or the bias (kind 1) of row `lane` in group g.
+abbrev pub rate : List ℕ → (g kind lane : ℕ) → ℕ
+rate packed g kind lane =
+    let byte = byte_of (get_or packed (768 + kind * 32 + g / 4 * 16 + lane) 0) g in
+    mul32 (get_or packed (832 + lane) 0) (cvt32 ((byte + 4294967296 - 128) % 4294967296))
+
+-- `quads` 4-byte words of codes from quad `first` on, against as many of one position's inputs.
+unfoldable pub dot : List ℕ → List ℕ → (g first p lane start quads : ℕ) → ℕ
+dot packed input g first p lane start zero = start
+dot packed input g first p lane start (suc q) =
+    add_word (dot packed input g first p lane start q) (code packed g (first + q) lane)
+      (get_or input (g * 88 + (first + q) * 8 + p) 0)
+
+-- s + scale * (sum * multiplier + other * bias), with one rounding for each operation.
+unfoldable pub group_value : List ℕ → List ℕ → (g p lane s : ℕ) → ℕ
+group_value packed input g p lane s =
+    let total = dot packed input g 0 p lane (get_or input (g * 88 + 64 + p) 0) 4 in
+    let bias = mul32 (cvt32 (dot packed input g 4 p lane (get_or input (g * 88 + 72 + p) 0) 4)) (rate packed g 1 lane) in
+    let value = fma32 bias (cvt32 total) (rate packed g 0 lane) in
+    fma32 s (get_or input (g * 88 + 80 + p) 0) value
+
+unfoldable pub sums : List ℕ → List ℕ → List ℕ → (groups p lane : ℕ) → ℕ
+sums to packed input zero p lane = get_or to (p * 16 + lane) 0
+sums to packed input (suc g) p lane = group_value packed input g p lane (sums to packed input g p lane)
+
+abbrev pub direct_out : List ℕ → List ℕ → List ℕ → ℕ → ℕ
+direct_out to packed input i = sums to packed input 8 (i / 16) (i % 16)
+
+abbrev pub IsProduct : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+IsProduct to packed input result =
+    (i : ℕ) → i < length to → get_or result i 0 ≡ direct_out to packed input i
+
+abbrev pub group_0 : ℕ
+group_0 = 0
+abbrev pub group_1 : ℕ
+group_1 = 1
+abbrev pub group_2 : ℕ
+group_2 = 2
+abbrev pub group_3 : ℕ
+group_3 = 3
+abbrev pub group_4 : ℕ
+group_4 = 4
+abbrev pub group_5 : ℕ
+group_5 = 5
+abbrev pub group_6 : ℕ
+group_6 = 6
+abbrev pub group_7 : ℕ
+group_7 = 7
+abbrev pub finish : ℕ
+finish = 8

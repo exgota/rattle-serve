@@ -3,5 +3,5 @@ rattle_library(
     name = "protocol",
     visibility = ["//llama2_rt:__subpackages__"],
     processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
-    deps = ["//library/std", "//llama2_rt/replication/run29_v05/v4/llama2_rt/replication/v02_product/json_grammar"],
+    deps = ["//library/std", "//llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar"],
 )

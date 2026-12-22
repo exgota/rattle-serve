@@ -2,13 +2,14 @@ use llama2_quantized_format::Matrix;
 use qwen_weights::Matrix as Weights;
 use llama2_kernels::{number, scalar};
 use std::num::{MaybeNan, casts::FloatCast};
-use std::simd::{u8x16,u32x16, f32x16, StdFloat};
+use std::simd::{u32x16, f32x16, StdFloat};
 
 fn packed(weights: &Weights) -> bool {
     qwen_weights::groups(weights).checked_mul(4) == Some(weights.codes.len())
 }
 
 pub fn embedding(output: &mut [f32], weights: &Weights, token: usize) -> Option<()> {
+    if crate::records::holds(weights) { return crate::records::embedding(output, weights, token); }
     if output.len() % 32 != 0 { return None; }
     let start = (token / 16).checked_mul(output.len() / 32)?.checked_mul(16)?;
     let narrow = packed(weights);
@@ -19,22 +20,10 @@ pub fn embedding(output: &mut [f32], weights: &Weights, token: usize) -> Option<
         let byte = word.to_le_bytes()[index % 4];
         let code = if narrow {
             let nibble = if index % 32 < 16 { byte % 16 } else { byte >> 4 };
-            nibble as i32 - if weights.kind == 3 || weights.kind == 12 { 0 } else { 8 }
-        } else { byte as i32 - if weights.kind == 14 { 32 } else if weights.kind == 13 { 0 } else { 128 } };
+            nibble as i32 - if weights.kind == 3 { 0 } else { 8 }
+        } else { byte as i32 - if weights.kind == 13 { 0 } else { 128 } };
         let value: MaybeNan<f32> = FloatCast::cast(code);
         let slot = group.checked_add(token % 16)?;
-        if weights.kind==12 || weights.kind==14 {
-            let idx=(slot/128).checked_mul(16)?.checked_add(slot%16)?;
-            let first=*weights.coefficients.get(slot)? as i32;
-            let second=*weights.biases.get(slot)? as i32;
-            let factor=if weights.kind==14 { (if index%32<16 { first } else { second })-128 } else { first };
-            let f:MaybeNan<f32>=FloatCast::cast(factor);
-            let m:MaybeNan<f32>=FloatCast::cast(second);
-            let rate=number(*weights.scales.get(idx)?)*f;
-            let bias=if weights.kind==12 { number(*weights.secondary.get(idx)?)*m } else { number(0.0) };
-            output[index]=scalar(value*rate+bias);
-            continue;
-        }
         let scale=*weights.scales.get(slot)?;
         let minimum=if weights.kind==3 || weights.kind==13 { *weights.secondary.get(slot)? } else {0.0};
         output[index] = scalar(value * number(scale) + number(minimum));
@@ -133,129 +122,71 @@ pub struct SinglePanel {
     pub groups: usize,
     pub activation: Vec<u32>,
     pub scales: Vec<f32>,
-    pub low_bias: Vec<u32>,
-    pub high_bias: Vec<u32>,
     pub row_sums: Vec<f32>,
 }
 
-pub fn pack_single(input: &Matrix, need_main: bool, need_six: bool) -> Option<SinglePanel> {
+pub fn pack_single(input: &Matrix) -> Option<SinglePanel> {
     let groups = input.scales.len();
     if input.codes.len() != groups.checked_mul(32)? { return None; }
     let mut activation = Vec::new();
     let mut scales = Vec::new();
-    let mut low_bias = Vec::new();
-    let mut high_bias = Vec::new();
     let mut row_sums = Vec::new();
     activation.try_reserve_exact(groups.checked_mul(8)?).ok()?;
     scales.try_reserve_exact(groups).ok()?;
     scales.extend_from_slice(&input.scales);
-    if need_main { row_sums.try_reserve_exact(groups).ok()?; }
-    if need_six {
-        low_bias.try_reserve_exact(groups).ok()?;
-        high_bias.try_reserve_exact(groups).ok()?;
-    }
+    row_sums.try_reserve_exact(groups).ok()?;
     let mut bytes = input.codes.as_slice();
     while let Some((chunk, tail)) = bytes.split_first_chunk::<32>() {
-        let mut a = 0i32;
-        let mut b = 0i32;
+        let mut total = 0i32;
         for j in 0..8usize {
             let k = 4 * j;
             let word = u32::from_le_bytes([chunk[k].to_le_bytes()[0],chunk[k+1].to_le_bytes()[0],
                 chunk[k+2].to_le_bytes()[0],chunk[k+3].to_le_bytes()[0]]);
             activation.push(word);
-            let subtotal = (chunk[k] as i32) + (chunk[k+1] as i32) + (chunk[k+2] as i32) + (chunk[k+3] as i32);
-            if j < 4 { a = a.checked_add(subtotal)?; } else { b = b.checked_add(subtotal)?; }
+            total = total.checked_add((chunk[k] as i32) + (chunk[k+1] as i32) + (chunk[k+2] as i32) + (chunk[k+3] as i32))?;
         }
-        if need_main {
-            let value: MaybeNan<f32> = FloatCast::cast(a.checked_add(b)?);
-            row_sums.push(scalar(value));
-        }
-        if need_six {
-            low_bias.push(0x4b400000u32.wrapping_sub(u32::from_le_bytes(a.wrapping_mul(32).to_le_bytes())));
-            high_bias.push(0x4b400000u32.wrapping_sub(u32::from_le_bytes(b.wrapping_mul(32).to_le_bytes())));
-        }
+        let value: MaybeNan<f32> = FloatCast::cast(total);
+        row_sums.push(scalar(value));
         bytes = tail;
     }
-    Some(SinglePanel { groups, activation, scales, low_bias, high_bias, row_sums })
+    Some(SinglePanel { groups, activation, scales, row_sums })
 }
 
+// Rows of a matrix with an explicit scale and intercept for each group: Q4_1 and K5.
 pub fn mixed_rows_packed(mut output: &mut [f32], panel_in: &SinglePanel, weights: &Weights, start: usize, lower: &mut Vec<u32>) -> Option<()> {
     if start % 16 != 0 || output.len() % 16 != 0 { return None; }
-    let six = weights.kind == 14;
     let groups = panel_in.groups;
     let outputs = groups.checked_mul(16)?;
-    let width = groups.checked_mul(if six || weights.kind == 13 { 8usize } else { 4usize })?;
+    let width = groups.checked_mul(if weights.kind == 13 { 8usize } else { 4usize })?;
     let mut codes = weights.codes.get(start.checked_mul(width)?..)?;
-    let needed = if six { outputs.checked_mul(2)? } else { outputs };
-    if lower.len() < needed { lower.try_resize(needed, 0u32).ok()?; }
-    let scratch = lower.get_mut(..needed)?;
+    if lower.len() < outputs { lower.try_resize(outputs, 0u32).ok()?; }
+    let scratch = lower.get_mut(..outputs)?;
     let activation = panel_in.activation.as_slice();
     let scales = panel_in.scales.as_slice();
-    let low_bias = panel_in.low_bias.as_slice();
-    let high_bias = panel_in.high_bias.as_slice();
     let row_sums = panel_in.row_sums.as_slice();
     let mut row_group = (start / 16).checked_mul(groups)?;
 
     while let Some((out, rest)) = output.split_first_chunk_mut::<16>() {
         let (panel, more) = codes.split_at_checked(width.checked_mul(16)?)?;
-        if scratch.len() % 16 != 0 { return None; }
-        if six {
-            if scratch.len().checked_mul(4)? != panel.len() || scratch.len() != activation.len().checked_mul(4)? { return None; }
-            half_1::products(scratch,panel,activation);
+        if scratch.len() % 16 != 0 || scratch.len() != activation.len().checked_mul(2)? { return None; }
+        if weights.kind == 13 {
+            if scratch.len().checked_mul(8)? != panel.len() { return None; }
+            tiles::products(scratch,panel,activation);
         } else {
-            if scratch.len() != activation.len().checked_mul(2)? { return None; }
-            if weights.kind == 13 {
-                if scratch.len().checked_mul(8)? != panel.len() { return None; }
-                tiles::products(scratch,panel,activation);
-            } else {
-                if scratch.len().checked_mul(4)? != panel.len() { return None; }
-                nibbles::products(scratch,panel,activation);
-            }
+            if scratch.len().checked_mul(4)? != panel.len() { return None; }
+            nibbles::products(scratch,panel,activation);
         }
         let mut left: &[u32] = scratch;
         let mut sum = f32x16::splat(0.0);
-        if groups % 8 == 0 {
-            for section in 0..groups / 8 {
-                let g_base = section.checked_mul(8)?;
-                let (ms, bs) = section_rates(weights, row_group.checked_add(g_base)?)?;
-                if six {
-                    for sub in 0..8usize {
-                        let g = g_base.checked_add(sub)?;
-                        let (l, next_l) = left.split_first_chunk::<16>()?;
-                        let (r, next_r) = next_l.split_first_chunk::<16>()?;
-                        left = next_r;
-                        let low = convert(u32x16::from_array(*l), *low_bias.get(g)?);
-                        let other = convert(u32x16::from_array(*r), *high_bias.get(g)?);
-                        let dot = low.mul_add(ms[sub], other * bs[sub]);
-                        sum = dot.mul_add(f32x16::splat(*scales.get(g)?), sum);
-                    }
-                } else {
-                    for sub in 0..8usize {
-                        let g = g_base.checked_add(sub)?;
-                        let (l, next_l) = left.split_first_chunk::<16>()?;
-                        left = next_l;
-                        let low = convert(u32x16::from_array(*l), 0x4b400000u32);
-                        let dot = low.mul_add(ms[sub], f32x16::splat(*row_sums.get(g)?) * bs[sub]);
-                        sum = dot.mul_add(f32x16::splat(*scales.get(g)?), sum);
-                    }
-                }
-            }
-        } else {
-            let mut index = row_group.checked_mul(16)?;
-            for group in 0..groups {
-                let (l, next_l) = left.split_first_chunk::<16>()?;
-                left = next_l;
-                let (first, second) = rates(weights, index)?;
-                let low = convert(u32x16::from_array(*l), if six { *low_bias.get(group)? } else { 0x4b400000u32 });
-                let other = if six {
-                    let (r, next_r) = left.split_first_chunk::<16>()?;
-                    left = next_r;
-                    convert(u32x16::from_array(*r), *high_bias.get(group)?)
-                } else { f32x16::splat(*row_sums.get(group)?) };
-                let dot = low.mul_add(first, other * second);
-                sum = dot.mul_add(f32x16::splat(*scales.get(group)?), sum);
-                index = index.checked_add(16)?;
-            }
+        let mut index = row_group.checked_mul(16)?;
+        for group in 0..groups {
+            let (l, next_l) = left.split_first_chunk::<16>()?;
+            left = next_l;
+            let (first, second) = rates(weights, index)?;
+            let low = convert(u32x16::from_array(*l), 0x4b400000u32);
+            let dot = low.mul_add(first, f32x16::splat(*row_sums.get(group)?) * second);
+            sum = dot.mul_add(f32x16::splat(*scales.get(group)?), sum);
+            index = index.checked_add(16)?;
         }
         *out = sum.to_array();
         row_group = row_group.checked_add(groups)?;
@@ -266,8 +197,8 @@ pub fn mixed_rows_packed(mut output: &mut [f32], panel_in: &SinglePanel, weights
 }
 
 fn mixed_rows(output: &mut [f32], input: &Matrix, weights: &Weights, start: usize) -> Option<()> {
-    let six = weights.kind == 14;
-    let panel = pack_single(input, !six, six)?;
+    if crate::records::holds(weights) { return crate::records::apply(output, input, weights, start, 1, false); }
+    let panel = pack_single(input)?;
     let mut lower = Vec::new();
     mixed_rows_packed(output, &panel, weights, start, &mut lower)
 }
@@ -291,47 +222,19 @@ pub fn unpack(mut row: &[u32], mut expanded: &mut [u32]) -> Option<()> {
 
 
 #[inline(always)]
-pub fn rates(w:&Weights,index:usize)->Option<(f32x16,f32x16)> {
-    if w.kind!=12 && w.kind!=14 {
-        return Some((f32x16::from_array(*w.scales.get(index..)?.split_first_chunk::<16>()?.0),
-            f32x16::from_array(*w.secondary.get(index..)?.split_first_chunk::<16>()?.0)));
-    }
-    let base=(index/128).checked_mul(16)?;
-    let d=f32x16::from_array(*w.scales.get(base..)?.split_first_chunk::<16>()?.0);
-    let m=if w.kind==14 { d } else { f32x16::from_array(*w.secondary.get(base..)?.split_first_chunk::<16>()?.0) };
-    let bias=if w.kind==14 { 0x4b3fff80u32 } else { 0x4b400000u32 };
-    let a=u8x16::from_array(*w.coefficients.get(index..)?.split_first_chunk::<16>()?.0);
-    let b=u8x16::from_array(*w.biases.get(index..)?.split_first_chunk::<16>()?.0);
-    Some((d*convert(a.cast::<u32>(),bias),m*convert(b.cast::<u32>(),bias)))
+fn rates(w:&Weights,index:usize)->Option<(f32x16,f32x16)> {
+    Some((f32x16::from_array(*w.scales.get(index..)?.split_first_chunk::<16>()?.0),
+        f32x16::from_array(*w.secondary.get(index..)?.split_first_chunk::<16>()?.0)))
 }
 
 #[inline(always)]
 pub fn section_rates(w:&Weights,at:usize)->Option<([f32x16;8],[f32x16;8])> {
     let mut ms=[f32x16::splat(0.0);8];
     let mut bs=[f32x16::splat(0.0);8];
-    let base_idx=at.checked_mul(16)?;
-    if w.kind!=12 && w.kind!=14 {
-        let s_slice=w.scales.get(base_idx..)?.split_first_chunk::<128>()?.0;
-        let b_slice=w.secondary.get(base_idx..)?.split_first_chunk::<128>()?.0;
-        for sub in 0..8usize {
-            let off=sub*16;
-            ms[sub]=f32x16::from_array(*s_slice.split_at(off).1.split_first_chunk::<16>()?.0);
-            bs[sub]=f32x16::from_array(*b_slice.split_at(off).1.split_first_chunk::<16>()?.0);
-        }
-        return Some((ms,bs));
-    }
-    let d_base=(base_idx/128).checked_mul(16)?;
-    let d=f32x16::from_array(*w.scales.get(d_base..)?.split_first_chunk::<16>()?.0);
-    let m=if w.kind==14 { d } else { f32x16::from_array(*w.secondary.get(d_base..)?.split_first_chunk::<16>()?.0) };
-    let bias=if w.kind==14 { 0x4b3fff80u32 } else { 0x4b400000u32 };
-    let coeffs=w.coefficients.get(base_idx..)?.split_first_chunk::<128>()?.0;
-    let biases=w.biases.get(base_idx..)?.split_first_chunk::<128>()?.0;
     for sub in 0..8usize {
-        let off=sub*16;
-        let a=u8x16::from_array(*coeffs.split_at(off).1.split_first_chunk::<16>()?.0);
-        let b=u8x16::from_array(*biases.split_at(off).1.split_first_chunk::<16>()?.0);
-        ms[sub]=d*convert(a.cast::<u32>(),bias);
-        bs[sub]=m*convert(b.cast::<u32>(),bias);
+        let (m,b)=rates(w,at.checked_add(sub)?.checked_mul(16)?)?;
+        ms[sub]=m;
+        bs[sub]=b;
     }
     Some((ms,bs))
 }

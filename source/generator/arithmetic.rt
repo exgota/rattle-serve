@@ -1,0 +1,65 @@
+#[total]
+fn quiet_nan(a: u32) -> u32
+    requires { specs.is_nan_f32 a ≡ true }
+    ensures { result ≡ specs.quiet_bits a }
+{
+    (a / 0x0080_0000) * 0x0080_0000 + 0x0040_0000 + (a % 0x0040_0000)
+}
+
+#[total]
+fn x86_cvt32(a: u32) -> u32
+    ensures { result ≡ specs.cvt32 a }
+{
+    let signed: i32 = if a >= 2147483648 { -((4294967295 - a) as i32) - 1 } else { a as i32 };
+    let f: MaybeNan<f32> = FloatCast::cast(signed);
+    f.to_bits()
+}
+
+#[total]
+fn x86_mul32(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.mul32 a b }
+{
+    let r: MaybeNan<f32> = MaybeNan::<f32>::from(f32::from_bits(a)) * MaybeNan::<f32>::from(f32::from_bits(b));
+    let bits = r.to_bits();
+    if f32::from_bits(bits).is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else { 0xffc0_0000 }
+    } else {
+        bits
+    }
+}
+
+#[total]
+fn x86_fma32(old: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.fma32 old a b }
+{
+    let r = f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(old));
+    if r.is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else if f32::from_bits(old).is_nan() { quiet_nan(old) }
+        else { 0xffc0_0000 }
+    } else {
+        r.to_bits()
+    }
+}
+
+#[total]
+fn accumulate(sum: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.add_word sum a b }
+{
+    let p0 = (a % 256) as u64 * extend(b % 256) as u64;
+    let p1 = (a / 256 % 256) as u64 * extend(b / 256 % 256) as u64;
+    let p2 = (a / 65536 % 256) as u64 * extend(b / 65536 % 256) as u64;
+    let p3 = (a / 16777216 % 256) as u64 * extend(b / 16777216 % 256) as u64;
+    ((sum as u64 + p0 + p1 + p2 + p3) % 4294967296) as u32
+}
+
+#[total]
+fn extend(value: u32) -> u32
+    requires { value < 256 }
+    ensures { result ≡ specs.extended value }
+{
+    if value >= 128 { value + 4294967040 } else { value }
+}

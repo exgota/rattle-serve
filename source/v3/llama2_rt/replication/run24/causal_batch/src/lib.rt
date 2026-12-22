@@ -30,8 +30,8 @@ pub struct State {
     up: Vec<f32>,
     query: Vec<f32>,
     attended: Vec<f32>,
-    pub slot_keys: Vec<Vec<f32>>,
-    pub slot_values: Vec<Vec<f32>>,
+    pub slot_keys: Vec<Vec<u16>>,
+    pub slot_values: Vec<Vec<u16>>,
     scores: Vec<f32>,
     pub logits: Vec<f32>,
 }
@@ -67,7 +67,7 @@ pub fn allocate(config: Config, capacity: usize, slots: usize) -> Option<State> 
     })
 }
 
-use batch_workers::{accumulate,attend_rows,activate_rows,Position};
+use batch_workers::{accumulate,attend_rows,activate_rows,narrow_row,Position};
 pub use batch_workers::quantize;
 
 // Qwen uses the two halves of each head, not adjacent coordinates.
@@ -131,7 +131,7 @@ fn rotate_cached(values: &mut [f32], width: usize, interleaved: bool, sines: &[f
 
 // Per-slot KV storage is allocated lazily on first admission, keeping idle slots
 // at zero cost and allowing long contexts within tight RSS budgets.
-// Layout within each layer is head-major: [layer][kv_head][time][head_size].
+// Layout within each layer is head-major: [layer][kv_head][time][head_size], in binary16.
 #[derive(Drop)]
 pub struct Batch {
     pub state:State, scratch:Vec<f32>, first:Vec<u32>, leader_input:Matrix, head_scratch:Vec<f32>,
@@ -194,9 +194,9 @@ fn ensure_rope(batch:&mut Batch,c:Config,max_pos:usize,frequencies:&Option<Vec<f
 fn ensure_slot_kv(batch:&mut Batch,c:Config,slot:usize)->Option<()> {
     if !batch.state.slot_keys.get(slot)?.is_empty() { return Some(()); }
     let cache=batch.capacity.checked_mul(c.layers)?.checked_mul(c.kv_dim)?;
-    cache.checked_mul(8)?;
-    batch.state.slot_keys.get_mut(slot)?.try_resize(cache,0.0).ok()?;
-    batch.state.slot_values.get_mut(slot)?.try_resize(cache,0.0).ok()?;
+    cache.checked_mul(4)?;
+    batch.state.slot_keys.get_mut(slot)?.try_resize(cache,0).ok()?;
+    batch.state.slot_values.get_mut(slot)?.try_resize(cache,0).ok()?;
     Some(())
 }
 
@@ -319,9 +319,8 @@ fn project_batch<'a>(workers: &[Worker<'a>], model: &'a Model, batch: &mut Batch
             let v_src = value.get(src_start..src_end)?;
             let k_dst = slot_k.get_mut(dst_start..dst_end)?;
             let v_dst = slot_v.get_mut(dst_start..dst_end)?;
-            if k_dst.len() != k_src.len() || v_dst.len() != v_src.len() { return None; }
-            k_dst.copy_from_slice(k_src);
-            v_dst.copy_from_slice(v_src);
+            narrow_row(k_dst, k_src)?;
+            narrow_row(v_dst, v_src)?;
         }
     }
     Some(())
@@ -350,6 +349,10 @@ fn finish_layer<'a>(workers: &[Worker<'a>], model: &'a Model, batch: &mut Batch,
         && uses_superblocks(weights.gate.kind) && uses_superblocks(weights.up.kind) && uses_superblocks(weights.down.kind) {
         batch_workers::project_ffn_fused(workers,&mut state.input,&mut batch.scratch,&mut batch.first,
             &mut batch.leader_input,&weights.gate,&weights.up,positions,model.config.hidden)?;
+    } else if positions==1 && uses_superblocks(weights.gate.kind) && uses_superblocks(weights.up.kind) {
+        batch_workers::project_gate_one(workers,&mut state.input,&mut batch.scratch,&mut batch.first,
+            &weights.gate,&weights.up,&mut state.gate)?;
+        encode(&state.gate,&mut state.input,weights.down.kind)?;
     } else {
         if uses_superblocks(weights.gate.kind) && uses_superblocks(weights.up.kind) {
             batch_workers::project_group(workers,&mut state.input,&mut batch.scratch,&mut batch.first,

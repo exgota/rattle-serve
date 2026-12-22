@@ -1,8 +1,0 @@
-load("//bazel:rules.bzl", "rattle_library")
-rattle_library(
-    name = "fused_q4_14",
-    tags = ["manual"],
-    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
-    visibility = ["//llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run24:__subpackages__"],
-    deps = ["//library/std"],
-)

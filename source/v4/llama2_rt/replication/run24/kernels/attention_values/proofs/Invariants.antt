@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.attention_values.crate.given use mix-given
+from Rattle.attention_values.specs use mixed, result_at
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub mix {𝓁} : mix-given {𝓁, _}
+mix = record {
+  loop-index = λ now.
+      let to = now.args.to.old in
+      (now.to.new ≡ now.args.to.new)
+      × ((i : ℕ)
+          → i < now.index
+          → get_or now.to.old i 0 ≡ result_at to now.args.weights.now now.args.values.now i)
+      × ((i : ℕ) → now.index ≤ i → i < length to → get_or now.to.old i 0 ≡ get_or to i 0);
+  loop-index-measure = λ now. 256 - now.index;
+  loop-t = λ now.
+      (now.t ≤ now.rows)
+      × (now.s ≡ mixed now.args.to.old now.args.weights.now now.args.values.now (now.index / 128) (now.index % 128) now.t);
+  loop-t-measure = λ now. now.rows - now.t;
+}

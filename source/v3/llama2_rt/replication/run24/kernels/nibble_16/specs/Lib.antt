@@ -34,13 +34,19 @@ abbrev pub blocks : ℕ
 blocks = 0
 abbrev pub finish : ℕ
 finish = 1
-abbrev pub group_0 : ℕ
-group_0 = 2
-abbrev pub group_2 : ℕ
-group_2 = 3
-abbrev pub group_4 : ℕ
-group_4 = 4
-abbrev pub group_6 : ℕ
-group_6 = 5
-abbrev pub stores : ℕ
-stores = 6
+abbrev pub tile_0 : ℕ
+tile_0 = 2
+abbrev pub rest_0 : ℕ
+rest_0 = 3
+abbrev pub tile_1 : ℕ
+tile_1 = 4
+abbrev pub rest_1 : ℕ
+rest_1 = 5
+abbrev pub tile_2 : ℕ
+tile_2 = 6
+abbrev pub rest_2 : ℕ
+rest_2 = 7
+abbrev pub tile_3 : ℕ
+tile_3 = 8
+abbrev pub rest_3 : ℕ
+rest_3 = 9

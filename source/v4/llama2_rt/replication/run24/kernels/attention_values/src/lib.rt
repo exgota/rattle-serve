@@ -1,0 +1,130 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+// Written by the kernel generator from the schedule `attention_values`. Edit the schedule, not this file.
+
+
+ghost { from Rattle.attention_values.specs use test, row, finish };
+ghost { from RattleAssembly.Mnemonics use add, at, cmp, imm, indexed, jae, jmp, label, mov, r10, r11, r8, r9, rdi, rdx, ret, vfmadd231ps, vmovdqu32, vpbroadcastd, vzeroupper, zmm0, zmm1, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, zmm16, zmm17, zmm18, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, zmm8, zmm9, machine_code };
+
+// `attention_values`: what 2 queries of such a panel take from any number of value rows.
+//     to       [query][dimension]     running sums
+//     weights  [row][lane], from the lane of the first query on, up to the second query in the last row
+//     values   [row][dimension]
+#[total]
+pub asm fn mix(to: &mut [u32], weights: &[u32], values: &[u32])
+    requires { (length to.old ≡ 256) × (8 * (length weights.now + 14) ≡ length values.now) × (length values.now % 128 ≡ 0) }
+    ensures { specs.IsResult to.old weights.now values.now to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            vmovdqu32 zmm0 (at rdi 0),
+            vmovdqu32 zmm1 (at rdi 64),
+            vmovdqu32 zmm2 (at rdi 128),
+            vmovdqu32 zmm3 (at rdi 192),
+            vmovdqu32 zmm4 (at rdi 256),
+            vmovdqu32 zmm5 (at rdi 320),
+            vmovdqu32 zmm6 (at rdi 384),
+            vmovdqu32 zmm7 (at rdi 448),
+            vmovdqu32 zmm8 (at rdi 512),
+            vmovdqu32 zmm9 (at rdi 576),
+            vmovdqu32 zmm10 (at rdi 640),
+            vmovdqu32 zmm11 (at rdi 704),
+            vmovdqu32 zmm12 (at rdi 768),
+            vmovdqu32 zmm13 (at rdi 832),
+            vmovdqu32 zmm14 (at rdi 896),
+            vmovdqu32 zmm15 (at rdi 960),
+            mov r10 (imm 0),
+            mov r11 (imm 0),
+            label test,
+            cmp r11 r9,
+            jae finish,
+            label row,
+            vpbroadcastd zmm16 (indexed rdx r10 4 0),
+            vpbroadcastd zmm17 (indexed rdx r10 4 4),
+            vmovdqu32 zmm18 (indexed r8 r11 4 0),
+            vfmadd231ps zmm0 zmm16 zmm18,
+            vfmadd231ps zmm8 zmm17 zmm18,
+            vmovdqu32 zmm18 (indexed r8 r11 4 64),
+            vfmadd231ps zmm1 zmm16 zmm18,
+            vfmadd231ps zmm9 zmm17 zmm18,
+            vmovdqu32 zmm18 (indexed r8 r11 4 128),
+            vfmadd231ps zmm2 zmm16 zmm18,
+            vfmadd231ps zmm10 zmm17 zmm18,
+            vmovdqu32 zmm18 (indexed r8 r11 4 192),
+            vfmadd231ps zmm3 zmm16 zmm18,
+            vfmadd231ps zmm11 zmm17 zmm18,
+            vmovdqu32 zmm18 (indexed r8 r11 4 256),
+            vfmadd231ps zmm4 zmm16 zmm18,
+            vfmadd231ps zmm12 zmm17 zmm18,
+            vmovdqu32 zmm18 (indexed r8 r11 4 320),
+            vfmadd231ps zmm5 zmm16 zmm18,
+            vfmadd231ps zmm13 zmm17 zmm18,
+            vmovdqu32 zmm18 (indexed r8 r11 4 384),
+            vfmadd231ps zmm6 zmm16 zmm18,
+            vfmadd231ps zmm14 zmm17 zmm18,
+            vmovdqu32 zmm18 (indexed r8 r11 4 448),
+            vfmadd231ps zmm7 zmm16 zmm18,
+            vfmadd231ps zmm15 zmm17 zmm18,
+            add r10 (imm 16),
+            add r11 (imm 128),
+            jmp test,
+            label finish,
+            vmovdqu32 (at rdi 0) zmm0,
+            vmovdqu32 (at rdi 64) zmm1,
+            vmovdqu32 (at rdi 128) zmm2,
+            vmovdqu32 (at rdi 192) zmm3,
+            vmovdqu32 (at rdi 256) zmm4,
+            vmovdqu32 (at rdi 320) zmm5,
+            vmovdqu32 (at rdi 384) zmm6,
+            vmovdqu32 (at rdi 448) zmm7,
+            vmovdqu32 (at rdi 512) zmm8,
+            vmovdqu32 (at rdi 576) zmm9,
+            vmovdqu32 (at rdi 640) zmm10,
+            vmovdqu32 (at rdi 704) zmm11,
+            vmovdqu32 (at rdi 768) zmm12,
+            vmovdqu32 (at rdi 832) zmm13,
+            vmovdqu32 (at rdi 896) zmm14,
+            vmovdqu32 (at rdi 960) zmm15,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let rows = values.len() / 128;
+    let mut index = 0usize;
+    while index < 256 {
+        let q = index / 128;
+        let dimension = index % 128;
+        let mut s = to[index];
+        let mut t = 0usize;
+        while t < rows {
+            s = x86_fma32(s, weights[t * 16 + q], values[t * 128 + dimension]);
+            t += 1;
+        }
+        to[index] = s;
+        index += 1;
+    }
+}
+
+#[total]
+fn quiet_nan(a: u32) -> u32
+    requires { specs.is_nan_f32 a ≡ true }
+    ensures { result ≡ specs.quiet_bits a }
+{
+    (a / 0x0080_0000) * 0x0080_0000 + 0x0040_0000 + (a % 0x0040_0000)
+}
+
+#[total]
+fn x86_fma32(old: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.fma32 old a b }
+{
+    let r = f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(old));
+    if r.is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else if f32::from_bits(old).is_nan() { quiet_nan(old) }
+        else { 0xffc0_0000 }
+    } else {
+        r.to_bits()
+    }
+}

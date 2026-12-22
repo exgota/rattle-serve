@@ -1,0 +1,32 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List
+from std.Path use ◌≡◌
+
+-- The bits of a binary32 number equal to the binary16 number with these bits, for zeros and for
+-- normal numbers.
+abbrev pub widened : ℕ → ℕ
+widened half =
+    let magnitude = half % 32768 in
+    let placed = half / 32768 * 2147483648 + magnitude * 8192 in
+    cond (ltb magnitude 1024) placed (placed + 939524096)
+
+-- 947912704 is 2^-14 and 1199566848 is 65520, the least number that rounds past 65504.
+abbrev pub narrowed : ℕ → ℕ
+narrowed word =
+    let magnitude = word % 2147483648 in
+    let sign = word / 2147483648 * 32768 in
+    cond (ltb magnitude 947912704) sign
+      (cond (ltb magnitude 1199566848)
+        (sign + (magnitude - 939524096 + 4095 + magnitude / 8192 % 2) / 8192)
+        (sign + 31744))
+
+abbrev pub Widened : List ℕ → List ℕ → List ℕ → Type 0
+Widened to from result = (i : ℕ) → i < length to → get_or result i 0 ≡ widened (get_or from i 0)
+
+abbrev pub blocks : ℕ
+blocks = 0
+abbrev pub finish : ℕ
+finish = 1

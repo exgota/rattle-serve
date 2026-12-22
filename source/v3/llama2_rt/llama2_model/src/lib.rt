@@ -3,6 +3,7 @@
 
 use llama2_config::{Checkpoint, Config};
 use llama2_kernels::{dot, matmul, number, rmsnorm, rope, rounded, row_at, scalar, silu_mul, softmax};
+use std::simd::{cmp::SimdPartialOrd, f32x16};
 
 #[derive(Drop)]
 pub struct State {
@@ -138,13 +139,28 @@ pub fn forward(model: &Checkpoint, state: &mut State, token: usize, position: us
     Some(())
 }
 
+// The first index of the largest value. Most blocks hold nothing larger, and one vector comparison shows that.
 pub fn argmax(values: &[f32]) -> Option<usize> {
     let mut best = 0;
     let mut largest = *values.first()?;
-    for index in 1..values.len() {
-        if values[index] > largest {
-            best = index;
-            largest = values[index];
+    let mut start = 0usize;
+    let mut rest = values;
+    while let Some((block, tail)) = rest.split_first_chunk::<16>() {
+        if f32x16::from_array(*block).simd_gt(f32x16::splat(largest)).any() {
+            for lane in 0..16usize {
+                if block[lane] > largest {
+                    best = start.wrapping_add(lane);
+                    largest = block[lane];
+                }
+            }
+        }
+        start = start.wrapping_add(16);
+        rest = tail;
+    }
+    for index in 0..rest.len() {
+        if rest[index] > largest {
+            best = start.wrapping_add(index);
+            largest = rest[index];
         }
     }
     Some(best)

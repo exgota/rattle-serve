@@ -1,0 +1,306 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+// Written by the kernel generator from the schedule `tile_q6`. Edit the schedule, not this file.
+use std::num::{MaybeNan, casts::FloatCast};
+
+ghost { from Rattle.tile_q6.specs use group, quad_0, quad_test_0, quad_1, quad_test_1, cell_0, cell_1, cell_2, cell_3, cell_4, cell_5, cell_6, cell_7, cell_8, cell_9, cell_10, cell_11, group_end };
+ghost { from RattleAssembly.Mnemonics use add, cmp, imm, indexed, jb, label, mov, r10, r11, r8, r9, rax, rcx, rdi, rdx, ret, vcvtdq2ps, vfmadd213ps, vfmadd231ps, vmovdqu32, vmulps, vpbroadcastd, vpdpbusd, vzeroupper, zmm0, zmm1, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, zmm16, zmm17, zmm18, zmm19, zmm2, zmm20, zmm21, zmm22, zmm23, zmm24, zmm25, zmm26, zmm27, zmm3, zmm4, zmm5, zmm6, zmm7, zmm8, zmm9, machine_code };
+
+// 3 positions by 64 rows, over one section of 8 groups of 32 weights.
+// to       [position][row]: running sums, as the bits of an f32
+// weights  [group]{ [quad][row] codes, [row] multipliers, [row] biases }
+// input    [group]{ [quad][position] bytes, [half][position] first values, [position] scales }
+#[total]
+pub asm fn tile(to: &mut [u32], weights: &[u32], input: &[u32])
+    requires { (length to.old ≡ 192) × (length weights.now ≡ 5120) × (length input.now ≡ 264) }
+    ensures { specs.IsTiled to.old weights.now input.now to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            mov rax (imm 0),
+            mov rcx (imm 0),
+            mov r9 (imm 0),
+            mov r10 (imm 0),
+            label group,
+            vpbroadcastd zmm0 (indexed r8 r9 4 96),
+            vpbroadcastd zmm1 (indexed r8 r9 4 96),
+            vpbroadcastd zmm2 (indexed r8 r9 4 96),
+            vpbroadcastd zmm3 (indexed r8 r9 4 96),
+            vpbroadcastd zmm4 (indexed r8 r9 4 100),
+            vpbroadcastd zmm5 (indexed r8 r9 4 100),
+            vpbroadcastd zmm6 (indexed r8 r9 4 100),
+            vpbroadcastd zmm7 (indexed r8 r9 4 100),
+            vpbroadcastd zmm8 (indexed r8 r9 4 104),
+            vpbroadcastd zmm9 (indexed r8 r9 4 104),
+            vpbroadcastd zmm10 (indexed r8 r9 4 104),
+            vpbroadcastd zmm11 (indexed r8 r9 4 104),
+            vpbroadcastd zmm12 (indexed r8 r9 4 108),
+            vpbroadcastd zmm13 (indexed r8 r9 4 108),
+            vpbroadcastd zmm14 (indexed r8 r9 4 108),
+            vpbroadcastd zmm15 (indexed r8 r9 4 108),
+            vpbroadcastd zmm16 (indexed r8 r9 4 112),
+            vpbroadcastd zmm17 (indexed r8 r9 4 112),
+            vpbroadcastd zmm18 (indexed r8 r9 4 112),
+            vpbroadcastd zmm19 (indexed r8 r9 4 112),
+            vpbroadcastd zmm20 (indexed r8 r9 4 116),
+            vpbroadcastd zmm21 (indexed r8 r9 4 116),
+            vpbroadcastd zmm22 (indexed r8 r9 4 116),
+            vpbroadcastd zmm23 (indexed r8 r9 4 116),
+            mov r11 (imm 0),
+            label quad_0,
+            vpbroadcastd zmm24 (indexed r8 r9 4 0),
+            vpbroadcastd zmm25 (indexed r8 r9 4 4),
+            vpbroadcastd zmm26 (indexed r8 r9 4 8),
+            vmovdqu32 zmm27 (indexed rdx r10 4 0),
+            vpdpbusd zmm0 zmm27 zmm24,
+            vpdpbusd zmm4 zmm27 zmm25,
+            vpdpbusd zmm8 zmm27 zmm26,
+            vmovdqu32 zmm27 (indexed rdx r10 4 64),
+            vpdpbusd zmm1 zmm27 zmm24,
+            vpdpbusd zmm5 zmm27 zmm25,
+            vpdpbusd zmm9 zmm27 zmm26,
+            vmovdqu32 zmm27 (indexed rdx r10 4 128),
+            vpdpbusd zmm2 zmm27 zmm24,
+            vpdpbusd zmm6 zmm27 zmm25,
+            vpdpbusd zmm10 zmm27 zmm26,
+            vmovdqu32 zmm27 (indexed rdx r10 4 192),
+            vpdpbusd zmm3 zmm27 zmm24,
+            vpdpbusd zmm7 zmm27 zmm25,
+            vpdpbusd zmm11 zmm27 zmm26,
+            add r9 (imm 3),
+            add r10 (imm 64),
+            add r11 (imm 1),
+            label quad_test_0,
+            cmp r11 (imm 4),
+            jb quad_0,
+            label quad_1,
+            vpbroadcastd zmm24 (indexed r8 r9 4 0),
+            vpbroadcastd zmm25 (indexed r8 r9 4 4),
+            vpbroadcastd zmm26 (indexed r8 r9 4 8),
+            vmovdqu32 zmm27 (indexed rdx r10 4 0),
+            vpdpbusd zmm12 zmm27 zmm24,
+            vpdpbusd zmm16 zmm27 zmm25,
+            vpdpbusd zmm20 zmm27 zmm26,
+            vmovdqu32 zmm27 (indexed rdx r10 4 64),
+            vpdpbusd zmm13 zmm27 zmm24,
+            vpdpbusd zmm17 zmm27 zmm25,
+            vpdpbusd zmm21 zmm27 zmm26,
+            vmovdqu32 zmm27 (indexed rdx r10 4 128),
+            vpdpbusd zmm14 zmm27 zmm24,
+            vpdpbusd zmm18 zmm27 zmm25,
+            vpdpbusd zmm22 zmm27 zmm26,
+            vmovdqu32 zmm27 (indexed rdx r10 4 192),
+            vpdpbusd zmm15 zmm27 zmm24,
+            vpdpbusd zmm19 zmm27 zmm25,
+            vpdpbusd zmm23 zmm27 zmm26,
+            add r9 (imm 3),
+            add r10 (imm 64),
+            add r11 (imm 1),
+            label quad_test_1,
+            cmp r11 (imm 8),
+            jb quad_1,
+            label cell_0,
+            vpbroadcastd zmm24 (indexed r8 r9 4 24),
+            vcvtdq2ps zmm0 zmm0,
+            vcvtdq2ps zmm12 zmm12,
+            vmulps zmm27 zmm12 (indexed rdx r10 4 256),
+            vfmadd231ps zmm27 zmm0 (indexed rdx r10 4 0),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 0),
+            vmovdqu32 (indexed rdi rcx 4 0) zmm27,
+            label cell_1,
+            vcvtdq2ps zmm1 zmm1,
+            vcvtdq2ps zmm13 zmm13,
+            vmulps zmm27 zmm13 (indexed rdx r10 4 320),
+            vfmadd231ps zmm27 zmm1 (indexed rdx r10 4 64),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 64),
+            vmovdqu32 (indexed rdi rcx 4 64) zmm27,
+            label cell_2,
+            vcvtdq2ps zmm2 zmm2,
+            vcvtdq2ps zmm14 zmm14,
+            vmulps zmm27 zmm14 (indexed rdx r10 4 384),
+            vfmadd231ps zmm27 zmm2 (indexed rdx r10 4 128),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 128),
+            vmovdqu32 (indexed rdi rcx 4 128) zmm27,
+            label cell_3,
+            vcvtdq2ps zmm3 zmm3,
+            vcvtdq2ps zmm15 zmm15,
+            vmulps zmm27 zmm15 (indexed rdx r10 4 448),
+            vfmadd231ps zmm27 zmm3 (indexed rdx r10 4 192),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 192),
+            vmovdqu32 (indexed rdi rcx 4 192) zmm27,
+            label cell_4,
+            vpbroadcastd zmm24 (indexed r8 r9 4 28),
+            vcvtdq2ps zmm4 zmm4,
+            vcvtdq2ps zmm16 zmm16,
+            vmulps zmm27 zmm16 (indexed rdx r10 4 256),
+            vfmadd231ps zmm27 zmm4 (indexed rdx r10 4 0),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 256),
+            vmovdqu32 (indexed rdi rcx 4 256) zmm27,
+            label cell_5,
+            vcvtdq2ps zmm5 zmm5,
+            vcvtdq2ps zmm17 zmm17,
+            vmulps zmm27 zmm17 (indexed rdx r10 4 320),
+            vfmadd231ps zmm27 zmm5 (indexed rdx r10 4 64),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 320),
+            vmovdqu32 (indexed rdi rcx 4 320) zmm27,
+            label cell_6,
+            vcvtdq2ps zmm6 zmm6,
+            vcvtdq2ps zmm18 zmm18,
+            vmulps zmm27 zmm18 (indexed rdx r10 4 384),
+            vfmadd231ps zmm27 zmm6 (indexed rdx r10 4 128),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 384),
+            vmovdqu32 (indexed rdi rcx 4 384) zmm27,
+            label cell_7,
+            vcvtdq2ps zmm7 zmm7,
+            vcvtdq2ps zmm19 zmm19,
+            vmulps zmm27 zmm19 (indexed rdx r10 4 448),
+            vfmadd231ps zmm27 zmm7 (indexed rdx r10 4 192),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 448),
+            vmovdqu32 (indexed rdi rcx 4 448) zmm27,
+            label cell_8,
+            vpbroadcastd zmm24 (indexed r8 r9 4 32),
+            vcvtdq2ps zmm8 zmm8,
+            vcvtdq2ps zmm20 zmm20,
+            vmulps zmm27 zmm20 (indexed rdx r10 4 256),
+            vfmadd231ps zmm27 zmm8 (indexed rdx r10 4 0),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 512),
+            vmovdqu32 (indexed rdi rcx 4 512) zmm27,
+            label cell_9,
+            vcvtdq2ps zmm9 zmm9,
+            vcvtdq2ps zmm21 zmm21,
+            vmulps zmm27 zmm21 (indexed rdx r10 4 320),
+            vfmadd231ps zmm27 zmm9 (indexed rdx r10 4 64),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 576),
+            vmovdqu32 (indexed rdi rcx 4 576) zmm27,
+            label cell_10,
+            vcvtdq2ps zmm10 zmm10,
+            vcvtdq2ps zmm22 zmm22,
+            vmulps zmm27 zmm22 (indexed rdx r10 4 384),
+            vfmadd231ps zmm27 zmm10 (indexed rdx r10 4 128),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 640),
+            vmovdqu32 (indexed rdi rcx 4 640) zmm27,
+            label cell_11,
+            vcvtdq2ps zmm11 zmm11,
+            vcvtdq2ps zmm23 zmm23,
+            vmulps zmm27 zmm23 (indexed rdx r10 4 448),
+            vfmadd231ps zmm27 zmm11 (indexed rdx r10 4 192),
+            vfmadd213ps zmm27 zmm24 (indexed rdi rcx 4 704),
+            vmovdqu32 (indexed rdi rcx 4 704) zmm27,
+            label group_end,
+            add r9 (imm 9),
+            add r10 (imm 128),
+            add rax (imm 1),
+            cmp rax (imm 8),
+            jb group,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let mut index = 0usize;
+    while index < 192 {
+        let p = index / 64;
+        let r = index % 64;
+        let mut s = to[index];
+        s = group_step(weights, input, 0, p, r, s);
+        s = group_step(weights, input, 1, p, r, s);
+        s = group_step(weights, input, 2, p, r, s);
+        s = group_step(weights, input, 3, p, r, s);
+        s = group_step(weights, input, 4, p, r, s);
+        s = group_step(weights, input, 5, p, r, s);
+        s = group_step(weights, input, 6, p, r, s);
+        s = group_step(weights, input, 7, p, r, s);
+        to[index] = s;
+        index += 1;
+    }
+}
+
+#[total]
+fn group_step(weights: &[u32], input: &[u32], g: usize, p: usize, r: usize, s: u32) -> u32
+    requires { (length weights.now ≡ 5120) × (length input.now ≡ 264) × (g < 8) × (p < 3) × (r < 64) }
+    ensures { result ≡ specs.group_value weights.now input.now g p r s }
+{
+    let w_total = g * 640 + 0 + r;
+    let x_total = g * 33 + 0 + p;
+    let mut total = input[g * 33 + 24 + p];
+    total = accumulate(total, weights[w_total + 0 * 64], input[x_total + 0 * 3]);
+    total = accumulate(total, weights[w_total + 1 * 64], input[x_total + 1 * 3]);
+    total = accumulate(total, weights[w_total + 2 * 64], input[x_total + 2 * 3]);
+    total = accumulate(total, weights[w_total + 3 * 64], input[x_total + 3 * 3]);
+    let w_other = g * 640 + 256 + r;
+    let x_other = g * 33 + 12 + p;
+    let mut other = input[g * 33 + 27 + p];
+    other = accumulate(other, weights[w_other + 0 * 64], input[x_other + 0 * 3]);
+    other = accumulate(other, weights[w_other + 1 * 64], input[x_other + 1 * 3]);
+    other = accumulate(other, weights[w_other + 2 * 64], input[x_other + 2 * 3]);
+    other = accumulate(other, weights[w_other + 3 * 64], input[x_other + 3 * 3]);
+    let bias = x86_mul32(x86_cvt32(other), weights[g * 640 + 576 + r]);
+    let value = x86_fma32(bias, x86_cvt32(total), weights[g * 640 + 512 + r]);
+    x86_fma32(s, input[g * 33 + 30 + p], value)
+}
+
+#[total]
+fn quiet_nan(a: u32) -> u32
+    requires { specs.is_nan_f32 a ≡ true }
+    ensures { result ≡ specs.quiet_bits a }
+{
+    (a / 0x0080_0000) * 0x0080_0000 + 0x0040_0000 + (a % 0x0040_0000)
+}
+
+#[total]
+fn x86_cvt32(a: u32) -> u32
+    ensures { result ≡ specs.cvt32 a }
+{
+    let signed: i32 = if a >= 2147483648 { -((4294967295 - a) as i32) - 1 } else { a as i32 };
+    let f: MaybeNan<f32> = FloatCast::cast(signed);
+    f.to_bits()
+}
+
+#[total]
+fn x86_mul32(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.mul32 a b }
+{
+    let r: MaybeNan<f32> = MaybeNan::<f32>::from(f32::from_bits(a)) * MaybeNan::<f32>::from(f32::from_bits(b));
+    let bits = r.to_bits();
+    if f32::from_bits(bits).is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else { 0xffc0_0000 }
+    } else {
+        bits
+    }
+}
+
+#[total]
+fn x86_fma32(old: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.fma32 old a b }
+{
+    let r = f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(old));
+    if r.is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else if f32::from_bits(old).is_nan() { quiet_nan(old) }
+        else { 0xffc0_0000 }
+    } else {
+        r.to_bits()
+    }
+}
+
+#[total]
+fn accumulate(sum: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.add_word sum a b }
+{
+    let p0 = (a % 256) as u64 * extend(b % 256) as u64;
+    let p1 = (a / 256 % 256) as u64 * extend(b / 256 % 256) as u64;
+    let p2 = (a / 65536 % 256) as u64 * extend(b / 65536 % 256) as u64;
+    let p3 = (a / 16777216 % 256) as u64 * extend(b / 16777216 % 256) as u64;
+    ((sum as u64 + p0 + p1 + p2 + p3) % 4294967296) as u32
+}
+
+#[total]
+fn extend(value: u32) -> u32
+    requires { value < 256 }
+    ensures { result ≡ specs.extended value }
+{
+    if value >= 128 { value + 4294967040 } else { value }
+}

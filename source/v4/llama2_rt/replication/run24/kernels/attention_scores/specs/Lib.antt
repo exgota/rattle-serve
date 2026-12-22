@@ -1,0 +1,66 @@
+-- attention_scores: see the kernel generator's attention.py for the layout of the slices.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from RattleAssembly.Floats use first_nan, fused, on_floats, roles231, sum, value
+from RattleAssembly.Operands use width32
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use binary32, is_nan
+from native.List use get_or, length
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub is_nan_f32 : ℕ → Bool
+is_nan_f32 a = is_nan (value width32 a)
+
+abbrev pub quiet_bits : ℕ → ℕ
+quiet_bits a = to_bits binary32 (first_nan [ value width32 a ]) % 4294967296
+
+unfoldable pub fma32 : ℕ → ℕ → ℕ → ℕ
+fma32 old a b = on_floats (fused false false roles231) width32 old a b % 4294967296
+
+unfoldable pub add32 : ℕ → ℕ → ℕ
+add32 a b = on_floats sum width32 0 a b % 4294967296
+
+-- `steps` products of one query and one key, 32 dimensions apart from `first` on.
+unfoldable pub chain : List ℕ → List ℕ → (t lane first steps : ℕ) → ℕ
+chain queries keys t lane first zero = 0
+chain queries keys t lane first (suc j) =
+    fma32 (chain queries keys t lane first j) (get_or queries ((first + j * 32) * 16 + lane) 0)
+      (get_or keys (t * 128 + (first + j * 32)) 0)
+
+unfoldable pub place_value : List ℕ → List ℕ → (t lane place : ℕ) → ℕ
+place_value queries keys t lane place =
+    add32
+      (add32 (chain queries keys t lane place 4) (chain queries keys t lane (place + 8) 4))
+      (add32 (chain queries keys t lane (place + 16) 4) (chain queries keys t lane (place + 24) 4))
+
+-- The places are added from the first to the last, starting from minus zero.
+unfoldable pub sums : List ℕ → List ℕ → (t lane places : ℕ) → ℕ
+sums queries keys t lane zero = 2147483648
+sums queries keys t lane (suc p) = add32 (sums queries keys t lane p) (place_value queries keys t lane p)
+
+abbrev pub result_at : List ℕ → List ℕ → List ℕ → ℕ → ℕ
+result_at to queries keys i = sums queries keys (i / 16) (i % 16) 8
+
+abbrev pub IsResult : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+IsResult to queries keys result =
+    (i : ℕ) → i < length to → get_or result i 0 ≡ result_at to queries keys i
+
+abbrev pub place_0 : ℕ
+place_0 = 0
+abbrev pub place_1 : ℕ
+place_1 = 1
+abbrev pub place_2 : ℕ
+place_2 = 2
+abbrev pub place_3 : ℕ
+place_3 = 3
+abbrev pub place_4 : ℕ
+place_4 = 4
+abbrev pub place_5 : ℕ
+place_5 = 5
+abbrev pub place_6 : ℕ
+place_6 = 6
+abbrev pub place_7 : ℕ
+place_7 = 7
+abbrev pub finish : ℕ
+finish = 8

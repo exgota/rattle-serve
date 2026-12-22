@@ -1,7 +1,7 @@
 #!/bin/sh
 # rattle-serve installer.
 #
-#   curl -fsSL https://github.com/exgota/rattle-serve/releases/download/v0.5/install.sh | sh
+#   curl -fsSL https://github.com/exgota/rattle-serve/releases/download/v0.7/install.sh | sh
 #
 # Linux x86-64: installs the proved static-PIE server binary. The v4 build is
 #   chosen when every CPU advertises all required AVX-512 flags, otherwise v3 on supported hosts.
@@ -10,7 +10,7 @@
 #
 # Before anything is installed, every downloaded file is checked against the
 # release SHA256SUMS and the executable is compared byte for byte with its AnTT
-# verdict. The agent skill is installed for Claude Code and Codex.
+# verdict. The agent skill is installed for supported local coding agents.
 #
 # Options (after "sh -s --" when piping):
 #   --prefix DIRECTORY   install root (default $HOME/.local)
@@ -28,7 +28,7 @@
 set -eu
 
 REPOSITORY='exgota/rattle-serve'
-RELEASE_TAG='v0.5'
+RELEASE_TAG='v0.7'
 ASSET_PREFIX=rattle-serve-linux-x86_64
 
 fail() {
@@ -98,7 +98,7 @@ install_skill() {
     if [ -n "$installed" ]; then
         note "agent skill:$installed"
     else
-        note "agent skill: no Claude Code or Codex directory found. A copy is at $share/SKILL.md"
+        note "agent skill: no coding-agent config directory found. A copy is at $share/SKILL.md"
     fi
 }
 
@@ -180,7 +180,7 @@ main() {
         fi
     fi
     case "$tier" in
-        v3) note 'Selected v3, the unaccelerated portability build. It runs Rattle reference bodies instead of the 19 assembly kernels (one 283-token prompt took about 50x longer than on v4). Published throughput benchmarks apply only to native Linux v4 (AVX-512 VNNI).' ;;
+        v3) note 'Selected v3, the native proved AVX2 (x86-64-v3) build with 21 verified assembly kernels. On AVX-512 VNNI hosts, v4 is selected automatically.' ;;
         v4) ;;
         *) fail "the tier must be v3 or v4, not $tier" ;;
     esac
@@ -224,7 +224,7 @@ main() {
         fi
         case "$(uname -m)" in
             x86_64 | amd64) ;;
-            *) note 'On this architecture the default Docker build uses alpine:3 and installs qemu-x86_64 from Alpine repositories. Emulation adds overhead and is far slower than native Linux v4.' ;;
+            *) note 'On this architecture the default Docker build uses alpine:3 and installs qemu-x86_64 from Alpine repositories. Emulation adds overhead and is far slower than native Linux v4 or v3.' ;;
         esac
     fi
     case ":$PATH:" in

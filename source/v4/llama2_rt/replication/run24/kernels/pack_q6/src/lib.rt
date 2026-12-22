@@ -1,0 +1,120 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+// Written by the kernel generator (packing.py). Edit the generator, not this file.
+
+/// Writes row `lane` of a record of 16 rows from the row's block in the file. `scale` are the
+/// bits of the block's scale. All codes and small integers that a kernel reads from the row are the file's.
+#[total]
+pub fn pack(record: &mut [u32], block: &[u8], scale: u32, lane: usize)
+    requires { (length record.old ≡ 848) × (length block.now ≡ 210) × (lane < 16) }
+    ensures codes { specs.HoldsCodes record.new block.now lane }
+    ensures rates { specs.HoldsRates record.new block.now lane }
+    ensures scale { specs.word_at record.new (832 + lane) ≡ scale }
+    ensures others { specs.KeepsOthers record.old record.new lane }
+    ensures size { length record.new ≡ 848 }
+{
+    let mut line = 0usize;
+    while line < 53 {
+        let word = packed_word(block, scale, line);
+        record[line * 16 + lane] = word;
+        line += 1;
+    }
+}
+
+#[total]
+#[inline(always)]
+fn packed_word(block: &[u8], scale: u32, line: usize) -> u32
+    requires { (length block.now ≡ 210) × (line < 53) }
+    ensures { result ≡ specs.packed_word block.now scale scale line }
+{
+    if line < 32 { nibble_line(block, line) } else if line < 48 { pair_line(block, line - 32) } else if line < 52 { rate_line(block, line - 48) } else { scale }
+}
+
+#[total]
+#[inline(always)]
+fn nibble_line(block: &[u8], line: usize) -> u32
+    requires { (length block.now ≡ 210) × (line < 32) }
+    ensures { result ≡ specs.nibble_line block.now line }
+{
+    let g = line / 4;
+    let quad = line % 4;
+    let low = file_low(block, g, quad);
+    let high = file_low(block, g, quad + 4);
+    low + high * 16
+}
+
+#[total]
+#[inline(always)]
+fn file_low(block: &[u8], g: usize, quad: usize) -> u32
+    requires { (length block.now ≡ 210) × (g < 8) × (quad < 8) }
+    ensures { result ≡ specs.file_low block.now g quad }
+{
+    let at = g / 4 * 64 + g % 2 * 32 + quad * 4;
+    let word = file_word(block, at);
+    let shifted = if g % 4 < 2 { word } else { word / 16 };
+    shifted & 252645135
+}
+
+#[total]
+#[inline(always)]
+fn file_high(block: &[u8], g: usize, quad: usize) -> u32
+    requires { (length block.now ≡ 210) × (g < 8) × (quad < 8) }
+    ensures { result ≡ specs.file_high block.now g quad }
+{
+    let at = 128 + g / 4 * 32 + quad * 4;
+    let word = file_word(block, at);
+    let part = g % 4;
+    let shifted = if part == 0 { word } else if part == 1 { word / 4 } else if part == 2 { word / 16 } else { word / 64 };
+    shifted & 50529027
+}
+
+#[total]
+#[inline(always)]
+fn pair_line(block: &[u8], line: usize) -> u32
+    requires { (length block.now ≡ 210) × (line < 16) }
+    ensures { result ≡ specs.pair_line block.now line }
+{
+    let g = line / 2;
+    let quad = line % 2;
+    let first = file_high(block, g, quad);
+    let second = file_high(block, g, quad + 2);
+    let third = file_high(block, g, quad + 4);
+    let fourth = file_high(block, g, quad + 6);
+    first + second * 4 + third * 16 + fourth * 64
+}
+
+#[total]
+#[inline(always)]
+fn rate_line(block: &[u8], line: usize) -> u32
+    requires { (length block.now ≡ 210) × (line < 4) }
+    ensures { result ≡ specs.rate_line block.now line }
+{
+    let kind = line / 2;
+    let g = line % 2 * 4;
+    let first = file_rate(block, g, kind);
+    let second = file_rate(block, g + 1, kind);
+    let third = file_rate(block, g + 2, kind);
+    let fourth = file_rate(block, g + 3, kind);
+    first + second * 256 + third * 65536 + fourth * 16777216
+}
+
+#[total]
+#[inline(always)]
+fn file_rate(block: &[u8], g: usize, kind: usize) -> u32
+    requires { (length block.now ≡ 210) × (g < 8) × (kind < 2) }
+    ensures value { result ≡ specs.file_rate block.now g kind }
+    ensures small { result < 256 }
+{
+    let byte = block[192 + g * 2 + kind];
+    byte.wrapping_add(128) as u32
+}
+
+#[total]
+#[inline(always)]
+fn file_word(block: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length block.now }
+    ensures { result ≡ specs.file_word block.now at }
+{
+    block[at] as u32 + block[at + 1] as u32 * 256 + block[at + 2] as u32 * 65536 + block[at + 3] as u32 * 16777216
+}

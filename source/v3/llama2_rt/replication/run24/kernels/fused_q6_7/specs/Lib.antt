@@ -11,6 +11,8 @@ from std.Bool use Bool, cond, false
 from std.List use List, [], ◌∷◌
 from std.Path use ◌≡◌
 
+pub from Rattle.narrow_codes.specs use AreNarrow
+
 abbrev pub extended : ℕ → ℕ
 extended = sign_extended size8 size32
 
@@ -83,13 +85,27 @@ abbrev pub subloop : ℕ
 subloop = 0
 abbrev pub epilogue : ℕ
 epilogue = 1
-abbrev pub lo01 : ℕ
-lo01 = 2
-abbrev pub lo23 : ℕ
-lo23 = 3
-abbrev pub hi01 : ℕ
-hi01 = 4
-abbrev pub hi23 : ℕ
-hi23 = 5
-abbrev pub fp_step : ℕ
-fp_step = 6
+abbrev pub low_0 : ℕ
+low_0 = 2
+abbrev pub high_0 : ℕ
+high_0 = 3
+abbrev pub finish_0 : ℕ
+finish_0 = 4
+abbrev pub low_1 : ℕ
+low_1 = 5
+abbrev pub high_1 : ℕ
+high_1 = 6
+abbrev pub finish_1 : ℕ
+finish_1 = 7
+abbrev pub low_2 : ℕ
+low_2 = 8
+abbrev pub high_2 : ℕ
+high_2 = 9
+abbrev pub finish_2 : ℕ
+finish_2 = 10
+abbrev pub low_3 : ℕ
+low_3 = 11
+abbrev pub high_3 : ℕ
+high_3 = 12
+abbrev pub finish_3 : ℕ
+finish_3 = 13

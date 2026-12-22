@@ -5,7 +5,7 @@ rattle_library(
     processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
     deps = [
         "//library/std",
-        "//llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run19/engine/llama2_bpe",
-        "//llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run19/engine/llama2_gguf",
+        "//llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run19/engine/llama2_bpe",
+        "//llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run19/engine/llama2_gguf",
     ],
 )

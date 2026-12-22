@@ -6,6 +6,8 @@ from native.List use get_or, length
 from std.List use List
 from std.Path use ◌≡◌
 
+pub from Rattle.narrow_codes.specs use AreNarrow
+
 abbrev pub extended : ℕ → ℕ
 extended = sign_extended size8 size32
 
@@ -30,13 +32,19 @@ abbrev pub blocks : ℕ
 blocks = 0
 abbrev pub finish : ℕ
 finish = 1
-abbrev pub group_0 : ℕ
-group_0 = 2
-abbrev pub group_1 : ℕ
-group_1 = 3
-abbrev pub group_2 : ℕ
-group_2 = 4
-abbrev pub group_3 : ℕ
-group_3 = 5
-abbrev pub stores : ℕ
-stores = 6
+abbrev pub tile_0 : ℕ
+tile_0 = 2
+abbrev pub tile_1 : ℕ
+tile_1 = 3
+abbrev pub tile_2 : ℕ
+tile_2 = 4
+abbrev pub tile_3 : ℕ
+tile_3 = 5
+abbrev pub tile_4 : ℕ
+tile_4 = 6
+abbrev pub tile_5 : ℕ
+tile_5 = 7
+abbrev pub tile_6 : ℕ
+tile_6 = 8
+abbrev pub tile_7 : ℕ
+tile_7 = 9

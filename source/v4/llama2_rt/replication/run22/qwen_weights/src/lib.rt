@@ -5,11 +5,11 @@ use llama2_gguf::{Architecture, Gguf, ModelConfig, TENSOR_F32, TENSOR_Q4_0, TENS
 #[derive(Drop)]
 pub struct Matrix {
     pub kind: u32,
-    pub coefficients: Vec<u8>,
-    pub biases: Vec<u8>,
     pub secondary: Vec<f32>,
     pub codes: Vec<u32>,
     pub scales: Vec<f32>,
+    // K4 and K6 hold everything in `codes`, as records that start at this word. See `record`.
+    pub first: usize,
 }
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -206,7 +206,7 @@ fn concatenate(source: &File, file: &Gguf<'_>, names: &[&[u8]], workers: usize) 
              scales.get_mut(start..end)?, workers)?;
         start = end;
     }
-    Some(Matrix { kind, codes, scales, coefficients:Vec::new(),biases:Vec::new(),secondary: Vec::new() })
+    Some(Matrix { kind, codes, scales, secondary: Vec::new(), first: 0 })
 }
 
 #[unconfined]
@@ -301,36 +301,110 @@ fn subscale(factor: f32, byte: u8) -> f32 {
     llama2_kernels::scalar(llama2_kernels::number(factor) * value)
 }
 
-// Q6_K has sixteen signed subscales, one per 16 weights. Preserve both
-// scales in every 32-column group. Q4_1 stores a separate affine intercept.
+// A record holds 16 rows by 256 weights of a K4 or K6 matrix in one run of memory: a whole number of
+// cache lines, so that a product reads one stream. It keeps every bit of the file's blocks. The rows
+// are the lanes of its lines:
+//   K4, 608 words: [group][quad 0..4] nibbles, where the high ones belong to quads 4..8;
+//                  [multiplier, bias][group / 4], one byte for each group; the two block scales.
+//   K6, 848 words: [group][quad 0..4] low nibbles; [group][quad % 2] high bits, where quad q has bits
+//                  2 * (q / 2) of each byte; [half][group / 4], one byte plus 128; the block scale.
+// The records of 16 rows follow each other, then those of the next 16 rows.
+pub fn record_words(kind: u32) -> Option<usize> {
+    if kind == TENSOR_Q4_K { Some(608) } else if kind == TENSOR_Q6_K { Some(848) } else { None }
+}
+
+const LINE: usize = 16;
+
+#[inline(always)]
+pub fn record<'w>(weights: &'w Matrix, index: usize) -> Option<&'w [u32]> {
+    let words = record_words(weights.kind)?;
+    let start = index.checked_mul(words)?.checked_add(weights.first)?;
+    weights.codes.get(start..start.checked_add(words)?)
+}
+
+// The first element that starts a cache line.
+#[inline(always)]
+pub fn line_start(words: &[u32]) -> usize { (64 - words.as_ptr().addr() % 64) % 64 / 4 }
+
+// Row `lane` of a record from the row's block. `pack_q4` and `pack_q6` have the proof that a kernel reads
+// the file's codes and small integers from it. The bias scale changes its sign, as the kernels add.
+fn pack(record: &mut [u32], block: &[u8], lane: usize) -> Option<()> {
+    if lane >= 16 { return None; }
+    if record.len() == 608 && block.len() == 144 {
+        pack_q4::pack(record, block, scale_at(block, 0)?.to_bits(), (-scale_at(block, 2)?).to_bits(), lane);
+    } else if record.len() == 848 && block.len() == 210 {
+        pack_q6::pack(record, block, scale_at(block, 208)?.to_bits(), lane);
+    } else {
+        return None;
+    }
+    Some(())
+}
+
 #[unconfined]
-fn read_mixed_panels(
-    source: &File, kind: u32, stride: usize, count: usize, words: usize, columns: usize,
-    mut offset: u64, panels: usize, codes: &mut [u32], scales: &mut [f32],
-    secondary: &mut [f32], coefficients_low: &mut [u8], biases: &mut [u8], workers: usize,
-) -> Option<()> {
-    if count == 0 { return None; }
+fn read_records(source: &File, kind: u32, sections: usize, mut offset: u64, panels: usize, records: &mut [u32], workers: usize) -> Option<()> {
     let six = kind == TENSOR_Q6_K;
-    let compact = six || kind == TENSOR_Q4_K;
-    let panel_bytes = (columns / count).checked_mul(16)?.checked_mul(stride)?;
+    let stride = if six { 210usize } else { 144usize };
+    let words = record_words(kind)?;
+    let panel_bytes = sections.checked_mul(16)?.checked_mul(stride)?;
     if workers > 1 && panels >= 2 {
         let mid = panels / 2;
-        let panel_codes = columns.checked_mul(16)?.checked_mul(words)?;
-        let panel_scales = if compact { columns.checked_mul(2)? } else { columns.checked_mul(16)? };
-        let panel_secondary = if six { 0usize } else { panel_scales };
-        let panel_coeff = if compact { columns.checked_mul(16)? } else { 0usize };
         let next_offset = offset.checked_add(mid.checked_mul(panel_bytes)? as u64)?;
-        let (c0, c1) = codes.split_at_mut_checked(mid.checked_mul(panel_codes)?)?;
-        let (s0, s1) = scales.split_at_mut_checked(mid.checked_mul(panel_scales)?)?;
-        let (sec0, sec1) = secondary.split_at_mut_checked(mid.checked_mul(panel_secondary)?)?;
-        let (cf0, cf1) = coefficients_low.split_at_mut_checked(mid.checked_mul(panel_coeff)?)?;
-        let (b0, b1) = biases.split_at_mut_checked(mid.checked_mul(panel_coeff)?)?;
+        let (low, high) = records.split_at_mut_checked(mid.checked_mul(sections)?.checked_mul(words)?)?;
         let upper = workers / 2;
         let lower = workers.saturating_sub(upper);
         let rest = panels.checked_sub(mid)?;
         let (a, b) = std::thread::join(
-            move || read_mixed_panels(source, kind, stride, count, words, columns, offset, mid, c0, s0, sec0, cf0, b0, upper),
-            move || read_mixed_panels(source, kind, stride, count, words, columns, next_offset, rest, c1, s1, sec1, cf1, b1, lower),
+            move || read_records(source, kind, sections, offset, mid, low, upper),
+            move || read_records(source, kind, sections, next_offset, rest, high, lower),
+        );
+        a?;
+        return b;
+    }
+    let mut buffer = Vec::new();
+    buffer.try_resize(panel_bytes, 0u8).ok()?;
+    let mut rest = records;
+    for _ in 0..panels {
+        source.read_exact_at(&mut buffer, offset).ok()?;
+        offset = offset.checked_add(buffer.len() as u64)?;
+        let (panel, after) = rest.split_at_mut_checked(sections.checked_mul(words)?)?;
+        let mut data = buffer.as_slice();
+        for lane in 0..16usize {
+            for section in 0..sections {
+                let (block, tail) = data.split_at_checked(stride)?;
+                let start = section.checked_mul(words)?;
+                let to = panel.get_mut(start..start.checked_add(words)?)?;
+                pack(to, block, lane)?;
+                data = tail;
+            }
+        }
+        rest = after;
+    }
+    Some(())
+}
+
+// Q5_K has one scale and one intercept per 32 weights. Q4_1 stores a separate affine intercept.
+#[unconfined]
+fn read_mixed_panels(
+    source: &File, kind: u32, stride: usize, count: usize, words: usize, columns: usize,
+    mut offset: u64, panels: usize, codes: &mut [u32], scales: &mut [f32],
+    secondary: &mut [f32], workers: usize,
+) -> Option<()> {
+    if count == 0 { return None; }
+    let panel_bytes = (columns / count).checked_mul(16)?.checked_mul(stride)?;
+    if workers > 1 && panels >= 2 {
+        let mid = panels / 2;
+        let panel_codes = columns.checked_mul(16)?.checked_mul(words)?;
+        let panel_scales = columns.checked_mul(16)?;
+        let next_offset = offset.checked_add(mid.checked_mul(panel_bytes)? as u64)?;
+        let (c0, c1) = codes.split_at_mut_checked(mid.checked_mul(panel_codes)?)?;
+        let (s0, s1) = scales.split_at_mut_checked(mid.checked_mul(panel_scales)?)?;
+        let (sec0, sec1) = secondary.split_at_mut_checked(mid.checked_mul(panel_scales)?)?;
+        let upper = workers / 2;
+        let lower = workers.saturating_sub(upper);
+        let rest = panels.checked_sub(mid)?;
+        let (a, b) = std::thread::join(
+            move || read_mixed_panels(source, kind, stride, count, words, columns, offset, mid, c0, s0, sec0, upper),
+            move || read_mixed_panels(source, kind, stride, count, words, columns, next_offset, rest, c1, s1, sec1, lower),
         );
         a?;
         return b;
@@ -344,38 +418,7 @@ fn read_mixed_panels(
         for lane in 0..16usize {
             for section in 0..columns / count {
                 let (block, tail) = data.split_at_checked(stride)?;
-                let factor = scale_at(block, if six { 208 } else { 0 })?;
-                if kind == TENSOR_Q4_K {
-                    let block = block.split_first_chunk::<144>()?.0;
-                    let minimum = scale_at(block,2)?;
-                    let base = panel.checked_mul(columns)?.checked_add(section.checked_mul(8)?)?.checked_mul(16)?.checked_add(lane)?;
-                    let row=(base/128).checked_mul(16)?.checked_add(lane)?;
-                    *scales.get_mut(row)?=factor;
-                    *secondary.get_mut(row)?= -minimum;
-                    let rates = coefficients_low.get_mut(base..)?.split_first_chunk_mut::<113>()?.0;
-                    let mins = biases.get_mut(base..)?.split_first_chunk_mut::<113>()?.0;
-                    let dst = codes.get_mut(base.checked_sub(lane)?.checked_mul(4)?.checked_add(lane)?..)?.split_first_chunk_mut::<497>()?.0;
-                    let mask = u32x4::splat(0x0f0f0f0f);
-                    let bits = u32x4::splat(4);
-                    for pair in 0..4usize {
-                        let start = 16 + 32*pair;
-                        let lo = u32x4::from_le_bytes(u8x16::from_array(*block.get(start..)?.split_first_chunk::<16>()?.0));
-                        let hi = u32x4::from_le_bytes(u8x16::from_array(*block.get(start+16..)?.split_first_chunk::<16>()?.0));
-                        let even = ((lo & mask) | ((hi & mask) << bits)).to_array();
-                        let odd = (((lo >> bits) & mask) | (hi & u32x4::splat(0xf0f0f0f0))).to_array();
-                        for j in 0..4usize {
-                            dst[pair*128+j*16]=even[j];
-                            dst[pair*128+64+j*16]=odd[j];
-                        }
-                    }
-                    for part in 0..8usize {
-                        let (a,b) = coefficients(block,part)?;
-                        rates[part*16] = a;
-                        mins[part*16] = b;
-                    }
-                    data = tail;
-                    continue;
-                }
+                let factor = scale_at(block, 0)?;
                 for part in 0..count {
                     let group = panel.checked_mul(columns)?.checked_add(section.checked_mul(count)?)?.checked_add(part)?;
                     let at = group.checked_mul(16)?.checked_add(lane)?;
@@ -391,19 +434,6 @@ fn read_mixed_panels(
                             let high = (read_word(block,16+word*4)? >> (part%8)) & 0x01010101;
                             *dest.get_mut(word*16)? = low | (high << 4);
                         }
-                    } else if six {
-                        if part==0 { *scales.get_mut((at/128).checked_mul(16)?.checked_add(lane)?)?=factor; }
-                        *coefficients_low.get_mut(at)? = *block.get(192+part*2)? ^ 128;
-                        *biases.get_mut(at)? = *block.get(193+part*2)? ^ 128;
-                        let low = (part / 4) * 64 + (part % 2) * 32;
-                        let high = 128 + (part / 4) * 32;
-                        let lower = u32x8::from_le_bytes(u8x32::from_array(*block.get(low..)?.split_first_chunk::<32>()?.0));
-                        let upper = u32x8::from_le_bytes(u8x32::from_array(*block.get(high..)?.split_first_chunk::<32>()?.0));
-                        let a = (lower >> u32x8::splat(((part%4/2)*4) as u32)) & u32x8::splat(0x0f0f0f0f);
-                        let b = ((upper >> u32x8::splat(((part%4)*2) as u32)) & u32x8::splat(0x03030303)) << u32x8::splat(4);
-                        let data = (a|b).to_array();
-                        let slot = dest.split_first_chunk_mut::<113>()?.0;
-                        for word in 0..8usize { slot[word*16]=data[word]; }
                     } else {
                         *scales.get_mut(at)? = factor;
                         *secondary.get_mut(at)? = scale_at(block, 2)?;
@@ -423,7 +453,6 @@ fn read_mixed_panels(
 fn mixed_matrix(source: &File, file: &Gguf<'_>, label: &[u8], workers: usize) -> Option<Matrix> {
     let info = file.tensor(label)?;
     let kind = info.kind;
-    let six = kind == TENSOR_Q6_K;
     let (stride, count, words) = match kind {
         TENSOR_Q4_K => (144usize,8usize,4usize),
         TENSOR_Q5_K => (176usize,8usize,8usize),
@@ -436,26 +465,26 @@ fn mixed_matrix(source: &File, file: &Gguf<'_>, label: &[u8], workers: usize) ->
     if columns == 0 || columns % count != 0 || info.dimensions[1] % 16 != 0 { return None; }
     let groups = columns.checked_mul(info.dimensions[1] as usize)?;
     if (groups / count).checked_mul(stride)? != info.size as usize { return None; }
+    let offset = (file.data_start as u64).checked_add(info.offset)?;
+    let panels = info.dimensions[1] as usize / 16;
     let mut codes = Vec::new();
+    if let Some(size) = record_words(kind) {
+        let length = (groups / 128).checked_mul(size)?;
+        codes.try_resize(length.checked_add(LINE - 1)?, 0u32).ok()?;
+        let first = line_start(&codes);
+        read_records(source, kind, columns / 8, offset, panels, codes.get_mut(first..first.checked_add(length)?)?, workers)?;
+        return Some(Matrix { kind, codes, scales: Vec::new(), secondary: Vec::new(), first });
+    }
     let mut scales = Vec::new();
     let mut secondary = Vec::new();
     codes.try_resize(groups.checked_mul(words)?, 0u32).ok()?;
-    let compact=six || kind==TENSOR_Q4_K;
-    let mut coefficients_low=Vec::new();
-    let mut biases=Vec::new();
-    if compact {
-        coefficients_low.try_resize(groups,0u8).ok()?;
-        biases.try_resize(groups,0u8).ok()?;
-    }
-    scales.try_resize(if compact {groups/8} else {groups},0.0f32).ok()?;
-    if !six { secondary.try_resize(if compact {groups/8} else {groups},0.0f32).ok()?; }
-    let offset = (file.data_start as u64).checked_add(info.offset)?;
-    let panels = info.dimensions[1] as usize / 16;
+    scales.try_resize(groups,0.0f32).ok()?;
+    secondary.try_resize(groups,0.0f32).ok()?;
     read_mixed_panels(
         source, kind, stride, count, words, columns, offset, panels,
-        &mut codes, &mut scales, &mut secondary, &mut coefficients_low, &mut biases, workers,
+        &mut codes, &mut scales, &mut secondary, workers,
     )?;
-    Some(Matrix { kind, codes, scales, secondary,coefficients:coefficients_low,biases })
+    Some(Matrix { kind, codes, scales, secondary, first: 0 })
 }
 
 fn read_word(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -477,8 +506,7 @@ pub fn uses_superblocks(kind: u32) -> bool {
     kind == TENSOR_Q4_K || kind == TENSOR_Q5_K || kind == TENSOR_Q6_K
 }
 
-// One byte per lane per subscale. Q6 stores the sign bit inverted so
-// zero-extension followed by a bias of -128 recovers the signed value.
+// How many runs of 32 weights a matrix has.
 pub fn groups(w:&Matrix)->usize {
-    if w.kind==12 || w.kind==14 { w.coefficients.len() } else { w.scales.len() }
+    match record_words(w.kind) { Some(words)=>w.codes.len().checked_div(words).unwrap_or(0).saturating_mul(128), None=>w.scales.len() }
 }

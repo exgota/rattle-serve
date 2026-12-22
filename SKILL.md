@@ -5,12 +5,12 @@ description: Run a local OpenAI-compatible LLM server on CPU with rattle-serve, 
 
 # rattle-serve
 
-One static x86-64 Linux binary that serves a GGUF model over the OpenAI HTTP API. Release v0.5. The server never runs tools. It returns tool calls and you execute them.
+One static x86-64 Linux binary that serves a GGUF model over the OpenAI HTTP API. Release v0.7. The server never runs tools. It returns tool calls and you execute them.
 
 ## Install and verify
 
 ```sh
-command -v rattle-serve || curl -fsSL https://github.com/exgota/rattle-serve/releases/download/v0.5/install.sh | sh
+command -v rattle-serve || curl -fsSL https://github.com/exgota/rattle-serve/releases/download/v0.7/install.sh | sh
 rattle-serve --verify
 ```
 
@@ -37,11 +37,11 @@ curl -fsS http://127.0.0.1:8080/v1/models
 | `--alias NAME` | model ID in `/v1/models`, 1 to 128 UTF-8 bytes. Read the id from there. |
 | `--api-key TOKEN` | require `Authorization: Bearer TOKEN`. |
 
-It has no TLS and no rate limiting. Keep it on loopback unless the user asks otherwise. On Intel Macs the launcher runs v3 directly in Docker. On Apple Silicon and Linux on ARM it defaults to QEMU. v3 uses unaccelerated reference bodies and is slow (one 283-token prompt took about 50x longer than on v4). All published throughput benchmarks use native Linux v4.
+It has no TLS and no rate limiting. Keep it on loopback unless the user asks otherwise. On Linux x86-64 without AVX-512 VNNI, v3 runs natively using 21 proved AVX2 assembly kernels. On Intel Macs the launcher runs v3 directly in Docker. On Apple Silicon and Linux on ARM it defaults to QEMU, which adds emulation overhead and is much slower than native Linux.
 
 ## OpenAI SDK
 
-If omitted, `max_tokens` defaults to `128` and `temperature` to `0`. The parser silently ignores unknown top-level JSON request fields. It rejects duplicate keys and explicitly unsupported options such as `grammar`.
+If omitted, `max_tokens` defaults to `128`, `temperature` defaults to `0`, and `seed` draws from OS entropy when `temperature > 0` (pass an explicit `seed` for repeatable sampling). Supports the `developer` role, text content-part arrays (joined with `\n`), `response_format` (`json_schema`, `json_object`, and `text`), up to 128 tools and 2,048 messages, non-blocking `/health` and `/v1/models` under load, and early cancellation on client disconnect. The parser silently ignores unknown top-level JSON request fields and rejects duplicate keys or unsupported options such as `grammar`.
 
 Python:
 

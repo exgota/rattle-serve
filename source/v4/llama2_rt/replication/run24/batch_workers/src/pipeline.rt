@@ -1,0 +1,864 @@
+// Window evaluation split by position. Each thread owns a run of consecutive rows of the window and
+// takes it through every layer with buffers of its own, so no thread waits for a leader to scatter
+// results. A thread publishes the keys and values of its rows in a layer once, and threads that own
+// later rows read them.
+//
+// The last thread to finish the attention of a layer adds the new keys and values to the layer's cache.
+//
+// A thread that has to wait for another's keys, or has finished, computes parts of the matrix
+// products that other threads have in progress, starting with the thread that is furthest behind.
+//
+// Every row goes through the same operations in the same order as on the row-parallel path, so the
+// results have the same bits, whichever thread computes them.
+use crate::attention::{self, Desk, HEAD};
+use crate::{accumulate, embedding, narrow_row, normalize_heads_local, quantize_k, records,
+    rotate_cached_local, silu_quantize_k_block, single, Arc, AtomicU32, Config, FloatCast, Inputs,
+    MaybeNan, Mutex, Ordering, Position, Weights, Worker, widen_rows, RUN};
+use llama2_kernels::{rounded, scalar};
+use llama2_quantized_format::Matrix;
+use qwen_weights::{Layer, Model};
+use std::simd::f32x16;
+
+const SECTION: usize = 5120;
+// Scores that one block of queries may have.
+const BLOCK_SCORES: usize = 160000;
+
+// Keys and values of one chunk in one layer: [kv_head][row of the chunk][head_size], in binary16.
+#[derive(Drop)]
+pub struct Segment { keys: Vec<u16>, values: Vec<u16> }
+
+// Keys and values of all conversations in one layer: [conversation][kv_head][time][head_size], in binary16.
+#[derive(Drop)]
+struct Past { keys: Vec<Vec<u16>>, values: Vec<Vec<u16>> }
+
+#[derive(Drop)]
+pub struct Stream {
+    config: Config,
+    interleaved: bool,
+    plan: Vec<Position>,
+    tokens: Vec<usize>,
+    starts: Vec<usize>,
+    origin: Vec<usize>,
+    // For each layer, its cache, and how many chunks have yet to finish its attention.
+    past: Vec<Mutex<Option<Arc<Past>>>>,
+    readers: Vec<AtomicU32>,
+    sines: Vec<f32>,
+    cosines: Vec<f32>,
+    head_stride: usize,
+    segments: Vec<Mutex<Option<Arc<Segment>>>>,
+    // Segments whose rows are in the cache, for the next layers.
+    spare: Mutex<Vec<Segment>>,
+    ready: Vec<AtomicU32>,
+    offers: Vec<Mutex<Option<Arc<Offer>>>>,
+    // For each chunk, how far it has come if its offer has parts left, or else 0.
+    open: Vec<AtomicU32>,
+    finished: AtomicU32,
+    failed: AtomicU32,
+}
+
+// The matrix products between two serial steps of a layer.
+#[derive(Clone, Copy)]
+enum Stage { Attention, Projection, Hidden, Down }
+
+// Products of one chunk that any thread may compute a part of. A part is 64 rows of a matrix, or in
+// the hidden stage 256 rows of both matrices, activated and encoded.
+#[derive(Drop)]
+struct Offer { layer: usize, stage: Stage, rows: usize, panels: Panels, parts: usize, next: AtomicU32, shares: Mutex<Vec<Share>> }
+
+// A part computed by a thread that doesn't own the chunk.
+#[derive(Drop)]
+struct Share { part: usize, sums: Vec<u32>, codes: Vec<i8>, scales: Vec<f32> }
+
+// Inputs of the integer tiles for all sections: [section][tile][words of one tile].
+#[derive(Drop)]
+struct Panels { groups: usize, tiles_main: usize, tiles_six: usize, main: Vec<u32>, six: Vec<u32> }
+
+// Buffers that one thread keeps between windows.
+#[derive(Drop)]
+pub struct Lane {
+    normalized: Vec<f32>,
+    panels: Panels,
+    results: Results,
+    bench: Bench,
+    attended: Vec<f32>,
+    head: Vec<f32>,
+    desk: Desk,
+    spare: Vec<Segment>,
+}
+
+// Where the products of a chunk go. The hidden stage leaves its result in `encoded`.
+#[derive(Drop)]
+struct Results { query: Vec<f32>, key: Vec<f32>, value: Vec<f32>, encoded: Matrix }
+
+// Buffers for computing one part of an offer. The products start at word `first` of `sums`.
+#[derive(Drop)]
+struct Bench { section: Vec<u32>, sums: Vec<u32>, first: usize, gate: Vec<f32>, up: Vec<f32>, codes: Vec<i8>, scales: Vec<f32> }
+
+fn no_panels() -> Panels { Panels { groups: 0, tiles_main: 0, tiles_six: 0, main: Vec::new(), six: Vec::new() } }
+
+pub fn lane() -> Lane {
+    Lane {
+        normalized: Vec::new(), panels: no_panels(),
+        results: Results { query: Vec::new(), key: Vec::new(), value: Vec::new(), encoded: crate::empty() },
+        bench: Bench { section: Vec::new(), sums: Vec::new(), first: 0, gate: Vec::new(), up: Vec::new(), codes: Vec::new(), scales: Vec::new() },
+        attended: Vec::new(), head: Vec::new(), desk: attention::desk(), spare: Vec::new(),
+    }
+}
+
+fn part_of(values: &[f32], index: usize, width: usize) -> Option<&[f32]> {
+    let start = index.checked_mul(width)?;
+    values.get(start..start.checked_add(width)?)
+}
+
+fn part_mut(values: &mut [f32], index: usize, width: usize) -> Option<&mut [f32]> {
+    let start = index.checked_mul(width)?;
+    values.get_mut(start..start.checked_add(width)?)
+}
+
+fn resize(values: &mut Vec<f32>, rows: usize, width: usize) -> Option<()> {
+    values.try_resize(rows.checked_mul(width)?, 0.0).ok()
+}
+
+// ---- Integer projections ----
+
+fn pack(encoded: &Matrix, rows: usize, main: bool, six: bool, panels: &mut Panels) -> Option<()> {
+    if rows == 0 { return None; }
+    let groups = encoded.scales.len() / rows;
+    if groups == 0 || groups % 8 != 0 || groups.checked_mul(rows)? != encoded.scales.len()
+        || encoded.codes.len() != encoded.scales.len().checked_mul(32)? { return None; }
+    let sections = groups / 8;
+    panels.groups = groups;
+    panels.tiles_main = rows.checked_add(5)? / 6;
+    panels.tiles_six = rows.checked_add(2)? / 3;
+    if main {
+        let span = panels.tiles_main.checked_mul(480)?;
+        panels.main.try_resize(span.checked_mul(sections)?, 0u32).ok()?;
+        for row in 0..rows {
+            let from = row.checked_mul(groups)?;
+            let end = from.checked_add(groups)?;
+            records::column::<6, 60>(panels.main.get_mut((row / 6).checked_mul(480)?..)?, span, row % 6,
+                encoded.codes.get(from.checked_mul(32)?..end.checked_mul(32)?)?, encoded.scales.get(from..end)?)?;
+        }
+        clear_tail(&mut panels.main, rows, 6, 60, span, sections)?;
+    }
+    if six {
+        let span = panels.tiles_six.checked_mul(264)?;
+        panels.six.try_resize(span.checked_mul(sections)?, 0u32).ok()?;
+        for row in 0..rows {
+            let from = row.checked_mul(groups)?;
+            let end = from.checked_add(groups)?;
+            records::column::<3, 33>(panels.six.get_mut((row / 3).checked_mul(264)?..)?, span, row % 3,
+                encoded.codes.get(from.checked_mul(32)?..end.checked_mul(32)?)?, encoded.scales.get(from..end)?)?;
+        }
+        clear_tail(&mut panels.six, rows, 3, 33, span, sections)?;
+    }
+    Some(())
+}
+
+// The last tile may cover more positions than there are rows. Those columns must not keep old data.
+fn clear_tail(words: &mut [u32], rows: usize, width: usize, group: usize, span: usize, sections: usize) -> Option<()> {
+    let used = rows.checked_rem(width)?;
+    if used == 0 { return Some(()); }
+    let last = group.checked_mul(8)?;
+    for section in 0..sections {
+        let end = section.checked_add(1)?.checked_mul(span)?;
+        let tile = words.get_mut(end.checked_sub(last)?..end)?;
+        for i in 0..tile.len() { if i.checked_rem(width)? >= used { tile[i] = 0; } }
+    }
+    Some(())
+}
+
+// One 16-row panel of one section of 256 weights, spread into the layout that the tiles read.
+#[inline(always)]
+fn expand(section: &mut [u32], weights: &Weights, at: usize, panel: usize) -> Option<()> {
+    if panel >= 4 { return None; }
+    if records::holds(weights) {
+        let packed = qwen_weights::record(weights, at / 8)?;
+        let from = panel * 16;
+        let to = section.get_mut(from..from.checked_add(5072)?)?;
+        if to.len() != 5072 { return None; }
+        if weights.kind == 14 {
+            if packed.len() != 848 { return None; }
+            spread_q6::spread(to, packed);
+        } else {
+            if packed.len() != 608 { return None; }
+            spread_q4::spread(to, packed);
+        }
+        return Some(());
+    }
+    let section = section.split_first_chunk_mut::<SECTION>()?.0;
+    let (multipliers, biases) = single::section_rates(weights, at)?;
+    let source = weights.codes.get(at.checked_mul(128)?..)?.split_first_chunk::<1024>()?.0;
+    for group in 0..8usize {
+        for quad in 0..8usize {
+            let from = group * 128 + quad * 16;
+            let to = group * 640 + quad * 64 + panel * 16;
+            *section.get_mut(to..)?.split_first_chunk_mut::<16>()?.0 = *source.get(from..)?.split_first_chunk::<16>()?.0;
+        }
+        let to = group * 640 + 512 + panel * 16;
+        store_bits(section.get_mut(to..)?.split_first_chunk_mut::<16>()?.0, multipliers[group]);
+        store_bits(section.get_mut(to + 64..)?.split_first_chunk_mut::<16>()?.0, biases[group]);
+    }
+    Some(())
+}
+
+#[inline(always)]
+fn store_bits(to: &mut [u32; 16], values: f32x16) {
+    let lanes = values.to_array();
+    for lane in 0..16usize { to[lane] = lanes[lane].to_bits(); }
+}
+
+// Multiplies 64 rows of the weights by every position of the chunk. The result is [position][64 rows]
+// and starts at the returned word of `sums`, which starts a cache line.
+fn multiply(sums: &mut Vec<u32>, panels: &Panels, weights: &Weights, row: usize, height: usize, section: &mut Vec<u32>) -> Option<usize> {
+    let six = weights.kind == 14;
+    let (words, tiles, step, size) = if six { (panels.six.as_slice(), panels.tiles_six, 192usize, 264usize) }
+        else { (panels.main.as_slice(), panels.tiles_main, 384usize, 480usize) };
+    let groups = panels.groups;
+    let length = tiles.checked_mul(step)?;
+    sums.try_resize(length.checked_add(15)?, 0u32).ok()?;
+    let first_sum = qwen_weights::line_start(sums);
+    let results = sums.get_mut(first_sum..first_sum.checked_add(length)?)?;
+    results.fill(0u32);
+    section.try_resize(SECTION + 15, 0u32).ok()?;
+    let first_code = qwen_weights::line_start(section);
+    let block = section.get_mut(first_code..first_code.checked_add(SECTION)?)?;
+    let span = tiles.checked_mul(size)?;
+    for index in 0..groups / 8 {
+        for panel in 0..4usize {
+            let first = row.checked_add(panel * 16)?;
+            if first < height {
+                expand(block, weights, (first / 16).checked_mul(groups)?.checked_add(index.checked_mul(8)?)?, panel)?;
+            } else {
+                for i in 0..block.len() { if i % 64 / 16 == panel { block[i] = 0; } }
+            }
+        }
+        let start = index.checked_mul(span)?;
+        let mut data = words.get(start..start.checked_add(span)?)?;
+        let source: &[u32] = block;
+        if source.len() != 5120 { return None; }
+        let mut rest = &mut *results;
+        while !rest.is_empty() {
+            let (to, tail) = rest.split_at_mut_checked(step)?;
+            let (input, after) = data.split_at_checked(size)?;
+            if six {
+                if to.len() != 192 || input.len() != 264 { return None; }
+                tile_q6::tile(to, source, input);
+            } else {
+                if to.len() != 384 || input.len() != 480 { return None; }
+                tile_q4::tile(to, source, input);
+            }
+            rest = tail;
+            data = after;
+        }
+    }
+    Some(first_sum)
+}
+
+// Copies rows `row..row+64` of the products into `output`, laid out as [position][height],
+// or adds them to what is there.
+fn place(output: &mut [f32], sums: &[u32], rows: usize, height: usize, row: usize, add: bool) -> Option<()> {
+    let count = height.checked_sub(row)?.min(64);
+    for position in 0..rows {
+        let from = position.checked_mul(64)?;
+        let mut source = sums.get(from..from.checked_add(count)?)?;
+        let to = position.checked_mul(height)?.checked_add(row)?;
+        let mut target = output.get_mut(to..to.checked_add(count)?)?;
+        while let Some((lanes, tail)) = source.split_first_chunk::<16>() {
+            let (cells, rest) = target.split_first_chunk_mut::<16>()?;
+            let mut values = [0.0f32; 16];
+            for lane in 0..16usize { values[lane] = f32::from_bits(lanes[lane]); }
+            *cells = if add { (f32x16::from_array(values) + f32x16::from_array(*cells)).to_array() } else { values };
+            source = tail;
+            target = rest;
+        }
+        if !source.is_empty() { return None; }
+    }
+    Some(())
+}
+
+// ---- Products shared between threads ----
+
+// The matrices of a stage, and their heights.
+fn matrices<'m>(layer: &'m Layer, config: Config, stage: Stage) -> [Option<(&'m Weights, usize)>; 3] {
+    match stage {
+        Stage::Attention => [Some((&layer.query, config.query_dim)), Some((&layer.key, config.kv_dim)), Some((&layer.value, config.kv_dim))],
+        Stage::Projection => [Some((&layer.projection, config.dim)), None, None],
+        Stage::Hidden => [None, None, None],
+        Stage::Down => [Some((&layer.down, config.dim)), None, None],
+    }
+}
+
+fn parts(config: Config, stage: Stage) -> Option<usize> {
+    let rows = match stage {
+        Stage::Attention => return (config.query_dim.checked_add(63)? / 64).checked_add((config.kv_dim.checked_add(63)? / 64).checked_mul(2)?),
+        Stage::Hidden => return Some(config.hidden / 256),
+        Stage::Projection | Stage::Down => config.dim,
+    };
+    Some(rows.checked_add(63)? / 64)
+}
+
+// Which matrix of its stage a part belongs to, and its first row there.
+fn locate(config: Config, stage: Stage, part: usize) -> Option<(usize, usize)> {
+    let mut matrix = 0usize;
+    let mut left = part;
+    if let Stage::Attention = stage {
+        let mut height = config.query_dim;
+        while left >= height.checked_add(63)? / 64 && matrix < 2 {
+            left = left.checked_sub(height.checked_add(63)? / 64)?;
+            matrix = matrix.checked_add(1)?;
+            height = config.kv_dim;
+        }
+    }
+    Some((matrix, left.checked_mul(64)?))
+}
+
+fn compute(offer: &Offer, model: &Model, part: usize, bench: &mut Bench) -> Option<()> {
+    let config = model.config;
+    let layer = model.layers.get(offer.layer)?;
+    let rows = offer.rows;
+    if let Stage::Hidden = offer.stage {
+        resize(&mut bench.gate, rows, 256)?;
+        resize(&mut bench.up, rows, 256)?;
+        bench.codes.try_resize(rows.checked_mul(256)?, 0i8).ok()?;
+        bench.scales.try_resize(rows.checked_mul(8)?, 0.0).ok()?;
+        for quarter in 0..4usize {
+            let row = part.checked_mul(256)?.checked_add(quarter * 64)?;
+            let first = multiply(&mut bench.sums, &offer.panels, &layer.gate, row, config.hidden, &mut bench.section)?;
+            place(&mut bench.gate, bench.sums.get(first..)?, rows, 256, quarter * 64, false)?;
+            let first = multiply(&mut bench.sums, &offer.panels, &layer.up, row, config.hidden, &mut bench.section)?;
+            place(&mut bench.up, bench.sums.get(first..)?, rows, 256, quarter * 64, false)?;
+        }
+        for row in 0..rows {
+            let codes = row.checked_mul(256)?;
+            let scales = row.checked_mul(8)?;
+            silu_quantize_k_block(part_mut(&mut bench.gate, row, 256)?, part_of(&bench.up, row, 256)?,
+                bench.codes.get_mut(codes..codes.checked_add(256)?)?, bench.scales.get_mut(scales..scales.checked_add(8)?)?)?;
+        }
+        bench.first = 0;
+        bench.sums.clear();
+        return Some(());
+    }
+    let (matrix, row) = locate(config, offer.stage, part)?;
+    let (weights, height) = (*matrices(layer, config, offer.stage).get(matrix)?)?;
+    bench.first = multiply(&mut bench.sums, &offer.panels, weights, row, height, &mut bench.section)?;
+    Some(())
+}
+
+// Puts a computed part where its chunk needs it.
+fn deliver(config: Config, stage: Stage, rows: usize, part: usize, sums: &[u32], codes: &[i8], scales: &[f32],
+           results: &mut Results, residual: &mut [f32]) -> Option<()> {
+    let (matrix, row) = locate(config, stage, part)?;
+    match stage {
+        Stage::Attention => {
+            let (output, height) = if matrix == 0 { (&mut results.query, config.query_dim) }
+                else if matrix == 1 { (&mut results.key, config.kv_dim) } else { (&mut results.value, config.kv_dim) };
+            place(output, sums, rows, height, row, false)
+        }
+        Stage::Projection | Stage::Down => place(residual, sums, rows, config.dim, row, true),
+        Stage::Hidden => {
+            for row in 0..rows {
+                let from = row.checked_mul(256)?;
+                let to = row.checked_mul(config.hidden)?.checked_add(part.checked_mul(256)?)?;
+                let target = results.encoded.codes.get_mut(to..to.checked_add(256)?)?;
+                let source = codes.get(from..from.checked_add(256)?)?;
+                if target.len() != source.len() { return None; }
+                target.copy_from_slice(source);
+                let target = results.encoded.scales.get_mut(to / 32..(to / 32).checked_add(8)?)?;
+                let source = scales.get(from / 32..(from / 32).checked_add(8)?)?;
+                if target.len() != source.len() { return None; }
+                target.copy_from_slice(source);
+            }
+            Some(())
+        }
+    }
+}
+
+// The next part that nobody has taken. Whoever takes the last one marks the offer as used up. The
+// chunk can't make its next offer before that part is done, so the mark never hides a newer offer.
+fn claim(offer: &Offer, open: &AtomicU32) -> Option<usize> {
+    if offer.next.load(Ordering::Relaxed) as usize >= offer.parts { return None; }
+    let part = offer.next.fetch_add(1, Ordering::Relaxed) as usize;
+    if part >= offer.parts { return None; }
+    if part.checked_add(1)? == offer.parts { open.store(0, Ordering::Release); }
+    Some(part)
+}
+
+// Computes one stage for a chunk from the inputs in `lane.panels`, together with idle threads.
+fn products(stream: &Stream, model: &Model, chunk: usize, layer: usize, stage: Stage, rows: usize, lane: &mut Lane, residual: &mut [f32]) -> Option<()> {
+    let config = stream.config;
+    let offer = Arc::new(Offer {
+        layer, stage, rows, panels: std::mem::replace(&mut lane.panels, no_panels()), parts: parts(config, stage)?,
+        next: AtomicU32::new(0), shares: Mutex::new(Vec::new()),
+    });
+    let slot = stream.offers.get(chunk)?;
+    let open = stream.open.get(chunk)?;
+    let step = match stage { Stage::Attention => 1usize, Stage::Projection => 2, Stage::Hidden => 3, Stage::Down => 4 };
+    {
+        let mut place = slot.lock();
+        *place = Some(offer.clone());
+    }
+    open.store(u32::try_from(layer.checked_mul(4)?.checked_add(step)?).ok()?, Ordering::Release);
+    while let Some(part) = claim(&offer, open) {
+        compute(&offer, model, part, &mut lane.bench)?;
+        let bench = &lane.bench;
+        deliver(config, stage, rows, part, bench.sums.get(bench.first..)?, &bench.codes, &bench.scales, &mut lane.results, residual)?;
+    }
+    {
+        let mut place = slot.lock();
+        *place = None;
+    }
+    // A helper lets go of the offer after it has left its share.
+    while Arc::strong_count(&offer) != 1 {
+        if stream.failed.load(Ordering::Acquire) != 0 { return None; }
+        std::hint::spin_loop();
+    }
+    let Offer { panels, shares, .. } = Arc::into_inner(offer)?;
+    lane.panels = panels;
+    for share in shares.into_inner() {
+        deliver(config, stage, rows, share.part, &share.sums, &share.codes, &share.scales, &mut lane.results, residual)?;
+    }
+    Some(())
+}
+
+// Computes one part for the chunk that is furthest behind. Gives false if there was none to take.
+fn help(stream: &Stream, model: &Model, bench: &mut Bench) -> Option<bool> {
+    let mut least = u32::MAX;
+    let mut chosen = 0usize;
+    for (chunk, open) in stream.open.iter().enumerate() {
+        let step = open.load(Ordering::Acquire);
+        if step != 0 && step < least { least = step; chosen = chunk; }
+    }
+    if least == u32::MAX { return Some(false); }
+    let offer = {
+        let place = stream.offers.get(chosen)?.lock();
+        match &*place { Some(offer) => offer.clone(), None => return Some(false) }
+    };
+    let Some(part) = claim(&offer, stream.open.get(chosen)?) else { return Some(false); };
+    compute(&offer, model, part, bench)?;
+    let mut share = Share { part, sums: Vec::new(), codes: Vec::new(), scales: Vec::new() };
+    if let Stage::Hidden = offer.stage {
+        share.codes = std::mem::replace(&mut bench.codes, Vec::new());
+        share.scales = std::mem::replace(&mut bench.scales, Vec::new());
+    } else {
+        share.sums.try_extend_from_slice(bench.sums.get(bench.first..)?).ok()?;
+    }
+    offer.shares.lock().push(share);
+    Some(true)
+}
+
+fn six(weights: &Weights) -> bool { weights.kind == 14 }
+
+fn prepare(values: &[f32], rows: usize, first: &Weights, others: [Option<&Weights>; 2], encoded: &mut Matrix, panels: &mut Panels) -> Option<()> {
+    quantize_k(values, encoded)?;
+    let mut need_six = six(first);
+    let mut need_main = !six(first);
+    for other in others { if let Some(w) = other { if six(w) { need_six = true; } else { need_main = true; } } }
+    pack(encoded, rows, need_main, need_six, panels)
+}
+
+fn normalize(output: &mut Vec<f32>, input: &[f32], norm: &[f32], rows: usize, width: usize, epsilon: f32) -> Option<()> {
+    resize(output, rows, width)?;
+    for row in 0..rows {
+        transformer_math::rmsnorm(part_mut(output, row, width)?, part_of(input, row, width)?, norm, epsilon);
+    }
+    Some(())
+}
+
+// ---- Attention ----
+
+fn publish(stream: &Stream, layer: usize, chunk: usize, rows: usize, key: &[f32], value: &[f32]) -> Option<Arc<Segment>> {
+    let config = stream.config;
+    let length = rows.checked_mul(config.kv_dim)?;
+    let kept = stream.spare.lock().pop();
+    let mut segment = match kept { Some(segment) => segment, None => Segment { keys: Vec::new(), values: Vec::new() } };
+    segment.keys.try_resize(length, 0u16).ok()?;
+    segment.values.try_resize(length, 0u16).ok()?;
+    for head in 0..config.kv_heads {
+        for row in 0..rows {
+            let to = head.checked_mul(rows)?.checked_add(row)?.checked_mul(HEAD)?;
+            let from = row.checked_mul(config.kv_dim)?.checked_add(head.checked_mul(HEAD)?)?;
+            let end = from.checked_add(HEAD)?;
+            narrow_row(segment.keys.get_mut(to..to.checked_add(HEAD)?)?, key.get(from..end)?)?;
+            narrow_row(segment.values.get_mut(to..to.checked_add(HEAD)?)?, value.get(from..end)?)?;
+        }
+    }
+    let shared = Arc::new(segment);
+    let chunks = stream.starts.len().checked_sub(1)?;
+    let index = layer.checked_mul(chunks)?.checked_add(chunk)?;
+    {
+        let mut place = stream.segments.get(index)?.lock();
+        *place = Some(shared.clone());
+    }
+    stream.ready.get(index)?.store(1, Ordering::Release);
+    Some(shared)
+}
+
+fn fetch(stream: &Stream, model: &Model, layer: usize, chunk: usize, bench: &mut Bench) -> Option<Arc<Segment>> {
+    let chunks = stream.starts.len().checked_sub(1)?;
+    let index = layer.checked_mul(chunks)?.checked_add(chunk)?;
+    let flag = stream.ready.get(index)?;
+    while flag.load(Ordering::Acquire) == 0 {
+        if stream.failed.load(Ordering::Acquire) != 0 { return None; }
+        if !help(stream, model, bench)? { std::hint::spin_loop(); }
+    }
+    let place = stream.segments.get(index)?.lock();
+    match &*place { Some(segment) => Some(segment.clone()), None => None }
+}
+
+// The keys and values that one head of a row sees: the conversation's cache up to `base`, then the
+// segments of this window from row `origin` on.
+#[derive(Drop)]
+pub struct Seen<'s> { stream: &'s Stream, past: &'s Past, segments: &'s [Arc<Segment>], first_chunk: usize, slot: usize, origin: usize, base: usize, head: usize }
+
+impl Seen<'_> {
+    // Writes rows `time..` of the keys or values to `to`, which has room for whole rows.
+    pub fn copy(&self, keys: bool, time: usize, to: &mut [u32]) -> Option<()> {
+        let mut time = time;
+        let mut rest = to;
+        while !rest.is_empty() {
+            let wanted = rest.len() / HEAD;
+            let (count, chunk, row) = if time < self.base { (self.base - time, 0usize, 0usize) } else {
+                let row = self.origin.checked_add(time - self.base)?;
+                let mut chunk = self.first_chunk;
+                while *self.stream.starts.get(chunk.checked_add(1)?)? <= row { chunk = chunk.checked_add(1)?; }
+                ((*self.stream.starts.get(chunk.checked_add(1)?)?).checked_sub(row)?, chunk, row)
+            };
+            let length = count.min(wanted).checked_mul(HEAD)?;
+            if length == 0 { return None; }
+            let (part, tail) = rest.split_at_mut_checked(length)?;
+            if time < self.base {
+                let past = if keys { self.past.keys.get(self.slot)? } else { self.past.values.get(self.slot)? };
+                let from = self.head.checked_mul(self.stream.head_stride)?.checked_add(time.checked_mul(HEAD)?)?;
+                widen_rows(part, past.get(from..from.checked_add(length)?)?)?;
+            } else {
+                let segment = self.segments.get(chunk.checked_sub(self.first_chunk)?)?;
+                let first = *self.stream.starts.get(chunk)?;
+                let height = (*self.stream.starts.get(chunk.checked_add(1)?)?).checked_sub(first)?;
+                let from = self.head.checked_mul(height)?.checked_add(row.checked_sub(first)?)?.checked_mul(HEAD)?;
+                let source = (if keys { &segment.keys } else { &segment.values }).get(from..from.checked_add(length)?)?;
+                widen_rows(part, source)?;
+            }
+            time = time.checked_add(length / HEAD)?;
+            rest = tail;
+        }
+        Some(())
+    }
+}
+
+// ---- One thread's share of the window ----
+
+pub fn run(stream: &Stream, model: &Model, chunk: usize, lane: &mut Lane, residual: &mut Vec<f32>) -> Option<()> {
+    let mut done = advance(stream, model, chunk, lane, residual);
+    if done.is_some() { done = assist(stream, model, &mut lane.bench); }
+    if done.is_none() { stream.failed.store(1, Ordering::Release); }
+    done
+}
+
+// Helps the other chunks until all of them are through the last layer.
+fn assist(stream: &Stream, model: &Model, bench: &mut Bench) -> Option<()> {
+    stream.finished.fetch_add(1, Ordering::AcqRel);
+    while (stream.finished.load(Ordering::Acquire) as usize) < stream.open.len() {
+        if stream.failed.load(Ordering::Acquire) != 0 { return None; }
+        if !help(stream, model, bench)? { std::hint::spin_loop(); }
+    }
+    Some(())
+}
+
+fn advance(stream: &Stream, model: &Model, chunk: usize, lane: &mut Lane, residual: &mut Vec<f32>) -> Option<()> {
+    let config = stream.config;
+    let start = *stream.starts.get(chunk)?;
+    let rows = (*stream.starts.get(chunk.checked_add(1)?)?).checked_sub(start)?;
+    if rows == 0 || config.head_size != HEAD { return None; }
+    resize(residual, rows, config.dim)?;
+    for row in 0..rows {
+        embedding(part_mut(residual, row, config.dim)?, &model.embedding, *stream.tokens.get(start.checked_add(row)?)?)?;
+    }
+    resize(&mut lane.results.query, rows, config.query_dim)?;
+    resize(&mut lane.results.key, rows, config.kv_dim)?;
+    resize(&mut lane.results.value, rows, config.kv_dim)?;
+    resize(&mut lane.attended, rows, config.query_dim)?;
+    let share = config.heads.checked_div(config.kv_heads)?;
+    let half = HEAD / 2;
+    for index in 0..config.layers {
+        let layer = model.layers.get(index)?;
+        normalize(&mut lane.normalized, residual, &layer.attention_norm, rows, config.dim, config.rms_epsilon)?;
+        prepare(&lane.normalized, rows, &layer.query, [Some(&layer.key), Some(&layer.value)], &mut lane.results.encoded, &mut lane.panels)?;
+        products(stream, model, chunk, index, Stage::Attention, rows, lane, residual)?;
+        for row in 0..rows {
+            let query = part_mut(&mut lane.results.query, row, config.query_dim)?;
+            let key = part_mut(&mut lane.results.key, row, config.kv_dim)?;
+            if !layer.query_norm.is_empty() {
+                normalize_heads_local(query, &layer.query_norm, config.rms_epsilon, &mut lane.head)?;
+                normalize_heads_local(key, &layer.key_norm, config.rms_epsilon, &mut lane.head)?;
+            } else if !stream.interleaved {
+                accumulate(query, &layer.query_bias, 1.0)?;
+                accumulate(key, &layer.key_bias, 1.0)?;
+                accumulate(part_mut(&mut lane.results.value, row, config.kv_dim)?, &layer.value_bias, 1.0)?;
+            }
+            let position = stream.plan.get(start.checked_add(row)?)?.index;
+            let sines = part_of(&stream.sines, position, half)?;
+            let cosines = part_of(&stream.cosines, position, half)?;
+            rotate_cached_local(query, HEAD, stream.interleaved, sines, cosines)?;
+            rotate_cached_local(key, HEAD, stream.interleaved, sines, cosines)?;
+        }
+        let own = publish(stream, index, chunk, rows, &lane.results.key, &lane.results.value)?;
+        let mut first_chunk = 0usize;
+        let earliest = *stream.origin.get(start)?;
+        while *stream.starts.get(first_chunk.checked_add(1)?)? <= earliest { first_chunk = first_chunk.checked_add(1)?; }
+        let mut segments = Vec::new();
+        for other in first_chunk..chunk { segments.push(fetch(stream, model, index, other, &mut lane.bench)?); }
+        segments.push(own);
+        let past = {
+            let place = stream.past.get(index)?.lock();
+            match &*place { Some(past) => past.clone(), None => return None }
+        };
+        let mut row = 0usize;
+        while row < rows {
+            let first = start.checked_add(row)?;
+            let origin = *stream.origin.get(first)?;
+            let history = stream.plan.get(first)?.index;
+            // Keep the scores of one block inside the second-level cache, and fill its panels.
+            let most = BLOCK_SCORES.checked_div(history.checked_add(rows)?.checked_mul(share)?)?;
+            let most = (most / 16).max(1).checked_mul(16)?;
+            let mut count = 1usize;
+            while count < most && row.checked_add(count)? < rows && *stream.origin.get(first.checked_add(count)?)? == origin { count = count.checked_add(1)?; }
+            let slot = stream.plan.get(first)?.slot;
+            let base = stream.plan.get(origin)?.index;
+            for head in 0..config.kv_heads {
+                let seen = Seen { stream, past: &past, segments: &segments, first_chunk, slot, origin, base, head };
+                let block = attention::Block { queries: count.checked_mul(share)?, shortest: history.checked_add(1)?, row, heads: config.heads, head, share };
+                attention::attend(&seen, block, &lane.results.query, &mut lane.attended, &mut lane.desk)?;
+            }
+            row = row.checked_add(count)?;
+        }
+        drop(past);
+        drop(segments);
+        if stream.readers.get(index)?.fetch_sub(1, Ordering::AcqRel) == 1 { commit(stream, index)?; }
+        prepare(&lane.attended, rows, &layer.projection, [None, None], &mut lane.results.encoded, &mut lane.panels)?;
+        products(stream, model, chunk, index, Stage::Projection, rows, lane, residual)?;
+        normalize(&mut lane.normalized, residual, &layer.feed_norm, rows, config.dim, config.rms_epsilon)?;
+        prepare(&lane.normalized, rows, &layer.gate, [Some(&layer.up), None], &mut lane.results.encoded, &mut lane.panels)?;
+        lane.results.encoded.codes.try_resize(rows.checked_mul(config.hidden)?, 0i8).ok()?;
+        lane.results.encoded.scales.try_resize(rows.checked_mul(config.hidden / 32)?, 0.0).ok()?;
+        products(stream, model, chunk, index, Stage::Hidden, rows, lane, residual)?;
+        pack(&lane.results.encoded, rows, !six(&layer.down), six(&layer.down), &mut lane.panels)?;
+        products(stream, model, chunk, index, Stage::Down, rows, lane, residual)?;
+    }
+    Some(())
+}
+
+// Adds the window's keys and values of one layer to its cache, after all chunks have read both.
+fn commit(stream: &Stream, layer: usize) -> Option<()> {
+    let chunks = stream.starts.len().checked_sub(1)?;
+    let cell = stream.past.get(layer)?;
+    let shared = cell.lock().take()?;
+    let mut past = Arc::into_inner(shared)?;
+    for chunk in 0..chunks {
+        let published = stream.segments.get(layer.checked_mul(chunks)?.checked_add(chunk)?)?.lock().take()?;
+        let segment = Arc::into_inner(published)?;
+        store(stream, chunk, &segment, &mut past)?;
+        stream.spare.lock().push(segment);
+    }
+    *cell.lock() = Some(Arc::new(past));
+    Some(())
+}
+
+// ---- The leader's side ----
+
+// Splits the rows into at most `threads` runs of whole tiles with nearly equal work. A row costs its
+// integer products plus one unit per key it attends to; a key costs about 1/11 of its float
+// operations in integer products.
+fn split(plan: &[Position], config: Config, threads: usize) -> Option<Vec<usize>> {
+    let layer = config.dim.checked_mul(config.query_dim.checked_mul(2)?.checked_add(config.kv_dim.checked_mul(2)?)?.checked_add(config.hidden.checked_mul(3)?)?)?;
+    let fixed = layer.checked_div(config.query_dim.checked_mul(11)?)?.checked_mul(6)?;
+    let mut costs = Vec::new();
+    let mut total = 0usize;
+    let mut row = 0usize;
+    while row < plan.len() {
+        let mut cost = fixed;
+        for i in 0..6usize { if let Some(place) = plan.get(row.checked_add(i)?) { cost = cost.checked_add(place.index)?.checked_add(1)?; } }
+        costs.push(cost);
+        total = total.checked_add(cost)?;
+        row = row.checked_add(6)?;
+    }
+    let mut limit = total.checked_div(threads)?;
+    let step = (limit / 200).max(1);
+    for _ in 0..1000usize {
+        let mut starts = Vec::new();
+        starts.push(0usize);
+        let mut load = 0usize;
+        for i in 0..costs.len() {
+            let cost = *costs.get(i)?;
+            if load > 0 && load.checked_add(cost)? > limit { starts.push(i.checked_mul(6)?); load = 0; }
+            load = load.checked_add(cost)?;
+        }
+        if starts.len() <= threads { starts.push(plan.len()); return Some(starts); }
+        limit = limit.checked_add(step)?;
+    }
+    None
+}
+
+// Whether every matrix consists of records, whose kernels take any number of positions.
+pub fn any_width(model: &Model) -> bool {
+    for layer in &model.layers {
+        for weights in [&layer.query, &layer.key, &layer.value, &layer.projection, &layer.gate, &layer.up, &layer.down] {
+            if !records::holds(weights) { return false; }
+        }
+    }
+    records::holds(match &model.classifier { Some(weights) => weights, None => &model.embedding })
+}
+
+pub fn fits(model: &Model) -> bool {
+    let c = model.config;
+    if c.head_size != HEAD || c.kv_heads == 0 || c.heads % c.kv_heads != 0 || c.dim % 256 != 0 || c.query_dim % 256 != 0
+        || c.hidden % 256 != 0 || c.kv_dim % 16 != 0 || c.heads.checked_mul(HEAD) != Some(c.query_dim) || c.kv_heads.checked_mul(HEAD) != Some(c.kv_dim) { return false; }
+    for layer in &model.layers {
+        for weights in [&layer.query, &layer.key, &layer.value, &layer.projection, &layer.gate, &layer.up, &layer.down] {
+            if !qwen_weights::uses_superblocks(weights.kind) { return false; }
+        }
+    }
+    true
+}
+
+// The caches of all layers, [layer][conversation], and the tables of the rotations.
+#[derive(Drop)]
+pub struct Cache<'c> {
+    pub keys: &'c mut Vec<Vec<Vec<u16>>>,
+    pub values: &'c mut Vec<Vec<Vec<u16>>>,
+    pub sines: &'c mut Vec<f32>,
+    pub cosines: &'c mut Vec<f32>,
+    pub head_stride: usize,
+}
+
+// Evaluates a window. On return `residual` holds the last layer's `wanted` rows, which have to be in
+// order, and the cache holds the new keys and values. Rows of one conversation must be consecutive; otherwise the result is `None`.
+// After a failure the cache of a layer may be gone, and the caller has to start conversations again.
+pub fn stream_window<'a>(workers: &[Worker<'a>], model: &'a Model, lane: &mut Lane, plan: &mut Vec<Position>, tokens: Vec<usize>,
+                         cache: Cache<'_>, wanted: &[usize], residual: &mut Vec<f32>, scratch: &mut Vec<f32>) -> Option<()> {
+    let config = model.config;
+    if plan.is_empty() || plan.len() != tokens.len() || workers.len() > 7 { return None; }
+    let mut origin = Vec::new();
+    for row in 0..plan.len() {
+        let place = *plan.get(row)?;
+        let mut first = row;
+        if row > 0 {
+            let before = *plan.get(row - 1)?;
+            if before.slot == place.slot {
+                if before.index.checked_add(1)? != place.index { return None; }
+                first = *origin.get(row - 1)?;
+            }
+        }
+        origin.push(first);
+    }
+    let starts = split(plan, config, workers.len().checked_add(1)?)?;
+    let chunks = starts.len().checked_sub(1)?;
+    let mut segments = Vec::new();
+    let mut ready = Vec::new();
+    for _ in 0..chunks.checked_mul(config.layers)? { segments.push(Mutex::new(None)); ready.push(AtomicU32::new(0)); }
+    let mut offers = Vec::new();
+    let mut open = Vec::new();
+    for _ in 0..chunks { offers.push(Mutex::new(None)); open.push(AtomicU32::new(0)); }
+    let conversations = cache.keys.first()?.len();
+    if cache.keys.len() != config.layers || cache.values.len() != config.layers { return None; }
+    let mut past = Vec::new();
+    let mut readers = Vec::new();
+    for layer in 0..config.layers {
+        past.push(Mutex::new(Some(Arc::new(Past {
+            keys: std::mem::replace(cache.keys.get_mut(layer)?, Vec::new()),
+            values: std::mem::replace(cache.values.get_mut(layer)?, Vec::new()),
+        }))));
+        readers.push(AtomicU32::new(u32::try_from(chunks).ok()?));
+    }
+    let task = Arc::new(Inputs::Stream(Stream {
+        config, interleaved: model.frequencies.is_some(), plan: std::mem::replace(plan, Vec::new()), tokens, starts, origin,
+        past, readers, spare: Mutex::new(std::mem::replace(&mut lane.spare, Vec::new())),
+        sines: std::mem::replace(cache.sines, Vec::new()), cosines: std::mem::replace(cache.cosines, Vec::new()),
+        head_stride: cache.head_stride, segments, ready, offers, open,
+        finished: AtomicU32::new(0), failed: AtomicU32::new(0),
+    }));
+    let helpers = chunks.checked_sub(1)?;
+    for i in 0..helpers {
+        let worker = workers.get(i)?;
+        worker.wait();
+        {
+            let mut job = worker.job.lock();
+            job.start = i;
+            job.model = Some(model);
+            job.task = Some(task.clone());
+        }
+        worker.trigger(RUN);
+    }
+    let mut done = match task.as_ref() { Inputs::Stream(stream) => run(stream, model, helpers, lane, scratch).is_some(), _ => false };
+    for i in 0..helpers {
+        let worker = workers.get(i)?;
+        worker.wait();
+        if !worker.job.lock().success { done = false; }
+    }
+    let Inputs::Stream(stream) = Arc::into_inner(task)? else { return None; };
+    residual.clear();
+    if done {
+        let mut chunk = 0usize;
+        for &row in wanted {
+            while *stream.starts.get(chunk.checked_add(1)?)? <= row { chunk = chunk.checked_add(1)?; }
+            let place = row.checked_sub(*stream.starts.get(chunk)?)?;
+            if chunk == helpers {
+                residual.try_extend_from_slice(part_of(scratch, place, config.dim)?).ok()?;
+            } else {
+                let job = workers.get(chunk)?.job.lock();
+                residual.try_extend_from_slice(part_of(&job.output, place, config.dim)?).ok()?;
+            }
+        }
+    }
+    let Stream { plan: rows, past, spare, sines, cosines, .. } = stream;
+    *plan = rows;
+    *cache.sines = sines;
+    *cache.cosines = cosines;
+    lane.spare = spare.into_inner();
+    let mut layer = 0usize;
+    for cell in past {
+        let kept = match cell.into_inner() { Some(shared) => Arc::into_inner(shared), None => None };
+        let (keys, values) = match kept {
+            Some(Past { keys, values }) => (keys, values),
+            None => {
+                done = false;
+                let mut keys = Vec::new();
+                let mut values = Vec::new();
+                for _ in 0..conversations { keys.push(Vec::new()); values.push(Vec::new()); }
+                (keys, values)
+            }
+        };
+        *cache.keys.get_mut(layer)? = keys;
+        *cache.values.get_mut(layer)? = values;
+        layer = layer.checked_add(1)?;
+    }
+    if done { Some(()) } else { None }
+}
+
+// Copies one published segment into the conversations' caches.
+fn store(stream: &Stream, chunk: usize, segment: &Segment, past: &mut Past) -> Option<()> {
+    let (config, plan) = (stream.config, &stream.plan);
+    let start = *stream.starts.get(chunk)?;
+    let rows = (*stream.starts.get(chunk.checked_add(1)?)?).checked_sub(start)?;
+    let mut row = 0usize;
+    while row < rows {
+        let place = *plan.get(start.checked_add(row)?)?;
+        let mut count = 1usize;
+        while row.checked_add(count)? < rows && plan.get(start.checked_add(row)?.checked_add(count)?)?.slot == place.slot { count = count.checked_add(1)?; }
+        let length = count.checked_mul(HEAD)?;
+        for head in 0..config.kv_heads {
+            let from = head.checked_mul(rows)?.checked_add(row)?.checked_mul(HEAD)?;
+            let to = head.checked_mul(stream.head_stride)?.checked_add(place.index.checked_mul(HEAD)?)?;
+            let k_dst = past.keys.get_mut(place.slot)?.get_mut(to..to.checked_add(length)?)?;
+            let k_src = segment.keys.get(from..from.checked_add(length)?)?;
+            if k_dst.len() != k_src.len() { return None; }
+            k_dst.copy_from_slice(k_src);
+            let v_dst = past.values.get_mut(place.slot)?.get_mut(to..to.checked_add(length)?)?;
+            let v_src = segment.values.get(from..from.checked_add(length)?)?;
+            if v_dst.len() != v_src.len() { return None; }
+            v_dst.copy_from_slice(v_src);
+        }
+        row = row.checked_add(count)?;
+    }
+    Some(())
+}

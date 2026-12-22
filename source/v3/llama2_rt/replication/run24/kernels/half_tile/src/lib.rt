@@ -1,0 +1,111 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.half_tile.specs use blocks, finish };
+ghost {
+    from RattleAssembly.Mnemonics use
+        add, cmp, imm, indexed, jae, jmp, label, machine_code, mov, prefetcht0, r11d, rax, rdi,
+        rdx, ret, rsi, vmovd, vmovdqu32, vpaddd, vpandd, vpandnd, vpbroadcastd, vpcmpeqd,
+        vpmovsxwd, vpslld, vpxord, vzeroupper, xmm2, xmm3, xmm4, ymm0, ymm1, ymm2, ymm3, ymm4, ymm5
+};
+
+// Binary16 patterns to the bits of the same values in binary32. The stored patterns are zeros and
+// normal numbers, so an exponent of zero marks a zero, which gets no exponent bias.
+#[total]
+pub asm fn widen(to: &mut [u32], from: &[u16])
+    requires { (length to.old ≡ length from.now) × (length to.old % 32 ≡ 0) }
+    ensures { specs.Widened to.old from.now to.new }
+    for "x86-64-v3" {
+        machine_code [
+            mov r11d (imm 0x8fffe000),
+            vmovd xmm2 r11d,
+            vpbroadcastd ymm2 xmm2,
+            mov r11d (imm 0x0f800000),
+            vmovd xmm3 r11d,
+            vpbroadcastd ymm3 xmm3,
+            mov r11d (imm 0x38000000),
+            vmovd xmm4 r11d,
+            vpbroadcastd ymm4 xmm4,
+            vpxord ymm5 ymm5 ymm5,
+            mov rax (imm 0),
+            label blocks,
+            cmp rax rsi,
+            jae finish,
+            prefetcht0 (indexed rdx rax 2 1024),
+            vpmovsxwd ymm0 (indexed rdx rax 2 0),
+            vpslld ymm0 ymm0 13,
+            vpandd ymm0 ymm0 ymm2,
+            vpandd ymm1 ymm0 ymm3,
+            vpcmpeqd ymm1 ymm1 ymm5,
+            vpandnd ymm1 ymm1 ymm4,
+            vpaddd ymm0 ymm0 ymm1,
+            vmovdqu32 (indexed rdi rax 4 0) ymm0,
+            vpmovsxwd ymm0 (indexed rdx rax 2 16),
+            vpslld ymm0 ymm0 13,
+            vpandd ymm0 ymm0 ymm2,
+            vpandd ymm1 ymm0 ymm3,
+            vpcmpeqd ymm1 ymm1 ymm5,
+            vpandnd ymm1 ymm1 ymm4,
+            vpaddd ymm0 ymm0 ymm1,
+            vmovdqu32 (indexed rdi rax 4 32) ymm0,
+            vpmovsxwd ymm0 (indexed rdx rax 2 32),
+            vpslld ymm0 ymm0 13,
+            vpandd ymm0 ymm0 ymm2,
+            vpandd ymm1 ymm0 ymm3,
+            vpcmpeqd ymm1 ymm1 ymm5,
+            vpandnd ymm1 ymm1 ymm4,
+            vpaddd ymm0 ymm0 ymm1,
+            vmovdqu32 (indexed rdi rax 4 64) ymm0,
+            vpmovsxwd ymm0 (indexed rdx rax 2 48),
+            vpslld ymm0 ymm0 13,
+            vpandd ymm0 ymm0 ymm2,
+            vpandd ymm1 ymm0 ymm3,
+            vpcmpeqd ymm1 ymm1 ymm5,
+            vpandnd ymm1 ymm1 ymm4,
+            vpaddd ymm0 ymm0 ymm1,
+            vmovdqu32 (indexed rdi rax 4 96) ymm0,
+            add rax (imm 32),
+            jmp blocks,
+            label finish,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let len = to.len();
+    let mut index = 0;
+    while index < len {
+        to[index] = widen_one(from[index]);
+        index += 1;
+    }
+}
+
+#[total]
+#[inline(always)]
+pub fn widen_one(half: u16) -> u32
+    ensures { result ≡ specs.widened half }
+{
+    let magnitude = (half % 32768) as u32;
+    let placed = (half / 32768) as u32 * 2147483648 + magnitude * 8192;
+    if magnitude < 1024 { placed } else { placed + 939524096 }
+}
+
+// The nearest binary16 pattern, ties to even. A magnitude below 2^-14 becomes a zero of the same
+// sign. A magnitude that rounds past 65504, an infinity and a NaN all give `sign + 31744`, which
+// the caller has to refuse.
+#[total]
+#[inline(always)]
+pub fn narrow(word: u32) -> u16
+    ensures { result ≡ specs.narrowed word }
+{
+    let magnitude = word % 2147483648;
+    let sign = word / 2147483648 * 32768;
+    let pattern = if magnitude < 947912704 {
+        sign
+    } else if magnitude < 1199566848 {
+        sign + (magnitude - 939524096 + 4095 + magnitude / 8192 % 2) / 8192
+    } else {
+        sign + 31744
+    };
+    pattern as u16
+}

@@ -6,7 +6,7 @@ rattle_library(
     visibility = ["//llama2_rt:__subpackages__"],
     deps = [
         "//library/std",
-        "//llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run19/engine/llama2_gguf",
-        "//llama2_rt/replication/run29_v05/v4/llama2_rt/replication/run22/qwen_weights",
+        "//llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run19/engine/llama2_gguf",
+        "//llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/qwen_weights",
     ],
 )

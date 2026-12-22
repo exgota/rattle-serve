@@ -1,5 +1,6 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
+mod ByteSums
 mod Fuse
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
@@ -50,20 +51,20 @@ first_nan_cons_no (fin _ _ _) _ _ = refl
 first_nan_cons_no (inf _) _ _ = refl
 first_nan_cons_no (nan _ _ _) _ h = absurd (grind_qf only h)
 
-pub fuse-asm-by_hand {𝓁} : assembly.fuse {𝓁}
-fuse-asm-by_hand _ to weights input valid same_length =
+pub fuse_narrow-asm-by_hand {𝓁} : assembly.fuse_narrow {𝓁}
+fuse_narrow-asm-by_hand _ to weights input valid same_length =
     Fuse.implements {𝓁} to.old weights.now input.now valid same_length
 
-pub fuse-loop-index-preserved {𝓁} : needs.fuse-loop-index-preserved-goal {𝓁}
+pub fuse_reference-loop-index-preserved {𝓁} : needs.fuse_reference-loop-index-preserved-goal {𝓁}
 unfolding run_subs
-fuse-loop-index-preserved known =
+fuse_reference-loop-index-preserved known =
     let (same_end, done, left) = known.loop-index.invariant in
     (same_end,
       λ i is_done. grind (get_elem?-eq-get_or {A = ℕ} _ 0, get_or-set-ne, get_or-set_same),
       λ i is_left is_in. grind get_or-set-ne)
 
-pub fuse-returns {𝓁} : needs.fuse-returns-goal {𝓁}
-fuse-returns known i is_in =
+pub fuse_reference-returns {𝓁} : needs.fuse_reference-returns-goal {𝓁}
+fuse_reference-returns known i is_in =
     grind (known.loop-index.invariant.1, known.loop-index.invariant.2, known.end-to)
 
 pub step_sub_rt-returns {𝓁} : needs.step_sub_rt-returns-goal {𝓁}

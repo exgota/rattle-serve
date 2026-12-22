@@ -5,7 +5,7 @@ use llama2_quantized_format::Matrix;
 mod products;
 mod superblocks;
 mod dispatch;
-pub use dispatch::{project_group, project_add, project_ffn_fused};
+pub use dispatch::{project_group, project_add, project_ffn_fused, project_gate_one};
 mod single;
 pub use single::rows;
 pub use single::embedding;
@@ -15,8 +15,9 @@ use std::num::casts::FloatCast;
 use std::num::MaybeNan;
 use llama2_gguf::ModelConfig as Config;
 use llama2_kernels::{dot, rounded, silu_mul};
-use std::simd::{f32x8, f32x16, StdFloat};
+use std::simd::{f32x8, f32x16, u32x8, simd_swizzle, StdFloat, ToBytes};
 use std::simd::num::SimdFloat;
+use std::simd::cmp::SimdPartialEq;
 
 fn softmax(values: &mut [f32]) {
     if values.len() < 16 { return transformer_math::softmax(values); }
@@ -49,6 +50,22 @@ const READY: u32 = 0;
 const RUN: u32 = 1;
 const STOP: u32 = 2;
 const IDLE: u32 = 3;
+const AWAITED: u32 = 4;
+
+// Polls before a thread sleeps. The longest is a few milliseconds, more than decoding ever leaves
+// between two jobs. A worker that slept polls half as long the next time, and one that didn't, twice.
+const LONGEST: u32 = 65536;
+const SHORTEST: u32 = 256;
+
+// The word that the leader and a worker hand over. Whatever is written around it, to the job or to
+// the next worker, is on other cache lines, so it doesn't disturb a thread that polls.
+#[derive(Drop)]
+#[repr(C)]
+struct Signal {
+    before: [u32; 31],
+    word: AtomicU32,
+    after: [u32; 31],
+}
 
 #[derive(Drop)]
 struct Job<'a> {
@@ -57,6 +74,7 @@ struct Job<'a> {
     layer:Option<&'a QwenLayer>,
     task: Option<Arc<Inputs>>,
     scores: Vec<f32>,
+    halves: Vec<u16>,
     first: Vec<u32>,
     done_units: Vec<usize>,
     packed_main: Vec<superblocks::Panel>,
@@ -72,7 +90,7 @@ struct Job<'a> {
 
 #[derive(Drop)]
 pub struct Worker<'a> {
-    signal: AtomicU32,
+    signal: Signal,
     sleep_lock: Mutex<bool>,
     wake: Condvar,
     job: Mutex<Job<'a>>,
@@ -82,7 +100,7 @@ impl Job<'_> {
     fn compute(&mut self) -> bool {
         if let Some(task) = self.task.take() {
             return match task.as_ref() {
-                Inputs::Panel(_,_) | Inputs::Window(_,_,_,_) | Inputs::SingleGroup(_) => {
+                Inputs::Panel(_,_) | Inputs::Window(_,_,_,_) | Inputs::SingleGroup(_,_) => {
                     let Some(group)=self.group.take() else {return false;};
                     if group.fuse_ffn {
                         group.run_ffn_fused(task.as_ref(),&mut self.output,&mut self.first,&mut self.input,&mut self.done_units).is_some()
@@ -96,7 +114,7 @@ impl Job<'_> {
                     attend_units_worker_dyn(*config, query, keys, values, &mut self.output, &mut self.done_units, &mut self.scores, *offset, *kv_head_stride, plan, units, order, cursor).is_some(),
                 Inputs::PostQkv(config, interleaved, query, keys, values, rope_sin, rope_cos, plan) => {
                     let Some(layer) = self.layer.take() else { return false; };
-                    post_qkv_range(*config, layer, *interleaved, query, keys, values, rope_sin, rope_cos, plan, self.start, self.batch, &mut self.output, &mut self.scores).is_some()
+                    post_qkv_range(*config, layer, *interleaved, query, keys, values, rope_sin, rope_cos, plan, self.start, self.batch, &mut self.output, &mut self.halves, &mut self.scores).is_some()
                 }
                 Inputs::Activation(gate, up, k) =>
                     activate(gate, up, self.start, self.output.len(), &mut self.input, &mut self.output,*k).is_some(),
@@ -119,11 +137,11 @@ impl Job<'_> {
 impl<'a> Worker<'a> {
     pub fn new() -> Self {
         Self {
-            signal: AtomicU32::new(READY),
+            signal: Signal { before: [0; 31], word: AtomicU32::new(READY), after: [0; 31] },
             sleep_lock: Mutex::new(false),
             wake: Condvar::new(),
             job: Mutex::new(Job {
-                group:None,norm:None,layer:None,task: None, scores: Vec::new(), first: Vec::new(),
+                group:None,norm:None,layer:None,task: None, scores: Vec::new(), halves: Vec::new(), first: Vec::new(),
                 done_units: Vec::new(), packed_main: Vec::new(), packed_six: Vec::new(),
                 experts: None, weights: None,
                 input: Matrix { codes: Vec::new(), scales: Vec::new() },
@@ -132,17 +150,42 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn wait(&self) {
-        while self.signal.load(Ordering::Acquire) == RUN { std::hint::spin_loop(); }
+    // Sleep unless the signal is no longer `value`. It may return sooner, so callers look again.
+    fn sleep(&self, value: u32) {
+        let listener = {
+            let _guard = self.sleep_lock.lock();
+            if self.signal.word.load(Ordering::Acquire) != value { return; }
+            self.wake.listen()
+        };
+        listener.wait();
     }
 
-    fn trigger(&self, value: u32) {
-        let prev = self.signal.swap(value, Ordering::AcqRel);
-        if prev == IDLE {
+    // The leader sleeps at AWAITED and the worker at IDLE, so no more than one of them does.
+    fn replace(&self, value: u32, asleep: u32) {
+        if self.signal.word.swap(value, Ordering::AcqRel) == asleep {
             let _guard = self.sleep_lock.lock();
             self.wake.notify_one();
         }
     }
+
+    fn wait(&self) {
+        let mut polls = 0u32;
+        loop {
+            let signal = self.signal.word.load(Ordering::Acquire);
+            if signal == AWAITED {
+                self.sleep(AWAITED);
+            } else if signal != RUN {
+                return;
+            } else if polls < LONGEST {
+                std::hint::spin_loop();
+                polls += 1;
+            } else {
+                let _ = self.signal.word.compare_exchange(RUN, AWAITED, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+
+    fn trigger(&self, value: u32) { self.replace(value, IDLE); }
 
     pub fn stop(&self) {
         self.wait();
@@ -151,31 +194,38 @@ impl<'a> Worker<'a> {
 
     pub fn idle(&self) {
         self.wait();
-        self.signal.store(IDLE,Ordering::Release);
+        self.signal.word.store(IDLE,Ordering::Release);
     }
 
     #[unconfined]
     pub fn serve(&self) {
+        let mut patience = LONGEST;
+        let mut polls = 0u32;
+        let mut slept = false;
         loop {
-            let signal = self.signal.load(Ordering::Acquire);
-            if signal==IDLE {
-                let listener = {
-                    let _guard = self.sleep_lock.lock();
-                    if self.signal.load(Ordering::Acquire) != IDLE { continue; }
-                    self.wake.listen()
-                };
-                listener.wait();
-                continue;
-            }
-            if signal == STOP { return; }
-            if signal == RUN {
+            let signal = self.signal.word.load(Ordering::Acquire);
+            if signal == IDLE {
+                self.sleep(IDLE);
+            } else if signal == STOP {
+                return;
+            } else if signal != READY {
+                if !slept { patience = patience.saturating_mul(2).min(LONGEST); }
+                slept = false;
+                polls = 0;
                 {
                     let mut job = self.job.lock();
                     job.success = job.compute();
                 }
-                self.signal.store(READY, Ordering::Release);
-            } else {
+                self.replace(READY, AWAITED);
+            } else if polls < patience {
                 std::hint::spin_loop();
+                polls += 1;
+            } else {
+                polls = 0;
+                if self.signal.word.compare_exchange(READY, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    patience = (patience / 2).max(SHORTEST);
+                    slept = true;
+                }
             }
         }
     }
@@ -372,21 +422,30 @@ pub fn accumulate(mut output: &mut [f32], mut input: &[f32], scale: f32) -> Opti
     Some(())
 }
 
-pub fn attention_head(output: &mut [f32], query: &[f32], keys: &[f32], values: &[f32],
+// The same for heads of any size.
+fn widen_floats(to: &mut [f32], from: &[u16]) -> Option<()> {
+    if to.len() != from.len() { return None; }
+    for index in 0..to.len() { to[index] = f32::from_bits(half_tile::widen_one(from[index])); }
+    Some(())
+}
+
+pub fn attention_head(output: &mut [f32], query: &[f32], keys: &[u16], values: &[u16],
                   scores: &mut [f32], stride: usize) -> Option<()> {
     let size = output.len();
+    let mut row = Vec::new();
+    row.try_resize(size, 0.0f32).ok()?;
     let divisor = rounded(size).sqrt();
     for time in 0..scores.len() {
         let start = time.checked_mul(stride)?;
-        let key = keys.get(start..start.checked_add(size)?)?;
-        scores[time] = scalar(number(dot(query, key)) / divisor);
+        widen_floats(&mut row, keys.get(start..start.checked_add(size)?)?)?;
+        scores[time] = scalar(number(dot(query, &row)) / divisor);
     }
     softmax(scores);
     for index in 0..size { output[index] = 0.0; }
     for time in 0..scores.len() {
         let start = time.checked_mul(stride)?;
-        let value = values.get(start..start.checked_add(size)?)?;
-        accumulate(output, value, scores[time])?;
+        widen_floats(&mut row, values.get(start..start.checked_add(size)?)?)?;
+        accumulate(output, &row, scores[time])?;
     }
     Some(())
 }
@@ -440,9 +499,9 @@ enum Inputs {
     Panel(Option<superblocks::Panel>,Option<superblocks::Panel>),
     Window(Vec<superblocks::Panel>,Vec<superblocks::Panel>,Vec<usize>,AtomicU32),
     PackWindow(Matrix,Vec<usize>,usize,bool,bool),
-    SingleGroup(single::SinglePanel),
+    SingleGroup(single::SinglePanel,AtomicU32),
     Normalize(Vec<f32>,usize,f32,bool),
-    Attention(Config, Vec<f32>, Vec<Vec<f32>>, Vec<Vec<f32>>, usize, usize, Vec<Position>, Vec<AttnUnit>, Vec<usize>, AtomicU32),
+    Attention(Config, Vec<f32>, Vec<Vec<u16>>, Vec<Vec<u16>>, usize, usize, Vec<Position>, Vec<AttnUnit>, Vec<usize>, AtomicU32),
     PostQkv(Config, bool, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<Position>),
     Activation(Vec<f32>, Vec<f32>, bool),
     Projection(Matrix),
@@ -505,6 +564,25 @@ fn scatter_add(output: &mut [f32], shard: &[f32], start: usize, positions: usize
 #[derive(Clone,Copy)]
 pub struct Position { pub slot:usize,pub index:usize }
 
+// SiLU of the gate, times the other factor. Each lane gets the bits that `silu_mul` gives.
+fn silu_rows(gate: &mut [f32], up: &[f32]) -> Option<()> {
+    if gate.len() != up.len() { return None; }
+    let one = f32x16::splat(1.0);
+    let mut active = &mut *gate;
+    let mut other = up;
+    while active.len() >= 16 {
+        let (head, rest) = active.split_at_mut(16);
+        let chunk = head.split_first_chunk_mut::<16>()?.0;
+        let (factor, tail) = other.split_first_chunk::<16>()?;
+        let x = f32x16::from_array(*chunk);
+        *chunk = (x * (one / (one + (-x).exp())) * f32x16::from_array(*factor)).to_array();
+        active = rest;
+        other = tail;
+    }
+    silu_mul(active, other);
+    Some(())
+}
+
 // Bit-exact single 256-float superblock fused SiLU*mul + Q8_K quantization.
 fn silu_quantize_k_block(gate: &mut [f32], up: &[f32], dst_codes: &mut [i8], dst_scales: &mut [f32]) -> Option<()> {
     if gate.len() != 256 || up.len() != 256 || dst_codes.len() != 256 || dst_scales.len() != 8 { return None; }
@@ -520,33 +598,7 @@ fn silu_quantize_k_block(gate: &mut [f32], up: &[f32], dst_codes: &mut [i8], dst
             other = tail;
         }
     }
-    let mut peak = 0.0f32;
-    let mut finite = true;
-    for &value in &*gate {
-        if !value.is_finite() { finite = false; }
-        if value.abs() > peak.abs() { peak = value; }
-    }
-    let multiplier = if peak == 0.0 { number(0.0) } else { number(-127.0) / number(peak) };
-    let scale = if peak == 0.0 { 0.0 } else { scalar(number(1.0) / multiplier) };
-    for i in 0..8usize { dst_scales[i] = scale; }
-    let factor = scalar(multiplier);
-    if finite && factor.is_finite() {
-        let mut group = &*gate;
-        let mut out_c = dst_codes;
-        while let Some((x, tail)) = group.split_first_chunk::<16>() {
-            let (dst, rest_c) = out_c.split_first_chunk_mut::<16>()?;
-            let scaled = f32x16::from_array(*x) * f32x16::splat(factor);
-            let words = (scaled + f32x16::splat(12582912.0)).to_array();
-            for i in 0..16usize { dst[i] = i8::from_le_bytes([words[i].to_bits().to_le_bytes()[0]]); }
-            group = tail;
-            out_c = rest_c;
-        }
-    } else {
-        for i in 0..256usize {
-            let code: i8 = FloatCast::cast(scalar(number(gate[i]) * multiplier).round_ties_even());
-            dst_codes[i] = code.max(-127);
-        }
-    }
+    dst_scales.fill(quantize_block(gate, dst_codes)?);
     Some(())
 }
 
@@ -597,17 +649,40 @@ fn rotate_cached_local(values: &mut [f32], width: usize, interleaved: bool, sine
     Some(())
 }
 
+// Encode keys or values for the cache. A number that binary16 can't hold is refused.
+pub fn narrow_row(to: &mut [u16], from: &[f32]) -> Option<()> {
+    if to.len() != from.len() { return None; }
+    let mut largest = 0u16;
+    for index in 0..to.len() {
+        let half = half_tile::narrow(from[index].to_bits());
+        largest = largest.max(half % 32768);
+        to[index] = half;
+    }
+    if largest >= 31744 { return None; }
+    Some(())
+}
+
+// Decode cached rows into the bits of binary32 numbers.
+#[inline(always)]
+fn widen_rows(to: &mut [u32], from: &[u16]) -> Option<()> {
+    if to.len() != from.len() || to.len() % 32 != 0 { return None; }
+    half_tile::widen(to, from);
+    Some(())
+}
+
 fn post_qkv_range(
     config: Config, layer: &QwenLayer, interleaved: bool,
     query: &[f32], keys: &[f32], values: &[f32],
     rope_sin: &[f32], rope_cos: &[f32], plan: &[Position],
-    row_start: usize, row_end: usize, out: &mut [f32], head_scratch: &mut Vec<f32>,
+    row_start: usize, row_end: usize, out: &mut [f32], halves: &mut Vec<u16>, head_scratch: &mut Vec<f32>,
 ) -> Option<()> {
     if row_end < row_start { return None; }
     let half = config.head_size / 2;
     let qd = config.query_dim;
     let kd = config.kv_dim;
     let row_stride = qd.checked_add(kd)?.checked_add(kd)?;
+    let kv_stride = kd.checked_mul(2)?;
+    halves.try_resize((row_end - row_start).checked_mul(kv_stride)?, 0).ok()?;
     for idx in 0..row_end - row_start {
         let row = row_start.checked_add(idx)?;
         let place = *plan.get(row)?;
@@ -646,13 +721,17 @@ fn post_qkv_range(
         let cosines = rope_cos.get(rope_start..rope_end)?;
         rotate_cached_local(q_mut, config.head_size, interleaved, sines, cosines)?;
         rotate_cached_local(k_mut, config.head_size, interleaved, sines, cosines)?;
+        let half_base = idx.checked_mul(kv_stride)?;
+        let (k_half, v_half) = halves.get_mut(half_base..half_base.checked_add(kv_stride)?)?.split_at_mut_checked(kd)?;
+        narrow_row(k_half, k_mut)?;
+        narrow_row(v_half, v_mut)?;
     }
     Some(())
 }
 
 fn commit_post_qkv_range(
-    config: Config, shard: &[f32], query: &mut [f32],
-    slot_keys: &mut [Vec<f32>], slot_values: &mut [Vec<f32>],
+    config: Config, shard: &[f32], halves: &[u16], query: &mut [f32],
+    slot_keys: &mut [Vec<u16>], slot_values: &mut [Vec<u16>],
     plan: &[Position], offset: usize, kv_head_stride: usize,
     row_start: usize, row_end: usize,
 ) -> Option<()> {
@@ -670,10 +749,10 @@ fn commit_post_qkv_range(
         if q_dst.len() != q_src.len() { return None; }
         q_dst.copy_from_slice(q_src);
 
-        let k_base = base.checked_add(qd)?;
+        let k_base = idx.checked_mul(kd.checked_mul(2)?)?;
         let v_base = k_base.checked_add(kd)?;
-        let key = shard.get(k_base..k_base.checked_add(kd)?)?;
-        let value = shard.get(v_base..v_base.checked_add(kd)?)?;
+        let key = halves.get(k_base..k_base.checked_add(kd)?)?;
+        let value = halves.get(v_base..v_base.checked_add(kd)?)?;
         let slot_k = slot_keys.get_mut(place.slot)?;
         let slot_v = slot_values.get_mut(place.slot)?;
         let pos_off = position.checked_mul(config.head_size)?;
@@ -697,7 +776,7 @@ fn commit_post_qkv_range(
 pub fn post_qkv_rows<'a>(
     workers: &[Worker<'a>], config: Config, layer: &'a QwenLayer, interleaved: bool,
     query: &mut Vec<f32>, keys: &mut Vec<f32>, values: &mut Vec<f32>,
-    slot_keys: &mut [Vec<f32>], slot_values: &mut [Vec<f32>],
+    slot_keys: &mut [Vec<u16>], slot_values: &mut [Vec<u16>],
     rope_sin: &mut Vec<f32>, rope_cos: &mut Vec<f32>, plan: &mut Vec<Position>,
     scratch: &mut Vec<f32>, offset: usize, kv_head_stride: usize, live: usize,
 ) -> Option<()> {
@@ -732,9 +811,10 @@ pub fn post_qkv_rows<'a>(
     let l_len = live.checked_sub(l0)?.checked_mul(row_stride)?;
     scratch.try_resize(l_len, 0.0).ok()?;
     let mut leader_hs = Vec::new();
+    let mut leader_halves = Vec::new();
     {
         let Inputs::PostQkv(_, _, q, k, v, rs, rc, pl) = task.as_ref() else { return None; };
-        post_qkv_range(config, layer, interleaved, q, k, v, rs, rc, pl, l0, live, scratch.get_mut(..l_len)?, &mut leader_hs)?;
+        post_qkv_range(config, layer, interleaved, q, k, v, rs, rc, pl, l0, live, scratch.get_mut(..l_len)?, &mut leader_halves, &mut leader_hs)?;
     }
     for worker in workers {
         worker.wait();
@@ -742,11 +822,11 @@ pub fn post_qkv_rows<'a>(
         if !job.success { return None; }
     }
     let Inputs::PostQkv(_, _, mut q, k, v, rs, rc, pl) = Arc::into_inner(task)? else { return None; };
-    commit_post_qkv_range(config, scratch.get(..l_len)?, &mut q, slot_keys, slot_values, &pl, offset, kv_head_stride, l0, live)?;
+    commit_post_qkv_range(config, scratch.get(..l_len)?, &leader_halves, &mut q, slot_keys, slot_values, &pl, offset, kv_head_stride, l0, live)?;
     for i in 0..workers.len() {
         let worker = &workers[i];
         let job = worker.job.lock();
-        commit_post_qkv_range(config, &job.output, &mut q, slot_keys, slot_values, &pl, offset, kv_head_stride, job.start, job.batch)?;
+        commit_post_qkv_range(config, &job.output, &job.halves, &mut q, slot_keys, slot_values, &pl, offset, kv_head_stride, job.start, job.batch)?;
     }
     *query = q;
     *keys = k;
@@ -805,9 +885,18 @@ fn reduce_qk_triple(
     Some(())
 }
 
+// Eight decoded numbers. It compiles to one load.
+#[inline(always)]
+fn decoded(bits: &[u32; 8]) -> f32x8 {
+    f32x8::from_array([
+        f32::from_bits(bits[0]), f32::from_bits(bits[1]), f32::from_bits(bits[2]), f32::from_bits(bits[3]),
+        f32::from_bits(bits[4]), f32::from_bits(bits[5]), f32::from_bits(bits[6]), f32::from_bits(bits[7]),
+    ])
+}
+
 #[inline(always)]
 fn dot_pair_step32(
-    q0c: &[f32; 32], q1c: &[f32; 32], kc: &[f32; 32],
+    q0c: &[f32; 32], q1c: &[f32; 32], kc: &[u32; 32],
     a0: &mut f32x8, a1: &mut f32x8, a2: &mut f32x8, a3: &mut f32x8,
     b0: &mut f32x8, b1: &mut f32x8, b2: &mut f32x8, b3: &mut f32x8,
 ) -> Option<()> {
@@ -823,23 +912,23 @@ fn dot_pair_step32(
     let (r1, rb) = ra.split_first_chunk::<8>()?;
     let (r2, rc) = rb.split_first_chunk::<8>()?;
     let (r3, _) = rc.split_first_chunk::<8>()?;
-    let kv0 = f32x8::from_array(*k0);
+    let kv0 = decoded(k0);
     *a0 = f32x8::from_array(*p0).mul_add(kv0, *a0);
     *b0 = f32x8::from_array(*r0).mul_add(kv0, *b0);
-    let kv1 = f32x8::from_array(*k1);
+    let kv1 = decoded(k1);
     *a1 = f32x8::from_array(*p1).mul_add(kv1, *a1);
     *b1 = f32x8::from_array(*r1).mul_add(kv1, *b1);
-    let kv2 = f32x8::from_array(*k2);
+    let kv2 = decoded(k2);
     *a2 = f32x8::from_array(*p2).mul_add(kv2, *a2);
     *b2 = f32x8::from_array(*r2).mul_add(kv2, *b2);
-    let kv3 = f32x8::from_array(*k3);
+    let kv3 = decoded(k3);
     *a3 = f32x8::from_array(*p3).mul_add(kv3, *a3);
     *b3 = f32x8::from_array(*r3).mul_add(kv3, *b3);
     Some(())
 }
 
 #[inline(always)]
-fn dot_pair_128(q0: &[f32; 128], q1: &[f32; 128], k: &[f32; 128]) -> Option<(f32, f32)> {
+fn dot_pair_128(q0: &[f32; 128], q1: &[f32; 128], k: &[u32; 128]) -> Option<(f32, f32)> {
     let mut a0 = f32x8::splat(0.0);
     let mut a1 = a0;
     let mut a2 = a0;
@@ -868,7 +957,7 @@ fn dot_pair_128(q0: &[f32; 128], q1: &[f32; 128], k: &[f32; 128]) -> Option<(f32
 }
 
 #[inline(always)]
-fn dot_one_128(q0: &[f32; 128], k: &[f32; 128]) -> Option<f32> {
+fn dot_one_128(q0: &[f32; 128], k: &[u32; 128]) -> Option<f32> {
     let mut a0 = f32x8::splat(0.0);
     let mut a1 = a0;
     let mut a2 = a0;
@@ -885,10 +974,10 @@ fn dot_one_128(q0: &[f32; 128], k: &[f32; 128]) -> Option<f32> {
         let (p1, pb) = pa.split_first_chunk::<8>()?;
         let (p2, pc) = pb.split_first_chunk::<8>()?;
         let (p3, _) = pc.split_first_chunk::<8>()?;
-        a0 = f32x8::from_array(*p0).mul_add(f32x8::from_array(*k0), a0);
-        a1 = f32x8::from_array(*p1).mul_add(f32x8::from_array(*k1), a1);
-        a2 = f32x8::from_array(*p2).mul_add(f32x8::from_array(*k2), a2);
-        a3 = f32x8::from_array(*p3).mul_add(f32x8::from_array(*k3), a3);
+        a0 = f32x8::from_array(*p0).mul_add(decoded(k0), a0);
+        a1 = f32x8::from_array(*p1).mul_add(decoded(k1), a1);
+        a2 = f32x8::from_array(*p2).mul_add(decoded(k2), a2);
+        a3 = f32x8::from_array(*p3).mul_add(decoded(k3), a3);
         ks = kr;
         q0s = q0r;
     }
@@ -896,7 +985,7 @@ fn dot_one_128(q0: &[f32; 128], k: &[f32; 128]) -> Option<f32> {
 }
 
 fn qk_pair_128_tile(
-    q0: &[f32; 128], q1: &[f32; 128], mut k_tile: &[f32],
+    q0: &[f32; 128], q1: &[f32; 128], mut k_tile: &[u32],
     mut s0: &mut [f32], mut s1: &mut [f32], divisor: MaybeNan<f32>,
 ) -> Option<()> {
     while let Some((k_row, k_rest)) = k_tile.split_first_chunk::<128>() {
@@ -913,7 +1002,7 @@ fn qk_pair_128_tile(
 }
 
 fn qk_one_128_tile(
-    q0: &[f32; 128], mut k_tile: &[f32], mut s0: &mut [f32], divisor: MaybeNan<f32>,
+    q0: &[f32; 128], mut k_tile: &[u32], mut s0: &mut [f32], divisor: MaybeNan<f32>,
 ) -> Option<()> {
     while let Some((k_row, k_rest)) = k_tile.split_first_chunk::<128>() {
         let (o0, s0_rest) = s0.split_first_chunk_mut::<1>()?;
@@ -927,7 +1016,7 @@ fn qk_one_128_tile(
 
 #[inline(always)]
 fn pv_pair_strip32(
-    dst0: &mut [f32; 32], dst1: &mut [f32; 32], mut v_tile: &[f32],
+    dst0: &mut [f32; 32], dst1: &mut [f32; 32], mut v_tile: &[u32],
     offset: usize, mut s0: &[f32], mut s1: &[f32],
 ) -> Option<()> {
     let end = offset.checked_add(32)?;
@@ -957,16 +1046,16 @@ fn pv_pair_strip32(
         let (v1, vb) = va.split_first_chunk::<8>()?;
         let (v2, vc) = vb.split_first_chunk::<8>()?;
         let (v3, _) = vc.split_first_chunk::<8>()?;
-        let vv0 = f32x8::from_array(*v0);
+        let vv0 = decoded(v0);
         a0 = p0.mul_add(vv0, a0);
         b0 = p1.mul_add(vv0, b0);
-        let vv1 = f32x8::from_array(*v1);
+        let vv1 = decoded(v1);
         a1 = p0.mul_add(vv1, a1);
         b1 = p1.mul_add(vv1, b1);
-        let vv2 = f32x8::from_array(*v2);
+        let vv2 = decoded(v2);
         a2 = p0.mul_add(vv2, a2);
         b2 = p1.mul_add(vv2, b2);
-        let vv3 = f32x8::from_array(*v3);
+        let vv3 = decoded(v3);
         a3 = p0.mul_add(vv3, a3);
         b3 = p1.mul_add(vv3, b3);
         v_tile = v_rest;
@@ -986,7 +1075,7 @@ fn pv_pair_strip32(
 
 fn pv_pair_128_tile(
     out0: &mut [f32; 128], out1: &mut [f32; 128],
-    v_tile: &[f32], s0: &[f32], s1: &[f32],
+    v_tile: &[u32], s0: &[f32], s1: &[f32],
 ) -> Option<()> {
     let (o0_0, r0a) = (&mut out0[..]).split_first_chunk_mut::<32>()?;
     let (o0_1, r0b) = r0a.split_first_chunk_mut::<32>()?;
@@ -1004,7 +1093,7 @@ fn pv_pair_128_tile(
 
 #[inline(always)]
 fn pv_one_strip32(
-    dst0: &mut [f32; 32], mut v_tile: &[f32], offset: usize, mut s0: &[f32],
+    dst0: &mut [f32; 32], mut v_tile: &[u32], offset: usize, mut s0: &[f32],
 ) -> Option<()> {
     let end = offset.checked_add(32)?;
     let (d0_0, r0a) = (&mut dst0[..]).split_first_chunk_mut::<8>()?;
@@ -1023,10 +1112,10 @@ fn pv_one_strip32(
         let (v1, vb) = va.split_first_chunk::<8>()?;
         let (v2, vc) = vb.split_first_chunk::<8>()?;
         let (v3, _) = vc.split_first_chunk::<8>()?;
-        a0 = p0.mul_add(f32x8::from_array(*v0), a0);
-        a1 = p0.mul_add(f32x8::from_array(*v1), a1);
-        a2 = p0.mul_add(f32x8::from_array(*v2), a2);
-        a3 = p0.mul_add(f32x8::from_array(*v3), a3);
+        a0 = p0.mul_add(decoded(v0), a0);
+        a1 = p0.mul_add(decoded(v1), a1);
+        a2 = p0.mul_add(decoded(v2), a2);
+        a3 = p0.mul_add(decoded(v3), a3);
         v_tile = v_rest;
         s0 = s0_rest;
     }
@@ -1037,7 +1126,7 @@ fn pv_one_strip32(
     Some(())
 }
 
-fn pv_one_128_tile(out0: &mut [f32; 128], v_tile: &[f32], s0: &[f32]) -> Option<()> {
+fn pv_one_128_tile(out0: &mut [f32; 128], v_tile: &[u32], s0: &[f32]) -> Option<()> {
     let (o0_0, r0a) = (&mut out0[..]).split_first_chunk_mut::<32>()?;
     let (o0_1, r0b) = r0a.split_first_chunk_mut::<32>()?;
     let (o0_2, r0c) = r0b.split_first_chunk_mut::<32>()?;
@@ -1050,7 +1139,7 @@ fn pv_one_128_tile(out0: &mut [f32; 128], v_tile: &[f32], s0: &[f32]) -> Option<
 
 fn attend_unit_128(
     config: Config, unit: AttnUnit, query: &[f32],
-    k_head: &[f32], v_head: &[f32], out_unit: &mut [f32],
+    k_head: &[u16], v_head: &[u16], out_unit: &mut [f32],
     scores: &mut Vec<f32>, plan: &[Position],
 ) -> Option<()> {
     let m_total = unit.row_count.checked_mul(unit.head_count)?;
@@ -1086,6 +1175,8 @@ fn attend_unit_128(
     let mut tile_bits = [0u32; 8192];
     let mut qk_out = [0u32; 3072];
     let mut s_inter = [0u32; 192];
+    // The rows past the shortest prefix, of which there are fewer than the tile holds.
+    let tail_words = max_len.checked_sub(min_len)?.checked_mul(128)?;
 
     if n_triples > 0 {
         for m in 0..m_triples {
@@ -1100,11 +1191,10 @@ fn attend_unit_128(
     while t0 < min_len {
         let t1 = t0.checked_add(kv_blk)?.min(min_len);
         let tile_len = t1.checked_sub(t0)?;
-        let k_tile = k_head.get(t0.checked_mul(128)?..t1.checked_mul(128)?)?;
+        let k_slice = tile_bits.get_mut(..tile_len.checked_mul(128)?)?;
+        widen_rows(k_slice, k_head.get(t0.checked_mul(128)?..t1.checked_mul(128)?)?)?;
+        let k_ref: &[u32] = k_slice;
         if n_triples > 0 && tile_len > 0 && tile_len <= 64 {
-            let k_slice = tile_bits.get_mut(..tile_len.checked_mul(128)?)?;
-            f32_to_u32_bits(k_slice, k_tile)?;
-            let k_ref: &[u32] = k_slice;
             for tr in 0..n_triples {
                 let m = tr.checked_mul(3)?;
                 let q_slice = q_out_bits.get(m.checked_mul(128)?..m.checked_add(3)?.checked_mul(128)?)?;
@@ -1129,7 +1219,7 @@ fn attend_unit_128(
             let (_, tail0) = scores.split_at_mut_checked(m.checked_mul(max_len)?)?;
             let (r0, tail1) = tail0.split_at_mut_checked(max_len)?;
             let (r1, _) = tail1.split_at_mut_checked(max_len)?;
-            qk_pair_128_tile(q0, q1, k_tile, r0.get_mut(t0..t1)?, r1.get_mut(t0..t1)?, divisor)?;
+            qk_pair_128_tile(q0, q1, k_ref, r0.get_mut(t0..t1)?, r1.get_mut(t0..t1)?, divisor)?;
             m = m.checked_add(2)?;
         }
         if m < m_total {
@@ -1137,18 +1227,19 @@ fn attend_unit_128(
             let q0 = query.get(q0_off..q0_off.checked_add(128)?)?.split_first_chunk::<128>()?.0;
             let s0_base = m.checked_mul(max_len)?;
             let s0 = scores.get_mut(s0_base.checked_add(t0)?..s0_base.checked_add(t1)?)?;
-            qk_one_128_tile(q0, k_tile, s0, divisor)?;
+            qk_one_128_tile(q0, k_ref, s0, divisor)?;
         }
         t0 = t1;
     }
 
+    widen_rows(tile_bits.get_mut(..tail_words)?, k_head.get(min_len.checked_mul(128)?..max_len.checked_mul(128)?)?)?;
     for m in 0..m_total {
         let len = *q_lens.get(m)?;
         let s_base = m.checked_mul(max_len)?;
         if min_len < len {
             let q0_off = *q_offs.get(m)?;
             let q0 = query.get(q0_off..q0_off.checked_add(128)?)?.split_first_chunk::<128>()?.0;
-            let k_tail = k_head.get(min_len.checked_mul(128)?..len.checked_mul(128)?)?;
+            let k_tail = tile_bits.get(..len.checked_sub(min_len)?.checked_mul(128)?)?;
             let s_tail = scores.get_mut(s_base.checked_add(min_len)?..s_base.checked_add(len)?)?;
             qk_one_128_tile(q0, k_tail, s_tail, divisor)?;
         }
@@ -1163,11 +1254,10 @@ fn attend_unit_128(
     while t0 < min_len {
         let t1 = t0.checked_add(kv_blk)?.min(min_len);
         let tile_len = t1.checked_sub(t0)?;
-        let v_tile = v_head.get(t0.checked_mul(128)?..t1.checked_mul(128)?)?;
+        let v_slice = tile_bits.get_mut(..tile_len.checked_mul(128)?)?;
+        widen_rows(v_slice, v_head.get(t0.checked_mul(128)?..t1.checked_mul(128)?)?)?;
+        let v_ref: &[u32] = v_slice;
         if n_triples > 0 && tile_len > 0 && tile_len <= 64 {
-            let v_slice = tile_bits.get_mut(..tile_len.checked_mul(128)?)?;
-            f32_to_u32_bits(v_slice, v_tile)?;
-            let v_ref: &[u32] = v_slice;
             let s_len = tile_len.checked_mul(3)?;
             for tr in 0..n_triples {
                 let m = tr.checked_mul(3)?;
@@ -1200,7 +1290,7 @@ fn attend_unit_128(
             let (_, tail0) = out_unit.split_at_mut_checked(m.checked_mul(128)?)?;
             let (o0, tail1) = tail0.split_first_chunk_mut::<128>()?;
             let (o1, _) = tail1.split_first_chunk_mut::<128>()?;
-            pv_pair_128_tile(o0, o1, v_tile, s0, s1)?;
+            pv_pair_128_tile(o0, o1, v_ref, s0, s1)?;
             m = m.checked_add(2)?;
         }
         if m < m_total {
@@ -1208,7 +1298,7 @@ fn attend_unit_128(
             let s0 = scores.get(s0_base.checked_add(t0)?..s0_base.checked_add(t1)?)?;
             let o0_start = m.checked_mul(128)?;
             let o0 = out_unit.get_mut(o0_start..o0_start.checked_add(128)?)?.split_first_chunk_mut::<128>()?.0;
-            pv_one_128_tile(o0, v_tile, s0)?;
+            pv_one_128_tile(o0, v_ref, s0)?;
         }
         t0 = t1;
     }
@@ -1217,12 +1307,13 @@ fn attend_unit_128(
         u32_to_f32_bits(out_unit.get_mut(..len_triples)?, q_out_bits.get(..len_triples)?)?;
     }
 
+    widen_rows(tile_bits.get_mut(..tail_words)?, v_head.get(min_len.checked_mul(128)?..max_len.checked_mul(128)?)?)?;
     for m in 0..m_total {
         let len = *q_lens.get(m)?;
         if min_len < len {
             let s_base = m.checked_mul(max_len)?;
             let s_tail = scores.get(s_base.checked_add(min_len)?..s_base.checked_add(len)?)?;
-            let v_tail = v_head.get(min_len.checked_mul(128)?..len.checked_mul(128)?)?;
+            let v_tail = tile_bits.get(..len.checked_sub(min_len)?.checked_mul(128)?)?;
             let o_start = m.checked_mul(128)?;
             let o0 = out_unit.get_mut(o_start..o_start.checked_add(128)?)?.split_first_chunk_mut::<128>()?.0;
             pv_one_128_tile(o0, v_tail, s_tail)?;
@@ -1233,7 +1324,7 @@ fn attend_unit_128(
 
 fn attend_unit_generic(
     config: Config, unit: AttnUnit, query: &[f32],
-    k_head: &[f32], v_head: &[f32], out_unit: &mut [f32],
+    k_head: &[u16], v_head: &[u16], out_unit: &mut [f32],
     scores: &mut Vec<f32>, plan: &[Position],
 ) -> Option<()> {
     let size = config.head_size;
@@ -1272,7 +1363,7 @@ fn copy_unit_to_out(out: &mut [f32], unit_buf: &[f32], config: Config, unit: Att
 }
 
 fn attend_units_worker_dyn(
-    config: Config, query: &[f32], slot_keys: &[Vec<f32>], slot_values: &[Vec<f32>],
+    config: Config, query: &[f32], slot_keys: &[Vec<u16>], slot_values: &[Vec<u16>],
     out: &mut Vec<f32>, done_units: &mut Vec<usize>, scores: &mut Vec<f32>,
     offset: usize, kv_head_stride: usize, plan: &[Position],
     units: &[AttnUnit], order: &[usize], cursor: &AtomicU32,
@@ -1307,7 +1398,7 @@ fn attend_units_worker_dyn(
 }
 
 fn attend_units_direct_dyn(
-    config: Config, query: &[f32], slot_keys: &[Vec<f32>], slot_values: &[Vec<f32>],
+    config: Config, query: &[f32], slot_keys: &[Vec<u16>], slot_values: &[Vec<u16>],
     out: &mut [f32], scores: &mut Vec<f32>, offset: usize, kv_head_stride: usize,
     plan: &[Position], units: &[AttnUnit], order: &[usize], cursor: &AtomicU32,
 ) -> Option<()> {
@@ -1443,8 +1534,8 @@ fn build_attn_plan(
     Some((units, sorted))
 }
 
-pub fn attend_rows(workers: &[Worker<'_>], config: Config, query: &mut Vec<f32>, keys: &mut Vec<Vec<f32>>,
-                   values: &mut Vec<Vec<f32>>, out: &mut [f32], scores: &mut Vec<f32>, offset: usize,
+pub fn attend_rows(workers: &[Worker<'_>], config: Config, query: &mut Vec<f32>, keys: &mut Vec<Vec<u16>>,
+                   values: &mut Vec<Vec<u16>>, out: &mut [f32], scores: &mut Vec<f32>, offset: usize,
                    kv_head_stride: usize, base: &mut Vec<Position>, live: usize) -> Option<()> {
     if live == 0 || live > 512 || base.len() < live || out.len() != live.checked_mul(config.query_dim)? { return None; }
     if workers.is_empty() || (live == 1 && base.first()?.index < 32) {
@@ -1497,7 +1588,7 @@ fn activate(gate: &[f32], up: &[f32], start: usize, count: usize, result: &mut M
 pub fn activate_rows(workers: &[Worker<'_>], gate: &mut Vec<f32>, up: &mut Vec<f32>, result: &mut Matrix,
                      scratch: &mut Vec<f32>, last: &mut Matrix, positions: usize, k: bool) -> Option<()> {
     if positions <= 5 || workers.is_empty() {
-        silu_mul(gate,up);
+        silu_rows(gate,up)?;
         return if k { quantize_k(gate,result) } else { quantize(gate,result) };
     }
     let length = gate.len();
@@ -1529,39 +1620,93 @@ pub fn activate_rows(workers: &[Worker<'_>], gate: &mut Vec<f32>, up: &mut Vec<f
     Some(())
 }
 
+// The first of the numbers with the greatest magnitude, and whether all of them are finite.
+fn peak_of(block: &[f32]) -> (f32, bool) {
+    let mut largest = f32x16::splat(0.0);
+    // A finite number less itself is zero. An infinity or a NaN gives a NaN, which stays.
+    let mut odd = f32x16::splat(0.0);
+    let mut rest = block;
+    while let Some((chunk, tail)) = rest.split_first_chunk::<16>() {
+        let values = f32x16::from_array(*chunk);
+        largest = largest.simd_max(values.abs());
+        odd = odd + (values - values);
+        rest = tail;
+    }
+    if rest.is_empty() && odd.reduce_sum() == 0.0 {
+        let mut size = 0.0f32;
+        for value in largest.to_array() { if value > size { size = value; } }
+        if size == 0.0 { return (0.0, true); }
+        let mut rest = block;
+        while let Some((chunk, tail)) = rest.split_first_chunk::<16>() {
+            if let Some(index) = f32x16::from_array(*chunk).abs().simd_eq(f32x16::splat(size)).first_set() {
+                if let Some(&peak) = chunk.get(index) { return (peak, true); }
+            }
+            rest = tail;
+        }
+    }
+    let mut peak = 0.0f32;
+    let mut finite = true;
+    for &value in block {
+        if !value.is_finite() { finite = false; }
+        if value.abs() > peak.abs() { peak = value; }
+    }
+    (peak, finite)
+}
+
+// The lowest byte of each word. Halving a vector of 32 bytes, and picking from two of 16, are the
+// forms that the compiler has instructions for.
+#[inline(always)]
+fn low_bytes(words: &[f32; 16]) -> [i8; 16] {
+    let first = u32x8::from_array([
+        words[0].to_bits(), words[1].to_bits(), words[2].to_bits(), words[3].to_bits(),
+        words[4].to_bits(), words[5].to_bits(), words[6].to_bits(), words[7].to_bits(),
+    ]).cast::<u16>().to_le_bytes();
+    let second = u32x8::from_array([
+        words[8].to_bits(), words[9].to_bits(), words[10].to_bits(), words[11].to_bits(),
+        words[12].to_bits(), words[13].to_bits(), words[14].to_bits(), words[15].to_bits(),
+    ]).cast::<u16>().to_le_bytes();
+    simd_swizzle!(first, second, [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]).cast::<i8>().to_array()
+}
+
+// Write the Q8_K codes of one block, and give its scale.
+fn quantize_block(block: &[f32], mut codes: &mut [i8]) -> Option<f32> {
+    if codes.len() != block.len() { return None; }
+    let (peak, finite) = peak_of(block);
+    let multiplier = if peak == 0.0 { number(0.0) } else { number(-127.0) / number(peak) };
+    let scale = if peak == 0.0 { 0.0 } else { scalar(number(1.0) / multiplier) };
+    let factor = scalar(multiplier);
+    let mut rest = block;
+    if finite && factor.is_finite() {
+        while let Some((chunk, tail)) = rest.split_first_chunk::<16>() {
+            let (out, others) = codes.split_first_chunk_mut::<16>()?;
+            let scaled = f32x16::from_array(*chunk) * f32x16::splat(factor);
+            *out = low_bytes(&(scaled + f32x16::splat(12582912.0)).to_array());
+            rest = tail;
+            codes = others;
+        }
+    }
+    for (i, &value) in rest.iter().enumerate() {
+        let code: i8 = FloatCast::cast(scalar(number(value) * multiplier).round_ties_even());
+        *codes.get_mut(i)? = code.max(-127);
+    }
+    Some(scale)
+}
+
 // K-quant matrices consume Q8_K activations. Store the single FP32
 // superblock scale in each of the eight corresponding 32-element groups.
 pub fn quantize_k(mut input: &[f32], result: &mut Matrix) -> Option<()> {
     result.codes.clear();
     result.scales.clear();
     if input.len() % 256 != 0 { return None; }
-    result.codes.try_reserve(input.len()).ok()?;
+    result.codes.try_resize(input.len(), 0).ok()?;
     result.scales.try_reserve(input.len()/32).ok()?;
+    let mut codes = result.codes.as_mut_slice();
     while let Some((block, rest)) = input.split_first_chunk::<256>() {
-        let mut peak = 0.0f32;
-        let mut finite = true;
-        for &value in block { if !value.is_finite() { finite=false; } if value.abs() > peak.abs() { peak = value; } }
-        let multiplier = if peak == 0.0 { number(0.0) } else { number(-127.0) / number(peak) };
-        let scale = if peak == 0.0 { 0.0 } else { scalar(number(1.0) / multiplier) };
+        let (out, others) = codes.split_first_chunk_mut::<256>()?;
+        let scale = quantize_block(block, out)?;
         for _ in 0..8usize { result.scales.push(scale); }
-        let factor = scalar(multiplier);
-        if finite && factor.is_finite() {
-            let mut group = block.as_slice();
-            while let Some((x,tail)) = group.split_first_chunk::<16>() {
-                let scaled = f32x16::from_array(*x) * f32x16::splat(factor);
-                let words = (scaled + f32x16::splat(12582912.0)).to_array();
-                let mut codes = [0i8;16];
-                for i in 0..16usize { codes[i] = i8::from_le_bytes([words[i].to_bits().to_le_bytes()[0]]); }
-                result.codes.extend_from_slice(&codes);
-                group = tail;
-            }
-        } else {
-            for &value in block {
-                let code: i8 = FloatCast::cast(scalar(number(value) * multiplier).round_ties_even());
-                result.codes.push(code.max(-127));
-            }
-        }
         input = rest;
+        codes = others;
     }
     Some(())
 }

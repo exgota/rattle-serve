@@ -1,29 +1,41 @@
--- Copyright 2026 Anthropic PBC
 -- Modified for rattle-serve kernel proofs and application contracts.
 -- SPDX-License-Identifier: Apache-2.0
 
--- `products`'s code meets its contract.
+-- `products`'s code for AVX2 meets its contract.
 from RattleGenerated.Prelude use ThisTarget
 mod Products {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleAssembly.Body use
-    AreValid, Argument, Implements, by_value, passed, shared_slice, unique_slice, unsigned
+    AreValid, Argument, Implements, passed, shared_slice, unique_slice, unsigned
 from RattleAssembly.Calls use Entry, Passed, registers_at, saved
-from RattleAssembly.Proofs.Filling use
-    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Filling use get_or-tabulated, is_tabulated, length-tabulated, tabulated
 from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
-from RattleAssembly.Proofs.Masks use has_bit-with_bits
-from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
-from RattleAssembly.State use Registers, lane, r9, r10, r8, rax, rcx, rdi, rdx, rsi, size32
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, stored, within
+from RattleAssembly.State use Registers, joined, lane, r10, r8, r9, rax, rdi, rdx, rsi, size32
+use RattleAssembly.Wide as W
 use Rattle.tiles.crate.assembly as assembly
-from Rattle.tiles.specs use blocks, product
+from Rattle.tiles.crate.proofs.ByteSums use
+    AreAll, IsHeld, half_of, held-added, held-high, held-low, summed, widened
+from Rattle.tiles.crate.proofs.WholeBytes use sixteenfold, whole_row
+from Rattle.tiles.specs use product, blocks, finish, tile_0, rest_0
+from native.Bool use ltb
 from native.List use get_or, length
+from std.Bool use cond, false, true
 from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
 from std.Option use none
-from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
-pub first_word : (x : ℕ) → lane size32 0 x ≡ x % 4294967296
+first_word : (x : ℕ) → lane size32 0 x ≡ x % 4294967296
 first_word x = lane-first size32 0 x omega
+
+match_sum : {A B C : Type 0} → A ⊎ B → (A → C) → (B → C) → C
+match_sum (inl a) f _ = f a
+match_sum (inr b) _ g = g b
+
+-- The code finishes blocks of 8 rows of one position in this order.
+abbrev order : (i : ℕ) → ℕ
+order i = i / 16 * 2 + i / 16 % 1 / 1 * 2 + i % 16 / 8 * 1 + i / 16 % 1 % 1
 
 mod _ (to weights input : List ℕ) where
   abbrev pub wanted : ℕ → ℕ
@@ -36,22 +48,82 @@ mod _ (to weights input : List ℕ) where
   abbrev call : List Passed
   call = passed arguments (tabulated (length to) wanted, tt)
 
-  -- It holds at the head of the loop.
-  record Progress (entry : Entry) (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+  abbrev product_of : (base offset : ℕ) → ℕ
+  product_of base offset = ((((((((((((((((((((((((0) + W.byte_products (get_or weights (base + 0) 0) (get_or input (offset + 0) 0)) % 4294967296)) + W.byte_products (get_or weights (base + 16) 0) (get_or input (offset + 1) 0)) % 4294967296)) + W.byte_products (get_or weights (base + 32) 0) (get_or input (offset + 2) 0)) % 4294967296)) + W.byte_products (get_or weights (base + 48) 0) (get_or input (offset + 3) 0)) % 4294967296)) + W.byte_products (get_or weights (base + 64) 0) (get_or input (offset + 4) 0)) % 4294967296)) + W.byte_products (get_or weights (base + 80) 0) (get_or input (offset + 5) 0)) % 4294967296)) + W.byte_products (get_or weights (base + 96) 0) (get_or input (offset + 6) 0)) % 4294967296)) + W.byte_products (get_or weights (base + 112) 0) (get_or input (offset + 7) 0)) % 4294967296)
+
+  wanted_at : (b p h k : ℕ) → p < 1 → h < 2 → k < 8
+      → wanted (b * 16 + (p * 16 + h * 8) + k) ≡ product_of (b * 128 + (h * 8 + k)) ((b * 1 + p) * 8)
+  wanted_at b p h k is_p is_h is_in =
+      let i = b * 16 + (p * 16 + h * 8) + k in
+      let base : i / 16 * 128 + i % 16 ≡ b * 128 + (h * 8 + k) = omega in
+      let offset : i / 16 * 8 ≡ (b * 1 + p) * 8 = omega in
+      λ at. product_of (base at) (offset at)
+
+  -- What half `j` of a lane has gained after four and after eight groups of weights.
+  abbrev low_4 : (b h offset k j : ℕ) → ℕ
+  low_4 b h offset k j = let base = b * 128 + (h * 8 + k) in (((half_of (bit_and (get_or weights (base + 0) 0) 252645135) (get_or input (offset + 0) 0) j + half_of (bit_and (get_or weights (base + 16) 0) 252645135) (get_or input (offset + 1) 0) j) + half_of (bit_and (get_or weights (base + 32) 0) 252645135) (get_or input (offset + 2) 0) j) + half_of (bit_and (get_or weights (base + 48) 0) 252645135) (get_or input (offset + 3) 0) j)
+
+  abbrev high_4 : (b h offset k j : ℕ) → ℕ
+  high_4 b h offset k j = let base = b * 128 + (h * 8 + k) in (((half_of (bit_and ((get_or weights (base + 0) 0) / 16) 252645135) (get_or input (offset + 0) 0) j + half_of (bit_and ((get_or weights (base + 16) 0) / 16) 252645135) (get_or input (offset + 1) 0) j) + half_of (bit_and ((get_or weights (base + 32) 0) / 16) 252645135) (get_or input (offset + 2) 0) j) + half_of (bit_and ((get_or weights (base + 48) 0) / 16) 252645135) (get_or input (offset + 3) 0) j)
+
+  abbrev low_8 : (b h offset k j : ℕ) → ℕ
+  low_8 b h offset k j = let base = b * 128 + (h * 8 + k) in (((((((half_of (bit_and (get_or weights (base + 0) 0) 252645135) (get_or input (offset + 0) 0) j + half_of (bit_and (get_or weights (base + 16) 0) 252645135) (get_or input (offset + 1) 0) j) + half_of (bit_and (get_or weights (base + 32) 0) 252645135) (get_or input (offset + 2) 0) j) + half_of (bit_and (get_or weights (base + 48) 0) 252645135) (get_or input (offset + 3) 0) j) + half_of (bit_and (get_or weights (base + 64) 0) 252645135) (get_or input (offset + 4) 0) j) + half_of (bit_and (get_or weights (base + 80) 0) 252645135) (get_or input (offset + 5) 0) j) + half_of (bit_and (get_or weights (base + 96) 0) 252645135) (get_or input (offset + 6) 0) j) + half_of (bit_and (get_or weights (base + 112) 0) 252645135) (get_or input (offset + 7) 0) j)
+
+  abbrev high_8 : (b h offset k j : ℕ) → ℕ
+  high_8 b h offset k j = let base = b * 128 + (h * 8 + k) in (((((((half_of (bit_and ((get_or weights (base + 0) 0) / 16) 252645135) (get_or input (offset + 0) 0) j + half_of (bit_and ((get_or weights (base + 16) 0) / 16) 252645135) (get_or input (offset + 1) 0) j) + half_of (bit_and ((get_or weights (base + 32) 0) / 16) 252645135) (get_or input (offset + 2) 0) j) + half_of (bit_and ((get_or weights (base + 48) 0) / 16) 252645135) (get_or input (offset + 3) 0) j) + half_of (bit_and ((get_or weights (base + 64) 0) / 16) 252645135) (get_or input (offset + 4) 0) j) + half_of (bit_and ((get_or weights (base + 80) 0) / 16) 252645135) (get_or input (offset + 5) 0) j) + half_of (bit_and ((get_or weights (base + 96) 0) / 16) 252645135) (get_or input (offset + 6) 0) j) + half_of (bit_and ((get_or weights (base + 112) 0) / 16) 252645135) (get_or input (offset + 7) 0) j)
+
+  row_done : (b p h k by_low by_high ones : ℕ) → p < 1 → h < 2 → k < 8 → AreAll 65537 ones
+      → IsHeld 30720 by_low (low_8 b h ((b * 1 + p) * 8)) → IsHeld 30720 by_high (high_8 b h ((b * 1 + p) * 8))
+      → lane size32 k (summed (widened by_low ones) (sixteenfold (widened by_high ones)))
+        ≡ wanted (b * 16 + (p * 16 + h * 8) + k)
+  row_done b p h k by_low by_high ones is_p is_h is_in are_ones held_low held_high =
+      whole_row by_low by_high ones (get_or weights ((b * 128 + (h * 8 + k)) + 0) 0) (get_or weights ((b * 128 + (h * 8 + k)) + 16) 0) (get_or weights ((b * 128 + (h * 8 + k)) + 32) 0) (get_or weights ((b * 128 + (h * 8 + k)) + 48) 0) (get_or weights ((b * 128 + (h * 8 + k)) + 64) 0) (get_or weights ((b * 128 + (h * 8 + k)) + 80) 0) (get_or weights ((b * 128 + (h * 8 + k)) + 96) 0) (get_or weights ((b * 128 + (h * 8 + k)) + 112) 0) (get_or input (((b * 1 + p) * 8) + 0) 0) (get_or input (((b * 1 + p) * 8) + 1) 0) (get_or input (((b * 1 + p) * 8) + 2) 0) (get_or input (((b * 1 + p) * 8) + 3) 0) (get_or input (((b * 1 + p) * 8) + 4) 0) (get_or input (((b * 1 + p) * 8) + 5) 0) (get_or input (((b * 1 + p) * 8) + 6) 0) (get_or input (((b * 1 + p) * 8) + 7) 0)
+        (low_8 b h ((b * 1 + p) * 8)) (high_8 b h ((b * 1 + p) * 8)) k held_low held_high are_ones is_in (λ _. refl) (λ _. refl)
+      ∙ sym (wanted_at b p h k is_p is_h is_in)
+
+  none_finished : (i : ℕ) → get_or to i 0 ≡ cond (ltb (order i) 0) (wanted i) (get_or to i 0)
+  none_finished i = grind_qf
+
+  record IsFinished (count : ℕ) (elements : ℕ → ℕ) : Type 0 where
+    at : (i : ℕ) → i < length to → elements i ≡ cond (ltb (order i) count) (wanted i) (get_or to i 0)
+
+  put : (count after b p h : ℕ) (elements : ℕ → ℕ) (value : ℕ)
+      → p < 1 → h < 2 → b * 16 + 16 ≤ length to
+      → b * 2 + p / 1 * 2 + h * 1 + p % 1 ≡ count → after ≡ suc count
+      → IsFinished count elements
+      → ((k : ℕ) → k < 8 → lane size32 k value ≡ wanted (b * 16 + (p * 16 + h * 8) + k))
+      → IsFinished after (stored size32 (b * 16 + (p * 16 + h * 8)) 8 value elements)
+  unfolding stored
+  put count after b p h elements value is_p is_h fits is_count is_after finished lanes = record { at = λ i is_in.
+      let first = b * 16 + (p * 16 + h * 8) in
+      let inside_or_not : ((first ≤ i) × (i < first + 8)) ⊎ ((order i ≡ count) → ⊥) = grind_qf in
+      match_sum inside_or_not
+        (λ inside.
+          let place : first + (i - first) ≡ i = omega inside in
+          let same : order i ≡ count = omega (inside, is_count) in
+          grind_qf (lanes (i - first) (omega inside), inside, place, same, is_after))
+        (λ other. grind_qf (finished.at i is_in, other, is_after)); }
+
+  advanced : (b : ℕ) (elements : ℕ → ℕ) → IsFinished (b * 2 + 2) elements → IsFinished ((b + 1) * 2 + 0) elements
+  advanced b elements finished =
+      let same : (b + 1) * 2 + 0 ≡ b * 2 + 2 = omega in rw same finished
+
+  record Progress (entry : Entry) (b n : ℕ) (s : Registers) (c : Contents) : Type 0 where
     kept : saved s ≡ saved (registers_at entry)
     registers :
         (s.general rdi ≡ entry.general rdi)
         × (s.general rdx ≡ entry.general rdx)
         × (s.general r8 ≡ entry.general r8)
         × (s.general rsi ≡ length to)
-        × (s.general rax ≡ i)
-        × (s.general r9 ≡ i / 2)
-        × (s.general r10 ≡ i * 8)
-        × i ≤ length to
-        × (i % 16 ≡ 0)
-    has_input : (j : ℕ) → c 2 j ≡ get_or input j 0
+        × (s.general rax ≡ b * 16)
+        × (s.general r9 ≡ b * 8)
+        × (s.general r10 ≡ b * 128)
+        × b * 16 ≤ length to
+    masks : AreAll 252645135 (s.vector 14)
+    ones : AreAll 65537 (s.vector 15)
     has_source : (j : ℕ) → c 1 j ≡ get_or weights j 0
-    filled : IsFilled i (λ j. get_or to j 0) wanted (c 0)
+    has_input : (j : ℕ) → c 2 j ≡ get_or input j 0
+    finished : IsFinished (b * 2 + n) (c 0)
 
   mod _ (valid : AreValid arguments) (entry : Entry)
       (bounds : ((8 * length to ≡ length weights) × (length to ≡ 2 * length input) × (length to % 16 ≡ 0))
@@ -61,56 +133,154 @@ mod _ (to weights input : List ℕ) where
     abbrev this : Job
     this = job (assembly.products-body {𝓁}).code call none entry
 
-    by_blocks : (left i : ℕ) (s : Registers) (c : Contents)
-        → length to < i + left
-        → Progress entry i s c
+    weight_lane : (c : Contents) → ((j : ℕ) → c 1 j ≡ get_or weights j 0)
+        → (index i k : ℕ) → k < 8 → index + k ≡ i → i < length weights
+        → lane size32 k (joined size32 8 λ k. c 1 (index + k)) ≡ get_or weights i 0
+    weight_lane c has_source index i k is_in same fits =
+        rw (lane-joined size32 k 8 _ is_in, has_source (index + k), same) (grind_qf only (valid.1.0.1 i fits))
+
+    input_lane : (c : Contents) → ((j : ℕ) → c 2 j ≡ get_or input j 0)
+        → (index i : ℕ) → index ≡ i → i < length input
+        → AreAll (get_or input i 0) (joined size32 8 λ _. lane size32 0 (c 2 index))
+    input_lane c has_input index i same fits k is_in =
+        rw (lane-joined size32 k 8 _ is_in, has_input index, same, first_word (get_or input i 0))
+          (grind_qf only (valid.1.1.0.1 i fits))
+
+    by_rest_0 : (b : ℕ) (s : Registers) (c : Contents)
+        → (b * 16 + 16 ≤ length to) → Progress entry b 0 s c
+        → IsHeld 15360 (s.vector 0) (low_4 b 0 ((b * 1 + 0) * 8)) × IsHeld 15360 (s.vector 1) (low_4 b 1 ((b * 1 + 0) * 8)) × IsHeld 15360 (s.vector 5) (high_4 b 0 ((b * 1 + 0) * 8)) × IsHeld 15360 (s.vector 6) (high_4 b 1 ((b * 1 + 0) * 8))
+        → ((s' : Registers) (c' : Contents) → Progress entry (b + 1) 0 s' c' → From this blocks s' c')
+        → From this rest_0 s c
+    by_rest_0 b s c fits now held onward =
+        let registers = now.registers in
+        run (within 1 (b * 128 + 64) omega (within 2 (b * 8 + 4) omega (within 1 (b * 128 + 72) omega (within 2 (b * 8 + 4) omega (within 1 (b * 128 + 80) omega (within 2 (b * 8 + 5) omega (within 1 (b * 128 + 88) omega (within 2 (b * 8 + 5) omega (within 1 (b * 128 + 96) omega (within 2 (b * 8 + 6) omega (within 1 (b * 128 + 104) omega (within 2 (b * 8 + 6) omega (within 1 (b * 128 + 112) omega (within 2 (b * 8 + 7) omega (within 1 (b * 128 + 120) omega (within 2 (b * 8 + 7) omega (within 0 (b * 16 + 0) omega (within 0 (b * 16 + 8) omega (
+            onward _ _ (record {
+                kept = now.kept;
+                registers = omega;
+                masks = now.masks;
+                ones = now.ones;
+                has_source = now.has_source;
+                has_input = now.has_input;
+                finished = advanced b _ (put (b * 2 + 1) (b * 2 + 2) b 0 1 _ _ omega omega fits omega omega (put (b * 2 + 0) (b * 2 + 1) b 0 0 _ _ omega omega fits omega omega now.finished
+                    (λ k is_in. row_done b 0 0 k _ _ _ omega omega is_in now.ones
+                      (held-added (held-added (held-added (held-added held.0 (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 64) (b * 128 + (0 * 8 + k) + 64) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 4) ((b * 1 + 0) * 8 + 4) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 80) (b * 128 + (0 * 8 + k) + 80) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 5) ((b * 1 + 0) * 8 + 5) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 96) (b * 128 + (0 * 8 + k) + 96) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 6) ((b * 1 + 0) * 8 + 6) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 112) (b * 128 + (0 * 8 + k) + 112) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 7) ((b * 1 + 0) * 8 + 7) omega omega)) omega)
+                      (held-added (held-added (held-added (held-added held.2 (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 64) (b * 128 + (0 * 8 + k) + 64) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 4) ((b * 1 + 0) * 8 + 4) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 80) (b * 128 + (0 * 8 + k) + 80) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 5) ((b * 1 + 0) * 8 + 5) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 96) (b * 128 + (0 * 8 + k) + 96) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 6) ((b * 1 + 0) * 8 + 6) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 112) (b * 128 + (0 * 8 + k) + 112) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 7) ((b * 1 + 0) * 8 + 7) omega omega)) omega)))
+                    (λ k is_in. row_done b 0 1 k _ _ _ omega omega is_in now.ones
+                      (held-added (held-added (held-added (held-added held.1 (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 72) (b * 128 + (1 * 8 + k) + 64) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 4) ((b * 1 + 0) * 8 + 4) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 88) (b * 128 + (1 * 8 + k) + 80) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 5) ((b * 1 + 0) * 8 + 5) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 104) (b * 128 + (1 * 8 + k) + 96) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 6) ((b * 1 + 0) * 8 + 6) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 120) (b * 128 + (1 * 8 + k) + 112) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 7) ((b * 1 + 0) * 8 + 7) omega omega)) omega)
+                      (held-added (held-added (held-added (held-added held.3 (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 72) (b * 128 + (1 * 8 + k) + 64) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 4) ((b * 1 + 0) * 8 + 4) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 88) (b * 128 + (1 * 8 + k) + 80) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 5) ((b * 1 + 0) * 8 + 5) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 104) (b * 128 + (1 * 8 + k) + 96) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 6) ((b * 1 + 0) * 8 + 6) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 120) (b * 128 + (1 * 8 + k) + 112) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 7) ((b * 1 + 0) * 8 + 7) omega omega)) omega)));
+              }))))))))))))))))))))
+
+    by_tile_0 : (b : ℕ) (s : Registers) (c : Contents)
+        → (b * 16 + 16 ≤ length to) → Progress entry b 0 s c
+        → ((s' : Registers) (c' : Contents) → Progress entry (b + 1) 0 s' c' → From this blocks s' c')
+        → From this tile_0 s c
+    by_tile_0 b s c fits now onward =
+        let registers = now.registers in
+        run (within 1 (b * 128 + 0) omega (within 2 (b * 8 + 0) omega (within 1 (b * 128 + 8) omega (within 2 (b * 8 + 0) omega (within 1 (b * 128 + 16) omega (within 2 (b * 8 + 1) omega (within 1 (b * 128 + 24) omega (within 2 (b * 8 + 1) omega (within 1 (b * 128 + 32) omega (within 2 (b * 8 + 2) omega (within 1 (b * 128 + 40) omega (within 2 (b * 8 + 2) omega (within 1 (b * 128 + 48) omega (within 2 (b * 8 + 3) omega (within 1 (b * 128 + 56) omega (within 2 (b * 8 + 3) omega (
+            by_rest_0 b _ _ fits (record {
+                kept = now.kept;
+                registers = omega;
+                masks = now.masks;
+                ones = now.ones;
+                has_source = now.has_source;
+                has_input = now.has_input;
+                finished = now.finished;
+              })
+              ((held-added (held-added (held-added (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 0) (b * 128 + (0 * 8 + k) + 0) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 0) ((b * 1 + 0) * 8 + 0) omega omega)) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 16) (b * 128 + (0 * 8 + k) + 16) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 1) ((b * 1 + 0) * 8 + 1) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 32) (b * 128 + (0 * 8 + k) + 32) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 2) ((b * 1 + 0) * 8 + 2) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 48) (b * 128 + (0 * 8 + k) + 48) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 3) ((b * 1 + 0) * 8 + 3) omega omega)) omega), (held-added (held-added (held-added (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 8) (b * 128 + (1 * 8 + k) + 0) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 0) ((b * 1 + 0) * 8 + 0) omega omega)) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 24) (b * 128 + (1 * 8 + k) + 16) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 1) ((b * 1 + 0) * 8 + 1) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 40) (b * 128 + (1 * 8 + k) + 32) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 2) ((b * 1 + 0) * 8 + 2) omega omega)) omega) (held-low _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 56) (b * 128 + (1 * 8 + k) + 48) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 3) ((b * 1 + 0) * 8 + 3) omega omega)) omega), (held-added (held-added (held-added (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 0) (b * 128 + (0 * 8 + k) + 0) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 0) ((b * 1 + 0) * 8 + 0) omega omega)) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 16) (b * 128 + (0 * 8 + k) + 16) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 1) ((b * 1 + 0) * 8 + 1) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 32) (b * 128 + (0 * 8 + k) + 32) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 2) ((b * 1 + 0) * 8 + 2) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 48) (b * 128 + (0 * 8 + k) + 48) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 3) ((b * 1 + 0) * 8 + 3) omega omega)) omega), (held-added (held-added (held-added (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 8) (b * 128 + (1 * 8 + k) + 0) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 0) ((b * 1 + 0) * 8 + 0) omega omega)) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 24) (b * 128 + (1 * 8 + k) + 16) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 1) ((b * 1 + 0) * 8 + 1) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 40) (b * 128 + (1 * 8 + k) + 32) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 2) ((b * 1 + 0) * 8 + 2) omega omega)) omega) (held-high _ _ _ _ _ now.masks
+                      (λ k is_in. weight_lane c now.has_source (b * 128 + 56) (b * 128 + (1 * 8 + k) + 48) k is_in omega omega)
+                      (input_lane c now.has_input (b * 8 + 3) ((b * 1 + 0) * 8 + 3) omega omega)) omega))
+              onward)))))))))))))))))
+
+    by_blocks : (left b : ℕ) (s : Registers) (c : Contents)
+        → length to < b + left
+        → Progress entry b 0 s c
         → From this blocks s c
-    by_blocks zero i s c is_enough now = absurd (omega now.registers)
-    by_blocks (suc left) i s c is_enough now =
+    by_blocks zero b s c is_enough now = absurd (omega now.registers)
+    by_blocks (suc left) b s c is_enough now =
         let registers = now.registers in
         run
-          (λ is_done. run (now.kept, tt,
-              (λ j is_in. now.filled.below j grind_qf ∙ sym (get_or-tabulated _ wanted j is_in),
-              tt)),
+          (λ is_done.
+              let last : length to ≡ b * 16 = grind_qf in
+              run (now.kept, tt,
+                (λ j is_in.
+                    let before : order j < b * 2 + 0 = omega in
+                    let done : ltb (order j) (b * 2 + 0) ≡ true = grind_qf only before in
+                    now.finished.at j is_in ∙ rw done refl ∙ sym (get_or-tabulated _ wanted j is_in),
+                tt)),
             λ has_more.
-              let fits : i + 16 ≤ length to = grind_qf in
-              within 1 (8 * i + 0) omega (within 2 (i / 2 + 0) omega (
-              within 1 (8 * i + 16) omega (within 2 (i / 2 + 1) omega (
-              within 1 (8 * i + 32) omega (within 2 (i / 2 + 2) omega (
-              within 1 (8 * i + 48) omega (within 2 (i / 2 + 3) omega (
-              within 1 (8 * i + 64) omega (within 2 (i / 2 + 4) omega (
-              within 1 (8 * i + 80) omega (within 2 (i / 2 + 5) omega (
-              within 1 (8 * i + 96) omega (within 2 (i / 2 + 6) omega (
-              within 1 (8 * i + 112) omega (within 2 (i / 2 + 7) omega (
-                    within 0 i omega (
-                      by_blocks left (i + 16) _ _ omega (record {
-                        kept = now.kept;
-                        registers = omega;
-                        has_input = now.has_input;
-                        has_source = now.has_source;
-                        filled = fills now.filled λ k is_in.
-                            let base : (i + k) / 16 * 128 + (i + k) % 16 ≡ 8 * i + k = omega in
-                            let offset : (i + k) / 16 * 8 ≡ i / 2 = omega in
-                            let w0 : get_or weights (8 * i + 0 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 128 + (i + k) % 16 + 0) 0 = grind_qf only (base, valid.1.0.1 (8 * i + 0 + k) omega) in
-                            let x0 : (get_or input (i / 2 + 0) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 0) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 0) omega) in
-                            let w1 : get_or weights (8 * i + 16 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 128 + (i + k) % 16 + 16) 0 = grind_qf only (base, valid.1.0.1 (8 * i + 16 + k) omega) in
-                            let x1 : (get_or input (i / 2 + 1) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 1) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 1) omega) in
-                            let w2 : get_or weights (8 * i + 32 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 128 + (i + k) % 16 + 32) 0 = grind_qf only (base, valid.1.0.1 (8 * i + 32 + k) omega) in
-                            let x2 : (get_or input (i / 2 + 2) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 2) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 2) omega) in
-                            let w3 : get_or weights (8 * i + 48 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 128 + (i + k) % 16 + 48) 0 = grind_qf only (base, valid.1.0.1 (8 * i + 48 + k) omega) in
-                            let x3 : (get_or input (i / 2 + 3) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 3) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 3) omega) in
-                            let w4 : get_or weights (8 * i + 64 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 128 + (i + k) % 16 + 64) 0 = grind_qf only (base, valid.1.0.1 (8 * i + 64 + k) omega) in
-                            let x4 : (get_or input (i / 2 + 4) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 4) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 4) omega) in
-                            let w5 : get_or weights (8 * i + 80 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 128 + (i + k) % 16 + 80) 0 = grind_qf only (base, valid.1.0.1 (8 * i + 80 + k) omega) in
-                            let x5 : (get_or input (i / 2 + 5) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 5) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 5) omega) in
-                            let w6 : get_or weights (8 * i + 96 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 128 + (i + k) % 16 + 96) 0 = grind_qf only (base, valid.1.0.1 (8 * i + 96 + k) omega) in
-                            let x6 : (get_or input (i / 2 + 6) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 6) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 6) omega) in
-                            let w7 : get_or weights (8 * i + 112 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 128 + (i + k) % 16 + 112) 0 = grind_qf only (base, valid.1.0.1 (8 * i + 112 + k) omega) in
-                            let x7 : (get_or input (i / 2 + 7) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 7) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 7) omega) in
-                            simp (lane-joined, now.has_source, now.has_input)
-                              (simp first_word
-                              (simp (w0, x0, w1, x1, w2, x2, w3, x3, w4, x4, w5, x5, w6, x6, w7, x7) refl));
-                      })))))))))))))))))))
+              let fits : b * 16 + 16 ≤ length to = grind_qf in
+              by_tile_0 b _ _ fits (record {
+                kept = now.kept;
+                registers = omega;
+                masks = now.masks;
+                ones = now.ones;
+                has_source = now.has_source;
+                has_input = now.has_input;
+                finished = now.finished;
+              })
+                (λ s1 c1 next. by_blocks left (b + 1) s1 c1 omega next))
 
   pub implements :
       AreValid arguments
@@ -122,7 +292,7 @@ mod _ (to weights input : List ℕ) where
     left = (tabulated (length to) wanted, tt);
     is_valid =
         (tt, ((length-tabulated _ _,
-          λ i is_in. grind_qf (get_or-tabulated _ wanted i is_in, valid.0.1 i is_in)), tt));
+          λ i is_in. rw (get_or-tabulated _ wanted i is_in) omega), tt));
     is_allowed = get_or-tabulated _ wanted;
     is_only = λ _ others fit each.
         let same = is_tabulated _ wanted others.0 fit.1.0.0 each in (refl, λ i. (same i, tt));
@@ -132,8 +302,10 @@ mod _ (to weights input : List ℕ) where
           (record {
             kept = refl;
             registers = omega;
-            has_input = λ _. refl;
+            masks = λ k is_in. simp (lane-joined, first_word) refl;
+            ones = λ k is_in. simp (lane-joined, first_word) refl;
             has_source = λ _. refl;
-            filled = unfilled;
+            has_input = λ _. refl;
+            finished = record { at = λ i is_in. none_finished i; };
           });
   }

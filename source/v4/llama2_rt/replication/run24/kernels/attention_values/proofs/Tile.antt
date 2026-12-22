@@ -1,0 +1,363 @@
+-- attention_values: written by the kernel generator, one lemma for each label of the schedule.
+from RattleGenerated.Prelude use ThisTarget
+mod Tile {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, passed, shared_slice, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, lane, r10, r11, r8, r9, rdi, rdx, size32
+use Rattle.attention_values.crate.assembly as assembly
+from Rattle.attention_values.specs use fma32, mixed, result_at, test, row, finish
+from native.Bits use bit_xor_self
+from native.List use get_or, length
+from native.Nat use mod-lt
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+first_word : (x : ℕ) → lane size32 0 x ≡ x % 4294967296
+first_word x = lane-first size32 0 x omega
+
+value-lt : (x : ℕ) → x % 4294967296 < 4294967296
+value-lt x = mod-lt x omega
+
+abbrev Lanes : ℕ → (ℕ → ℕ) → Type 0
+Lanes vector values = (k : ℕ) → k < 16 → lane size32 k vector ≡ values k
+
+mod _ (to weights values : List ℕ) where
+  abbrev pub wanted : ℕ → ℕ
+  wanted = result_at to weights values
+
+  abbrev pub arguments : List Argument
+  arguments = [ unique_slice (unsigned size32) to, shared_slice (unsigned size32) weights,
+      shared_slice (unsigned size32) values ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated (length to) wanted, tt)
+
+  wanted_at : (q part k i : ℕ) → i ≡ q * 128 + (part * 16 + k) → part < 8 → k < 16
+      → wanted i ≡ mixed to weights values q (part * 16 + k) (length values / 128)
+  wanted_at q part k i is_at part_fits lane_fits =
+      let at_dimension : i % 128 ≡ part * 16 + k = omega in
+      let at_query : i / 128 ≡ q = omega in
+      rw (at_dimension, at_query) refl
+
+  record Held (entry : Entry) (t : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general r8 ≡ entry.general r8)
+        × (s.general r9 ≡ length values)
+        × (s.general r10 ≡ t * 16)
+        × (s.general r11 ≡ t * 128)
+        × (t ≤ (length values / 128))
+    has_weights : (j : ℕ) → c 1 j ≡ get_or weights j 0
+    has_values : (j : ℕ) → c 2 j ≡ get_or values j 0
+
+  mod _ (valid : AreValid arguments) (entry : Entry)
+      (bounds : ((length to ≡ 256) × (8 * (length weights + 14) ≡ length values) × (length values % 128 ≡ 0))
+        × entry.general rdi + 4 * length to < 2 ^ 64
+        × entry.general rdx + 4 * length weights < 2 ^ 64
+        × entry.general r8 + 4 * length values < 2 ^ 64) where
+    abbrev this : Job
+    this = job (assembly.mix-body {𝓁}).code call none entry
+
+    weight_word : (j : ℕ) → j < length weights → get_or weights j 0 % 4294967296 % 4294967296 ≡ get_or weights j 0
+    weight_word j is_in = grind_qf only (valid.1.0.1 j omega)
+
+    value_word : (i j : ℕ) → i ≡ j → j < length values → get_or values i 0 % 4294967296 ≡ get_or values j 0
+    value_word i j same is_in = rw same (grind_qf only (valid.1.1.0.1 j omega))
+
+    by_finish : (s : Registers) (c : Contents)
+        → Held entry (length values / 128) s c
+        → Lanes (s.vector 0) (λ k. mixed to weights values 0 (0 + k) (length values / 128))
+        → Lanes (s.vector 1) (λ k. mixed to weights values 0 (16 + k) (length values / 128))
+        → Lanes (s.vector 2) (λ k. mixed to weights values 0 (32 + k) (length values / 128))
+        → Lanes (s.vector 3) (λ k. mixed to weights values 0 (48 + k) (length values / 128))
+        → Lanes (s.vector 4) (λ k. mixed to weights values 0 (64 + k) (length values / 128))
+        → Lanes (s.vector 5) (λ k. mixed to weights values 0 (80 + k) (length values / 128))
+        → Lanes (s.vector 6) (λ k. mixed to weights values 0 (96 + k) (length values / 128))
+        → Lanes (s.vector 7) (λ k. mixed to weights values 0 (112 + k) (length values / 128))
+        → Lanes (s.vector 8) (λ k. mixed to weights values 1 (0 + k) (length values / 128))
+        → Lanes (s.vector 9) (λ k. mixed to weights values 1 (16 + k) (length values / 128))
+        → Lanes (s.vector 10) (λ k. mixed to weights values 1 (32 + k) (length values / 128))
+        → Lanes (s.vector 11) (λ k. mixed to weights values 1 (48 + k) (length values / 128))
+        → Lanes (s.vector 12) (λ k. mixed to weights values 1 (64 + k) (length values / 128))
+        → Lanes (s.vector 13) (λ k. mixed to weights values 1 (80 + k) (length values / 128))
+        → Lanes (s.vector 14) (λ k. mixed to weights values 1 (96 + k) (length values / 128))
+        → Lanes (s.vector 15) (λ k. mixed to weights values 1 (112 + k) (length values / 128))
+        → From this finish s c
+    by_finish s c now a0_0 a0_1 a0_2 a0_3 a0_4 a0_5 a0_6 a0_7 a1_0 a1_1 a1_2 a1_3 a1_4 a1_5 a1_6 a1_7 =
+        let registers = now.registers in
+        run (
+          within 0 0 omega (
+          within 0 16 omega (
+          within 0 32 omega (
+          within 0 48 omega (
+          within 0 64 omega (
+          within 0 80 omega (
+          within 0 96 omega (
+          within 0 112 omega (
+          within 0 128 omega (
+          within 0 144 omega (
+          within 0 160 omega (
+          within 0 176 omega (
+          within 0 192 omega (
+          within 0 208 omega (
+          within 0 224 omega (
+          within 0 240 omega (
+            (now.kept, tt,
+              ((λ j is_in. (fills {index = 240} {before = c 0} {after = wanted} (fills {index = 224} {before = c 0} {after = wanted} (fills {index = 208} {before = c 0} {after = wanted} (fills {index = 192} {before = c 0} {after = wanted} (fills {index = 176} {before = c 0} {after = wanted} (fills {index = 160} {before = c 0} {after = wanted} (fills {index = 144} {before = c 0} {after = wanted} (fills {index = 128} {before = c 0} {after = wanted} (fills {index = 112} {before = c 0} {after = wanted} (fills {index = 96} {before = c 0} {after = wanted} (fills {index = 80} {before = c 0} {after = wanted} (fills {index = 64} {before = c 0} {after = wanted} (fills {index = 48} {before = c 0} {after = wanted} (fills {index = 32} {before = c 0} {after = wanted} (fills {index = 16} {before = c 0} {after = wanted} (fills {index = 0} {before = c 0} {after = wanted} unfilled
+              (λ k is_in. a0_0 k is_in ∙ sym (wanted_at 0 0 k (0 + k) omega omega is_in)))
+              (λ k is_in. a0_1 k is_in ∙ sym (wanted_at 0 1 k (16 + k) omega omega is_in)))
+              (λ k is_in. a0_2 k is_in ∙ sym (wanted_at 0 2 k (32 + k) omega omega is_in)))
+              (λ k is_in. a0_3 k is_in ∙ sym (wanted_at 0 3 k (48 + k) omega omega is_in)))
+              (λ k is_in. a0_4 k is_in ∙ sym (wanted_at 0 4 k (64 + k) omega omega is_in)))
+              (λ k is_in. a0_5 k is_in ∙ sym (wanted_at 0 5 k (80 + k) omega omega is_in)))
+              (λ k is_in. a0_6 k is_in ∙ sym (wanted_at 0 6 k (96 + k) omega omega is_in)))
+              (λ k is_in. a0_7 k is_in ∙ sym (wanted_at 0 7 k (112 + k) omega omega is_in)))
+              (λ k is_in. a1_0 k is_in ∙ sym (wanted_at 1 0 k (128 + k) omega omega is_in)))
+              (λ k is_in. a1_1 k is_in ∙ sym (wanted_at 1 1 k (144 + k) omega omega is_in)))
+              (λ k is_in. a1_2 k is_in ∙ sym (wanted_at 1 2 k (160 + k) omega omega is_in)))
+              (λ k is_in. a1_3 k is_in ∙ sym (wanted_at 1 3 k (176 + k) omega omega is_in)))
+              (λ k is_in. a1_4 k is_in ∙ sym (wanted_at 1 4 k (192 + k) omega omega is_in)))
+              (λ k is_in. a1_5 k is_in ∙ sym (wanted_at 1 5 k (208 + k) omega omega is_in)))
+              (λ k is_in. a1_6 k is_in ∙ sym (wanted_at 1 6 k (224 + k) omega omega is_in)))
+              (λ k is_in. a1_7 k is_in ∙ sym (wanted_at 1 7 k (240 + k) omega omega is_in))).below j omega ∙ sym (get_or-tabulated _ wanted j is_in)), tt)))))))))))))))))))
+
+    by_row : (t : ℕ) (s : Registers) (c : Contents)
+        → t < (length values / 128)
+        → Held entry t s c
+        → Lanes (s.vector 0) (λ k. mixed to weights values 0 (0 + k) t)
+        → Lanes (s.vector 1) (λ k. mixed to weights values 0 (16 + k) t)
+        → Lanes (s.vector 2) (λ k. mixed to weights values 0 (32 + k) t)
+        → Lanes (s.vector 3) (λ k. mixed to weights values 0 (48 + k) t)
+        → Lanes (s.vector 4) (λ k. mixed to weights values 0 (64 + k) t)
+        → Lanes (s.vector 5) (λ k. mixed to weights values 0 (80 + k) t)
+        → Lanes (s.vector 6) (λ k. mixed to weights values 0 (96 + k) t)
+        → Lanes (s.vector 7) (λ k. mixed to weights values 0 (112 + k) t)
+        → Lanes (s.vector 8) (λ k. mixed to weights values 1 (0 + k) t)
+        → Lanes (s.vector 9) (λ k. mixed to weights values 1 (16 + k) t)
+        → Lanes (s.vector 10) (λ k. mixed to weights values 1 (32 + k) t)
+        → Lanes (s.vector 11) (λ k. mixed to weights values 1 (48 + k) t)
+        → Lanes (s.vector 12) (λ k. mixed to weights values 1 (64 + k) t)
+        → Lanes (s.vector 13) (λ k. mixed to weights values 1 (80 + k) t)
+        → Lanes (s.vector 14) (λ k. mixed to weights values 1 (96 + k) t)
+        → Lanes (s.vector 15) (λ k. mixed to weights values 1 (112 + k) t)
+        → ((s' : Registers)
+            → Held entry (suc t) s' c
+            → Lanes (s'.vector 0) (λ k. mixed to weights values 0 (0 + k) (suc t))
+            → Lanes (s'.vector 1) (λ k. mixed to weights values 0 (16 + k) (suc t))
+            → Lanes (s'.vector 2) (λ k. mixed to weights values 0 (32 + k) (suc t))
+            → Lanes (s'.vector 3) (λ k. mixed to weights values 0 (48 + k) (suc t))
+            → Lanes (s'.vector 4) (λ k. mixed to weights values 0 (64 + k) (suc t))
+            → Lanes (s'.vector 5) (λ k. mixed to weights values 0 (80 + k) (suc t))
+            → Lanes (s'.vector 6) (λ k. mixed to weights values 0 (96 + k) (suc t))
+            → Lanes (s'.vector 7) (λ k. mixed to weights values 0 (112 + k) (suc t))
+            → Lanes (s'.vector 8) (λ k. mixed to weights values 1 (0 + k) (suc t))
+            → Lanes (s'.vector 9) (λ k. mixed to weights values 1 (16 + k) (suc t))
+            → Lanes (s'.vector 10) (λ k. mixed to weights values 1 (32 + k) (suc t))
+            → Lanes (s'.vector 11) (λ k. mixed to weights values 1 (48 + k) (suc t))
+            → Lanes (s'.vector 12) (λ k. mixed to weights values 1 (64 + k) (suc t))
+            → Lanes (s'.vector 13) (λ k. mixed to weights values 1 (80 + k) (suc t))
+            → Lanes (s'.vector 14) (λ k. mixed to weights values 1 (96 + k) (suc t))
+            → Lanes (s'.vector 15) (λ k. mixed to weights values 1 (112 + k) (suc t))
+            → From this test s' c)
+        → From this row s c
+    unfolding mixed fma32
+    by_row t s c is_more now a0_0 a0_1 a0_2 a0_3 a0_4 a0_5 a0_6 a0_7 a1_0 a1_1 a1_2 a1_3 a1_4 a1_5 a1_6 a1_7 again =
+        let registers = now.registers in
+        run (
+          within 1 (t * 16 + 0) omega (
+          within 1 (t * 16 + 1) omega (
+          within 2 (t * 128 + 0) omega (
+          within 2 (t * 128 + 16) omega (
+          within 2 (t * 128 + 32) omega (
+          within 2 (t * 128 + 48) omega (
+          within 2 (t * 128 + 64) omega (
+          within 2 (t * 128 + 80) omega (
+          within 2 (t * 128 + 96) omega (
+          within 2 (t * 128 + 112) omega (
+              again _
+                (record { kept = now.kept; registers = omega; has_weights = now.has_weights; has_values = now.has_values; })
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 0) omega in
+                  let value = value_word (t * 128 + 0 + k) (t * 128 + (0 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a0_0 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 0) omega in
+                  let value = value_word (t * 128 + 16 + k) (t * 128 + (16 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a0_1 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 0) omega in
+                  let value = value_word (t * 128 + 32 + k) (t * 128 + (32 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a0_2 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 0) omega in
+                  let value = value_word (t * 128 + 48 + k) (t * 128 + (48 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a0_3 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 0) omega in
+                  let value = value_word (t * 128 + 64 + k) (t * 128 + (64 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a0_4 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 0) omega in
+                  let value = value_word (t * 128 + 80 + k) (t * 128 + (80 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a0_5 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 0) omega in
+                  let value = value_word (t * 128 + 96 + k) (t * 128 + (96 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a0_6 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 0) omega in
+                  let value = value_word (t * 128 + 112 + k) (t * 128 + (112 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a0_7 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 1) omega in
+                  let value = value_word (t * 128 + 0 + k) (t * 128 + (0 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a1_0 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 1) omega in
+                  let value = value_word (t * 128 + 16 + k) (t * 128 + (16 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a1_1 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 1) omega in
+                  let value = value_word (t * 128 + 32 + k) (t * 128 + (32 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a1_2 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 1) omega in
+                  let value = value_word (t * 128 + 48 + k) (t * 128 + (48 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a1_3 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 1) omega in
+                  let value = value_word (t * 128 + 64 + k) (t * 128 + (64 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a1_4 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 1) omega in
+                  let value = value_word (t * 128 + 80 + k) (t * 128 + (80 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a1_5 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 1) omega in
+                  let value = value_word (t * 128 + 96 + k) (t * 128 + (96 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a1_6 k is_in, weight, value) refl)))
+                (λ k is_in.
+                  let weight = weight_word (t * 16 + 1) omega in
+                  let value = value_word (t * 128 + 112 + k) (t * 128 + (112 + k)) omega omega in
+                  simp (lane-joined, now.has_weights, now.has_values)
+                    (simp first_word (simp (a1_7 k is_in, weight, value) refl))))))))))))))
+
+    by_test : (left t : ℕ) (s : Registers) (c : Contents)
+        → (length values / 128) < t + left
+        → Held entry t s c
+        → Lanes (s.vector 0) (λ k. mixed to weights values 0 (0 + k) t)
+        → Lanes (s.vector 1) (λ k. mixed to weights values 0 (16 + k) t)
+        → Lanes (s.vector 2) (λ k. mixed to weights values 0 (32 + k) t)
+        → Lanes (s.vector 3) (λ k. mixed to weights values 0 (48 + k) t)
+        → Lanes (s.vector 4) (λ k. mixed to weights values 0 (64 + k) t)
+        → Lanes (s.vector 5) (λ k. mixed to weights values 0 (80 + k) t)
+        → Lanes (s.vector 6) (λ k. mixed to weights values 0 (96 + k) t)
+        → Lanes (s.vector 7) (λ k. mixed to weights values 0 (112 + k) t)
+        → Lanes (s.vector 8) (λ k. mixed to weights values 1 (0 + k) t)
+        → Lanes (s.vector 9) (λ k. mixed to weights values 1 (16 + k) t)
+        → Lanes (s.vector 10) (λ k. mixed to weights values 1 (32 + k) t)
+        → Lanes (s.vector 11) (λ k. mixed to weights values 1 (48 + k) t)
+        → Lanes (s.vector 12) (λ k. mixed to weights values 1 (64 + k) t)
+        → Lanes (s.vector 13) (λ k. mixed to weights values 1 (80 + k) t)
+        → Lanes (s.vector 14) (λ k. mixed to weights values 1 (96 + k) t)
+        → Lanes (s.vector 15) (λ k. mixed to weights values 1 (112 + k) t)
+        → From this test s c
+    by_test zero t s c is_enough now a0_0 a0_1 a0_2 a0_3 a0_4 a0_5 a0_6 a0_7 a1_0 a1_1 a1_2 a1_3 a1_4 a1_5 a1_6 a1_7 = absurd (omega now.registers)
+    by_test (suc left) t s c is_enough now a0_0 a0_1 a0_2 a0_3 a0_4 a0_5 a0_6 a0_7 a1_0 a1_1 a1_2 a1_3 a1_4 a1_5 a1_6 a1_7 =
+        let registers = now.registers in
+        run
+          (λ is_done.
+              let last : t ≡ (length values / 128) = grind_qf in
+              by_finish _ c (record { kept = now.kept; registers = omega; has_weights = now.has_weights; has_values = now.has_values; })
+              (λ k is_in. a0_0 k is_in ∙ ap (λ n. mixed to weights values 0 (0 + k) n) last)
+              (λ k is_in. a0_1 k is_in ∙ ap (λ n. mixed to weights values 0 (16 + k) n) last)
+              (λ k is_in. a0_2 k is_in ∙ ap (λ n. mixed to weights values 0 (32 + k) n) last)
+              (λ k is_in. a0_3 k is_in ∙ ap (λ n. mixed to weights values 0 (48 + k) n) last)
+              (λ k is_in. a0_4 k is_in ∙ ap (λ n. mixed to weights values 0 (64 + k) n) last)
+              (λ k is_in. a0_5 k is_in ∙ ap (λ n. mixed to weights values 0 (80 + k) n) last)
+              (λ k is_in. a0_6 k is_in ∙ ap (λ n. mixed to weights values 0 (96 + k) n) last)
+              (λ k is_in. a0_7 k is_in ∙ ap (λ n. mixed to weights values 0 (112 + k) n) last)
+              (λ k is_in. a1_0 k is_in ∙ ap (λ n. mixed to weights values 1 (0 + k) n) last)
+              (λ k is_in. a1_1 k is_in ∙ ap (λ n. mixed to weights values 1 (16 + k) n) last)
+              (λ k is_in. a1_2 k is_in ∙ ap (λ n. mixed to weights values 1 (32 + k) n) last)
+              (λ k is_in. a1_3 k is_in ∙ ap (λ n. mixed to weights values 1 (48 + k) n) last)
+              (λ k is_in. a1_4 k is_in ∙ ap (λ n. mixed to weights values 1 (64 + k) n) last)
+              (λ k is_in. a1_5 k is_in ∙ ap (λ n. mixed to weights values 1 (80 + k) n) last)
+              (λ k is_in. a1_6 k is_in ∙ ap (λ n. mixed to weights values 1 (96 + k) n) last)
+              (λ k is_in. a1_7 k is_in ∙ ap (λ n. mixed to weights values 1 (112 + k) n) last),
+            λ is_more.
+              let more : t < (length values / 128) = grind_qf in
+              by_row t _ c more (record { kept = now.kept; registers = omega; has_weights = now.has_weights; has_values = now.has_values; })
+              a0_0 a0_1 a0_2 a0_3 a0_4 a0_5 a0_6 a0_7 a1_0 a1_1 a1_2 a1_3 a1_4 a1_5 a1_6 a1_7
+              (λ s' next a0_0 a0_1 a0_2 a0_3 a0_4 a0_5 a0_6 a0_7 a1_0 a1_1 a1_2 a1_3 a1_4 a1_5 a1_6 a1_7. by_test left (suc t) s' c omega next a0_0 a0_1 a0_2 a0_3 a0_4 a0_5 a0_6 a0_7 a1_0 a1_1 a1_2 a1_3 a1_4 a1_5 a1_6 a1_7))
+
+  mixed-lt : AreValid arguments → length to ≡ 256 → (q d t : ℕ) → q * 128 + d < 256 → mixed to weights values q d t < 4294967296
+  unfolding mixed fma32
+  mixed-lt valid same q d zero is_in = valid.0.1 (q * 128 + d) omega
+  mixed-lt valid same q d (suc t) is_in = value-lt _
+
+  wanted-lt : AreValid arguments → (length to ≡ 256) × (8 * (length weights + 14) ≡ length values) × (length values % 128 ≡ 0) → (i : ℕ) → i < length to → wanted i < 4294967296
+  wanted-lt valid same i is_in = mixed-lt valid same.0 _ _ _ omega
+
+  pub implements :
+      AreValid arguments
+      → (length to ≡ 256) × (8 * (length weights + 14) ≡ length values) × (length values % 128 ≡ 0)
+      → Implements (assembly.mix-body {𝓁}) arguments none
+          λ _ left. (i : ℕ) → i < length to → get_or left.0 i 0 ≡ wanted i
+  unfolding mixed
+  implements valid same_length = record {
+    result = tt;
+    left = (tabulated (length to) wanted, tt);
+    is_valid =
+        (tt, ((length-tabulated _ _,
+          λ i is_in. rw (get_or-tabulated _ wanted i is_in) (wanted-lt valid same_length i is_in)), tt));
+    is_allowed = get_or-tabulated _ wanted;
+    is_only = λ _ others fit each.
+        let same = is_tabulated _ wanted others.0 fit.1.0.0 each in (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        let loaded : (i j : ℕ) → i ≡ j → j < 256 → get_or to i 0 % 4294967296 ≡ get_or to j 0 =
+          λ i j same is_in. rw same (grind_qf only (valid.0.1 j omega)) in
+        within 0 0 omega ( within 0 16 omega ( within 0 32 omega ( within 0 48 omega ( within 0 64 omega ( within 0 80 omega ( within 0 96 omega ( within 0 112 omega ( within 0 128 omega ( within 0 144 omega ( within 0 160 omega ( within 0 176 omega ( within 0 192 omega ( within 0 208 omega ( within 0 224 omega ( within 0 240 omega ( by_test valid entry omega (suc (length values / 128)) 0 _ _ omega
+            (record { kept = refl; registers = omega; has_weights = λ _. refl; has_values = λ _. refl; })
+            (λ k is_in. simp lane-joined (loaded (0 + k) (0 + (0 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (16 + k) (0 + (16 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (32 + k) (0 + (32 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (48 + k) (0 + (48 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (64 + k) (0 + (64 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (80 + k) (0 + (80 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (96 + k) (0 + (96 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (112 + k) (0 + (112 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (128 + k) (128 + (0 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (144 + k) (128 + (16 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (160 + k) (128 + (32 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (176 + k) (128 + (48 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (192 + k) (128 + (64 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (208 + k) (128 + (80 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (224 + k) (128 + (96 + k)) omega omega))
+            (λ k is_in. simp lane-joined (loaded (240 + k) (128 + (112 + k)) omega omega))))))))))))))))));
+  }

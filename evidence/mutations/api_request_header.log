@@ -1,0 +1,54 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 9] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[7 / 9] [Prepa] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol
+[7 / 9] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol; 1s processwrapper-sandbox
+ERROR: /home/boxes/v07_unified/_mut_stage/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol/BUILD.bazel:2:15: Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name protocol --output bazel-out/k8-fastbuild/bin/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol/protocol.theorem --threads 12 ... (remaining 116 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `http-arrival` has goals that its tactic doesn't prove
+  --> llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol/src/http.rt:16:1
+   |
+16 | pub fn arrival(s:&TcpStream)->Arrival {
+   | ^
+    given loop-i : http-arrival-loop-i → Type κ
+      -- http-arrival-loop-i is { this-call : ThisCall; args : { s : RefValue net-tcp-TcpStream-Value; }; s : RefValue net-tcp-TcpStream-Value; data : List ℕ; count : ℕ; seen : slice-RefSlice-Value ℕ; ends : ℕ; i : ℕ; i-initial : ℕ; i-end : ℕ; target : Target; }
+      -- each loop's invariant is ⊤ until Invariants.antt gives these
+      this-call : ThisCall
+      args : { s : RefValue net-tcp-TcpStream-Value; }
+      target : Target
+      target-width : address_space target ≡ 2 ^ usize_bits
+      wide_words : { pointer_size : target.pointer_size ≡ bits64; address_space : address_space target ≡ 2 ^ 64; }
+      borrow-peek : { new : List ℕ; }
+      peek : { result : result-Result-Value ℕ io-error-Error-Value; range-variants : { Ok : (this-field-0 : ℕ) → (peek.result ≡ result-Result-make-Ok ℕ io-error-Error-Value this-field-0) → this-field-0 < (address_space target); }; }
+      ranges-returned-data : { data-length : length borrow-peek.new ≡ 20480; data-items : EachItem ℕ (λ item. item < (2 ^ 8)) borrow-peek.new; }
+      in-Ok : { field-0 : ℕ; is : peek.result ≡ result-Result-make-Ok ℕ io-error-Error-Value in-Ok.field-0; }
+      ranges-count : { count : in-Ok.field-0 < (address_space target); }
+      if-count-eq0 : { is : ¬ (in-Ok.field-0 ≡ 0); }
+      saturating_add : { result : ℕ; ensures : ⟦value : $at usize_bits λ bits. result ≡ min (self + other) (2 ^ bits - 1); bounds : self ≤ result × other ≤ result × result ≤ self + other⟧ where self = in-Ok.field-0, other = 1, result = saturating_add.result; range : saturating_add.result < (address_space target); }
+    goal index-seen-requires, line 23 : ⟦fits self slice⟧ where self = { end = saturating_add.result; }, slice = { now = borrow-peek.new; }
+    give those in proofs/Invariants.antt, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod invariants ⦃this_target : ThisTarget⦄ where
+      from Rattle.protocol.crate.given use http-arrival-given
+      abbrev pub http-arrival {𝓁} : http-arrival-given {𝓁, _}
+      http-arrival = record { loop-i = ..; }
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.protocol.crate.needs use http-arrival-index-seen-requires-goal
+      pub http-arrival-index-seen-requires {𝓁} : http-arrival-index-seen-requires-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      http-arrival-index-seen-requires known = grind_qf
+
+found 1 error
+Target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 7.961s, Critical Path: 7.80s
+INFO: 8 processes: 2 internal, 6 processwrapper-sandbox.
+ERROR: Build did NOT complete successfully

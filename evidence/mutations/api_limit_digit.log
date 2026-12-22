@@ -1,0 +1,40 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar (3 packages loaded, 2 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar (94 packages loaded, 5885 targets configured).
+INFO: Found 1 target...
+[0 / 65] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[84 / 86] [Prepa] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar
+[84 / 86] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar; 1s processwrapper-sandbox
+ERROR: /home/boxes/v07_unified/_mut_stage/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar/BUILD.bazel:2:15: Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name json_grammar --output ... (remaining 123 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `compare` has goals that its tactic doesn't prove
+  --> llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar/src/lib.rt:79:1
+   |
+79 | fn compare(so_far:u8,digits:&[u8],position:usize,byte:u8)->u8 {
+   | ^
+      this-call : ThisCall
+      args : { so_far : ℕ; digits : slice-RefSlice-Value ℕ; position : ℕ; byte : ℕ; }
+      target : Target
+      target-width : address_space target ≡ 2 ^ usize_bits
+      wide_words : { pointer_size : target.pointer_size ≡ bits64; address_space : address_space target ≡ 2 ^ 64; }
+      ranges : { so_far : args.so_far < (2 ^ 8); digits-length : (2 * (length args.digits.now)) < (address_space target); digits-items : EachItem ℕ (λ item. item < (2 ^ 8)) args.digits.now; position : args.position < (address_space target); byte : args.byte < (2 ^ 8); }
+      if-so_far-ne1 : { is : args.so_far ≡ 1; }
+    goal in_bounds-digits, line 81 : args.position < (length args.digits.now)
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.json_grammar.crate.needs use compare-in_bounds-digits-goal
+      pub compare-in_bounds-digits {𝓁} : compare-in_bounds-digits-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      compare-in_bounds-digits known = grind_qf
+
+found 1 error
+Target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 7.095s, Critical Path: 5.13s
+INFO: 12 processes: 72 action cache hit, 2 internal, 10 processwrapper-sandbox.
+ERROR: Build did NOT complete successfully

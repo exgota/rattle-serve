@@ -1,0 +1,98 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+mod Digits
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.pack_q4.crate.needs as needs
+from Rattle.pack_q4.crate.proofs.Digits use high_nibbles, low_nibbles
+from Rattle.pack_q4.specs use byte_of, byte_shifted, code, file_code, file_rate, low_bits, low_shifted, nibble_line, packed_word, rate_line
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use ltb
+from native.List use get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length-set
+from std.Bool use false, true
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub file_word-returns {𝓁} : needs.file_word-returns-goal {𝓁}
+file_word-returns known = grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+
+pub nibble_line-returns {𝓁} : needs.nibble_line-returns-goal {𝓁}
+unfolding nibble_line
+nibble_line-returns known = grind
+
+pub rate_line-returns {𝓁} : needs.rate_line-returns-goal {𝓁}
+unfolding rate_line
+rate_line-returns known = grind
+
+pub file_rate-returns-then-g-lt4 {𝓁} : needs.file_rate-returns-then-g-lt4-goal {𝓁}
+file_rate-returns-then-g-lt4 known = grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+
+pub file_rate-returns {𝓁} : needs.file_rate-returns-goal {𝓁}
+file_rate-returns known = grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+
+pub pack-loop-line-preserved {𝓁} : needs.pack-loop-line-preserved-goal {𝓁}
+pack-loop-line-preserved known =
+    let (same_end, long, done, others) = known.loop-line.invariant in
+    (same_end,
+      length-set _ _ _ ∙ long,
+      λ i is_done is_lane. grind (get_or-set-ne, get_or-set_same),
+      λ i inside is_other. grind get_or-set-ne)
+
+-- A code comes out of the word that it was packed into.
+code_held : (block : List ℕ) (g quad word : ℕ) → quad < 8
+    → word ≡ file_code block g (quad % 4) + file_code block g (quad % 4 + 4) * 16
+    → low_bits word quad ≡ file_code block g quad
+code_held block g quad word small is =
+    let shifted = low_shifted block g in
+    elim (ltb quad 4) as (λ b. ltb quad 4 ≡ b → low_bits word quad ≡ file_code block g quad) [
+      | true ↦ λ first.
+          let same : quad % 4 ≡ quad = grind_qf only (small, first) in
+          grind_qf only (first, is, same, low_nibbles (shifted (quad % 4)) (shifted (quad % 4 + 4)))
+      | false ↦ λ last.
+          let same : quad % 4 + 4 ≡ quad = grind_qf only (small, last) in
+          grind_qf only (last, is, same, high_nibbles (shifted (quad % 4)) (shifted (quad % 4 + 4)))
+    ]
+    refl
+
+pub pack-returns-clause-codes {𝓁} : needs.pack-returns-clause-codes-goal {𝓁}
+unfolding nibble_line
+pack-returns-clause-codes known g quad g_small quad_small =
+    let block = known.args.block.now in
+    let lane = known.args.lane in
+    let (_, _, done, _) = known.loop-line.invariant in
+    let at = g * 64 + quad % 4 * 16 + lane in
+    let line : at / 16 ≡ g * 4 + quad % 4 = omega known.requires in
+    let word : get_or known.args.record.new at 0 ≡ file_code block g (quad % 4) + file_code block g (quad % 4 + 4) * 16 =
+      grind (done at (omega (known.requires, known.loop-line-test, g_small)) (omega known.requires), line, known.end-record) in
+    code_held block g quad _ quad_small word
+
+-- And so does a small integer.
+byte_held : (r : ℕ → ℕ) → ((i : ℕ) → r i < 256) → (g : ℕ)
+    → byte_of (r 0 + r 1 * 256 + r 2 * 65536 + r 3 * 16777216) g ≡ r (g % 4)
+byte_held r bound g =
+    let word = r 0 + r 1 * 256 + r 2 * 65536 + r 3 * 16777216 in
+    let low : byte_of word g ≡ byte_shifted word g % 256 % 4294967296 =
+      ap (λ (n : ℕ). n % 4294967296) (bit_and-two-pow-sub-one 8 (byte_shifted word g)) in
+    grind (low, bound 0, bound 1, bound 2, bound 3)
+
+rate_bound : (block : List ℕ) (g kind : ℕ) → file_rate block g kind < 256
+rate_bound block g kind = grind
+
+pub pack-returns-clause-rates {𝓁} : needs.pack-returns-clause-rates-goal {𝓁}
+unfolding rate_line
+pack-returns-clause-rates known g kind g_small kind_small =
+    let block = known.args.block.now in
+    let lane = known.args.lane in
+    let (_, _, done, _) = known.loop-line.invariant in
+    let at = 512 + kind * 32 + g / 4 * 16 + lane in
+    let line : at / 16 ≡ 32 + kind * 2 + g / 4 = omega known.requires in
+    let r = λ (i : ℕ). file_rate block (g / 4 * 4 + i) kind in
+    let word : get_or known.args.record.new at 0 ≡ r 0 + r 1 * 256 + r 2 * 65536 + r 3 * 16777216 =
+      grind
+        (done at (omega (known.requires, known.loop-line-test, g_small, kind_small)) (omega known.requires), line,
+          known.end-record) in
+    let same : g / 4 * 4 + g % 4 ≡ g = omega in
+    ap (λ (n : ℕ). byte_of n g) word
+    ∙ byte_held r (λ i. rate_bound block (g / 4 * 4 + i) kind) g
+    ∙ ap (λ (n : ℕ). file_rate block n kind) same

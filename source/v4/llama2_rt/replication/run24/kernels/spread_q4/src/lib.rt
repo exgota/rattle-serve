@@ -1,0 +1,463 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+// Written by the kernel generator from the schedule `spread_q4`. Edit the schedule, not this file.
+use std::num::{MaybeNan, casts::FloatCast};
+
+ghost { from Rattle.spread_q4.specs use group_0, group_1, group_2, group_3, group_4, group_5, group_6, group_7, finish };
+ghost { from RattleAssembly.Mnemonics use at, eax, imm, label, mov, prefetcht0, rdi, rdx, ret, vcvtdq2ps, vmovdqu32, vmulps, vpandd, vpbroadcastd, vpsrld, vzeroupper, zmm27, zmm28, zmm29, zmm31, zmm8, machine_code };
+
+// Spreads one resident record of 16 rows by 256 weights: 16 words in every 64 of `to` are
+// [group][8 codes, multiplier, bias][lane], and the others keep their values.
+#[total]
+pub asm fn spread(to: &mut [u32], packed: &[u32])
+    requires { (length to.old ≡ 5072) × (length packed.now ≡ 608) }
+    ensures { specs.IsSpread to.old packed.now to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            mov eax (imm 252645135),
+            vpbroadcastd zmm31 eax,
+            mov eax (imm 255),
+            vpbroadcastd zmm27 eax,
+            vmovdqu32 zmm29 (at rdx 2304),
+            vmovdqu32 zmm28 (at rdx 2368),
+            label group_0,
+            prefetcht0 (at rdx 2432),
+            prefetcht0 (at rdx 2944),
+            prefetcht0 (at rdx 3456),
+            prefetcht0 (at rdx 3968),
+            prefetcht0 (at rdx 4480),
+            vmovdqu32 zmm8 (at rdx 0),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 0) zmm8,
+            vmovdqu32 zmm8 (at rdx 64),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 256) zmm8,
+            vmovdqu32 zmm8 (at rdx 128),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 512) zmm8,
+            vmovdqu32 zmm8 (at rdx 192),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 768) zmm8,
+            vmovdqu32 zmm8 (at rdx 0),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 1024) zmm8,
+            vmovdqu32 zmm8 (at rdx 64),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 1280) zmm8,
+            vmovdqu32 zmm8 (at rdx 128),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 1536) zmm8,
+            vmovdqu32 zmm8 (at rdx 192),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 1792) zmm8,
+            vmovdqu32 zmm8 (at rdx 2048),
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm29 zmm8,
+            vmovdqu32 (at rdi 2048) zmm8,
+            vmovdqu32 zmm8 (at rdx 2176),
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm28 zmm8,
+            vmovdqu32 (at rdi 2304) zmm8,
+            label group_1,
+            prefetcht0 (at rdx 2496),
+            prefetcht0 (at rdx 3008),
+            prefetcht0 (at rdx 3520),
+            prefetcht0 (at rdx 4032),
+            prefetcht0 (at rdx 4544),
+            vmovdqu32 zmm8 (at rdx 256),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 2560) zmm8,
+            vmovdqu32 zmm8 (at rdx 320),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 2816) zmm8,
+            vmovdqu32 zmm8 (at rdx 384),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 3072) zmm8,
+            vmovdqu32 zmm8 (at rdx 448),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 3328) zmm8,
+            vmovdqu32 zmm8 (at rdx 256),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 3584) zmm8,
+            vmovdqu32 zmm8 (at rdx 320),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 3840) zmm8,
+            vmovdqu32 zmm8 (at rdx 384),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 4096) zmm8,
+            vmovdqu32 zmm8 (at rdx 448),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 4352) zmm8,
+            vmovdqu32 zmm8 (at rdx 2048),
+            vpsrld zmm8 zmm8 8,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm29 zmm8,
+            vmovdqu32 (at rdi 4608) zmm8,
+            vmovdqu32 zmm8 (at rdx 2176),
+            vpsrld zmm8 zmm8 8,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm28 zmm8,
+            vmovdqu32 (at rdi 4864) zmm8,
+            label group_2,
+            prefetcht0 (at rdx 2560),
+            prefetcht0 (at rdx 3072),
+            prefetcht0 (at rdx 3584),
+            prefetcht0 (at rdx 4096),
+            prefetcht0 (at rdx 4608),
+            vmovdqu32 zmm8 (at rdx 512),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 5120) zmm8,
+            vmovdqu32 zmm8 (at rdx 576),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 5376) zmm8,
+            vmovdqu32 zmm8 (at rdx 640),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 5632) zmm8,
+            vmovdqu32 zmm8 (at rdx 704),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 5888) zmm8,
+            vmovdqu32 zmm8 (at rdx 512),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 6144) zmm8,
+            vmovdqu32 zmm8 (at rdx 576),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 6400) zmm8,
+            vmovdqu32 zmm8 (at rdx 640),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 6656) zmm8,
+            vmovdqu32 zmm8 (at rdx 704),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 6912) zmm8,
+            vmovdqu32 zmm8 (at rdx 2048),
+            vpsrld zmm8 zmm8 16,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm29 zmm8,
+            vmovdqu32 (at rdi 7168) zmm8,
+            vmovdqu32 zmm8 (at rdx 2176),
+            vpsrld zmm8 zmm8 16,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm28 zmm8,
+            vmovdqu32 (at rdi 7424) zmm8,
+            label group_3,
+            prefetcht0 (at rdx 2624),
+            prefetcht0 (at rdx 3136),
+            prefetcht0 (at rdx 3648),
+            prefetcht0 (at rdx 4160),
+            prefetcht0 (at rdx 4672),
+            vmovdqu32 zmm8 (at rdx 768),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 7680) zmm8,
+            vmovdqu32 zmm8 (at rdx 832),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 7936) zmm8,
+            vmovdqu32 zmm8 (at rdx 896),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 8192) zmm8,
+            vmovdqu32 zmm8 (at rdx 960),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 8448) zmm8,
+            vmovdqu32 zmm8 (at rdx 768),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 8704) zmm8,
+            vmovdqu32 zmm8 (at rdx 832),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 8960) zmm8,
+            vmovdqu32 zmm8 (at rdx 896),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 9216) zmm8,
+            vmovdqu32 zmm8 (at rdx 960),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 9472) zmm8,
+            vmovdqu32 zmm8 (at rdx 2048),
+            vpsrld zmm8 zmm8 24,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm29 zmm8,
+            vmovdqu32 (at rdi 9728) zmm8,
+            vmovdqu32 zmm8 (at rdx 2176),
+            vpsrld zmm8 zmm8 24,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm28 zmm8,
+            vmovdqu32 (at rdi 9984) zmm8,
+            label group_4,
+            prefetcht0 (at rdx 2688),
+            prefetcht0 (at rdx 3200),
+            prefetcht0 (at rdx 3712),
+            prefetcht0 (at rdx 4224),
+            prefetcht0 (at rdx 4736),
+            vmovdqu32 zmm8 (at rdx 1024),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 10240) zmm8,
+            vmovdqu32 zmm8 (at rdx 1088),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 10496) zmm8,
+            vmovdqu32 zmm8 (at rdx 1152),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 10752) zmm8,
+            vmovdqu32 zmm8 (at rdx 1216),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 11008) zmm8,
+            vmovdqu32 zmm8 (at rdx 1024),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 11264) zmm8,
+            vmovdqu32 zmm8 (at rdx 1088),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 11520) zmm8,
+            vmovdqu32 zmm8 (at rdx 1152),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 11776) zmm8,
+            vmovdqu32 zmm8 (at rdx 1216),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 12032) zmm8,
+            vmovdqu32 zmm8 (at rdx 2112),
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm29 zmm8,
+            vmovdqu32 (at rdi 12288) zmm8,
+            vmovdqu32 zmm8 (at rdx 2240),
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm28 zmm8,
+            vmovdqu32 (at rdi 12544) zmm8,
+            label group_5,
+            prefetcht0 (at rdx 2752),
+            prefetcht0 (at rdx 3264),
+            prefetcht0 (at rdx 3776),
+            prefetcht0 (at rdx 4288),
+            prefetcht0 (at rdx 4800),
+            vmovdqu32 zmm8 (at rdx 1280),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 12800) zmm8,
+            vmovdqu32 zmm8 (at rdx 1344),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 13056) zmm8,
+            vmovdqu32 zmm8 (at rdx 1408),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 13312) zmm8,
+            vmovdqu32 zmm8 (at rdx 1472),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 13568) zmm8,
+            vmovdqu32 zmm8 (at rdx 1280),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 13824) zmm8,
+            vmovdqu32 zmm8 (at rdx 1344),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 14080) zmm8,
+            vmovdqu32 zmm8 (at rdx 1408),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 14336) zmm8,
+            vmovdqu32 zmm8 (at rdx 1472),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 14592) zmm8,
+            vmovdqu32 zmm8 (at rdx 2112),
+            vpsrld zmm8 zmm8 8,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm29 zmm8,
+            vmovdqu32 (at rdi 14848) zmm8,
+            vmovdqu32 zmm8 (at rdx 2240),
+            vpsrld zmm8 zmm8 8,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm28 zmm8,
+            vmovdqu32 (at rdi 15104) zmm8,
+            label group_6,
+            prefetcht0 (at rdx 2816),
+            prefetcht0 (at rdx 3328),
+            prefetcht0 (at rdx 3840),
+            prefetcht0 (at rdx 4352),
+            vmovdqu32 zmm8 (at rdx 1536),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 15360) zmm8,
+            vmovdqu32 zmm8 (at rdx 1600),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 15616) zmm8,
+            vmovdqu32 zmm8 (at rdx 1664),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 15872) zmm8,
+            vmovdqu32 zmm8 (at rdx 1728),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 16128) zmm8,
+            vmovdqu32 zmm8 (at rdx 1536),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 16384) zmm8,
+            vmovdqu32 zmm8 (at rdx 1600),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 16640) zmm8,
+            vmovdqu32 zmm8 (at rdx 1664),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 16896) zmm8,
+            vmovdqu32 zmm8 (at rdx 1728),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 17152) zmm8,
+            vmovdqu32 zmm8 (at rdx 2112),
+            vpsrld zmm8 zmm8 16,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm29 zmm8,
+            vmovdqu32 (at rdi 17408) zmm8,
+            vmovdqu32 zmm8 (at rdx 2240),
+            vpsrld zmm8 zmm8 16,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm28 zmm8,
+            vmovdqu32 (at rdi 17664) zmm8,
+            label group_7,
+            prefetcht0 (at rdx 2880),
+            prefetcht0 (at rdx 3392),
+            prefetcht0 (at rdx 3904),
+            prefetcht0 (at rdx 4416),
+            vmovdqu32 zmm8 (at rdx 1792),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 17920) zmm8,
+            vmovdqu32 zmm8 (at rdx 1856),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 18176) zmm8,
+            vmovdqu32 zmm8 (at rdx 1920),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 18432) zmm8,
+            vmovdqu32 zmm8 (at rdx 1984),
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 18688) zmm8,
+            vmovdqu32 zmm8 (at rdx 1792),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 18944) zmm8,
+            vmovdqu32 zmm8 (at rdx 1856),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 19200) zmm8,
+            vmovdqu32 zmm8 (at rdx 1920),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 19456) zmm8,
+            vmovdqu32 zmm8 (at rdx 1984),
+            vpsrld zmm8 zmm8 4,
+            vpandd zmm8 zmm8 zmm31,
+            vmovdqu32 (at rdi 19712) zmm8,
+            vmovdqu32 zmm8 (at rdx 2112),
+            vpsrld zmm8 zmm8 24,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm29 zmm8,
+            vmovdqu32 (at rdi 19968) zmm8,
+            vmovdqu32 zmm8 (at rdx 2240),
+            vpsrld zmm8 zmm8 24,
+            vpandd zmm8 zmm8 zmm27,
+            vcvtdq2ps zmm8 zmm8,
+            vmulps zmm8 zmm28 zmm8,
+            vmovdqu32 (at rdi 20224) zmm8,
+            label finish,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let mut index = 0usize;
+    while index < 5072 {
+        to[index] = spread_word(packed, index, to[index]);
+        index += 1;
+    }
+}
+
+#[total]
+fn spread_word(packed: &[u32], i: usize, old: u32) -> u32
+    requires { (length packed.now ≡ 608) × (i < 5072) }
+    ensures { result ≡ specs.spread_word packed.now i old }
+{
+    let lane = i % 64;
+    if lane >= 16 { return old; }
+    let g = i / 640;
+    let row = i / 64 % 10;
+    if row < 8 { code(packed, g, row, lane) } else { rate(packed, g, row - 8, lane) }
+}
+
+#[total]
+fn code(packed: &[u32], g: usize, quad: usize, lane: usize) -> u32
+    requires { (length packed.now ≡ 608) × (g < 8) × (quad < 8) × (lane < 16) }
+    ensures { result ≡ specs.code packed.now g quad lane }
+{
+    let word = packed[g * 64 + quad % 4 * 16 + lane];
+    let low = (if quad < 4 { word } else { word / 16 }) & 252645135;
+    low
+}
+
+#[total]
+fn rate(packed: &[u32], g: usize, kind: usize, lane: usize) -> u32
+    requires { (length packed.now ≡ 608) × (g < 8) × (kind < 2) × (lane < 16) }
+    ensures { result ≡ specs.rate packed.now g kind lane }
+{
+    let word = packed[512 + kind * 32 + g / 4 * 16 + lane];
+    let part = g % 4;
+    let shifted = if part == 0 { word } else if part == 1 { word / 256 } else if part == 2 { word / 65536 } else { word / 16777216 };
+    let byte = shifted & 255;
+    x86_mul32(packed[576 + kind * 16 + lane], x86_cvt32(byte))
+}
+
+#[total]
+fn quiet_nan(a: u32) -> u32
+    requires { specs.is_nan_f32 a ≡ true }
+    ensures { result ≡ specs.quiet_bits a }
+{
+    (a / 0x0080_0000) * 0x0080_0000 + 0x0040_0000 + (a % 0x0040_0000)
+}
+
+#[total]
+fn x86_cvt32(a: u32) -> u32
+    ensures { result ≡ specs.cvt32 a }
+{
+    let signed: i32 = if a >= 2147483648 { -((4294967295 - a) as i32) - 1 } else { a as i32 };
+    let f: MaybeNan<f32> = FloatCast::cast(signed);
+    f.to_bits()
+}
+
+#[total]
+fn x86_mul32(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.mul32 a b }
+{
+    let r: MaybeNan<f32> = MaybeNan::<f32>::from(f32::from_bits(a)) * MaybeNan::<f32>::from(f32::from_bits(b));
+    let bits = r.to_bits();
+    if f32::from_bits(bits).is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else { 0xffc0_0000 }
+    } else {
+        bits
+    }
+}

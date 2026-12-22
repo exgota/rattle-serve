@@ -34,3 +34,7 @@ abbrev pub blocks : ℕ
 blocks = 0
 abbrev pub finish : ℕ
 finish = 1
+abbrev pub tile_0 : ℕ
+tile_0 = 2
+abbrev pub rest_0 : ℕ
+rest_0 = 3

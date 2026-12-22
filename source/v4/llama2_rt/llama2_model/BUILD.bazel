@@ -3,5 +3,5 @@ load("//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "llama2_model",
     visibility = ["//llama2_rt:__subpackages__"],
-    deps = ["//library/std", "//llama2_rt/replication/run29_v05/v4/llama2_rt/llama2_config", "//llama2_rt/replication/run29_v05/v4/llama2_rt/llama2_kernels"],
+    deps = ["//library/std", "//llama2_rt/replication/run30_v07/v4/llama2_rt/llama2_config", "//llama2_rt/replication/run30_v07/v4/llama2_rt/llama2_kernels"],
 )

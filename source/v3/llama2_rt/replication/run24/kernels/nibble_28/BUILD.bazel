@@ -3,6 +3,6 @@ rattle_library(
     name = "nibble_28",
     tags = ["manual"],
     processor = "x86-64-v3",
-    visibility = ["//llama2_rt/replication/run29_v05/v3/llama2_rt/replication/run24:__subpackages__"],
+    visibility = ["//llama2_rt/replication/run30_v07/v3/llama2_rt/replication/run24:__subpackages__"],
     deps = ["//library/std"],
 )

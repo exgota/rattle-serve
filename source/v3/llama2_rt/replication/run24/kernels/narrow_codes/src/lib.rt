@@ -1,0 +1,65 @@
+#![never_panics]
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.narrow_codes.specs use blocks, finish, narrow };
+ghost {
+    from RattleAssembly.Mnemonics use
+        add, cmp, eax, ecx, imm, indexed, jae, jmp, label, machine_code, mov, rax, rdi, prefetcht0, ret, rsi, vmovd,
+        vmovmskps, vpandd, vpbroadcastd, vpcmpeqd, vpord, vpxord, vzeroupper, xmm1, ymm0, ymm1
+};
+
+// Whether each byte of the words is below 64, as the codes of Q6_K are.
+// The kernels that add byte products in lanes of 16 bits need this bound.
+#[total]
+pub asm fn are_narrow(words: &[u32]) -> bool
+    requires { length words.now % 64 ≡ 0 }
+    ensures { (result ≡ true) ↔ specs.AreNarrow words.now }
+    for "x86-64-v3" {
+        machine_code [
+            mov rax (imm 0),
+            vpxord ymm0 ymm0 ymm0,
+            label blocks,
+            cmp rax rsi,
+            jae finish,
+            prefetcht0 (indexed rdi rax 4 3072),
+            prefetcht0 (indexed rdi rax 4 3136),
+            prefetcht0 (indexed rdi rax 4 3200),
+            prefetcht0 (indexed rdi rax 4 3264),
+            vpord ymm0 ymm0 (indexed rdi rax 4 0),
+            vpord ymm0 ymm0 (indexed rdi rax 4 32),
+            vpord ymm0 ymm0 (indexed rdi rax 4 64),
+            vpord ymm0 ymm0 (indexed rdi rax 4 96),
+            vpord ymm0 ymm0 (indexed rdi rax 4 128),
+            vpord ymm0 ymm0 (indexed rdi rax 4 160),
+            vpord ymm0 ymm0 (indexed rdi rax 4 192),
+            vpord ymm0 ymm0 (indexed rdi rax 4 224),
+            add rax (imm 64),
+            jmp blocks,
+            label finish,
+            mov ecx (imm 0xc0c0c0c0),
+            vmovd xmm1 ecx,
+            vpbroadcastd ymm1 xmm1,
+            vpandd ymm0 ymm0 ymm1,
+            vpxord ymm1 ymm1 ymm1,
+            vpcmpeqd ymm0 ymm0 ymm1,
+            vmovmskps ecx ymm0,
+            vzeroupper,
+            cmp ecx (imm 255),
+            jae narrow,
+            mov eax (imm 0),
+            ret,
+            label narrow,
+            mov eax (imm 1),
+            ret
+        ]
+    }
+{
+    let len = words.len();
+    let mut all = true;
+    let mut index = 0;
+    while index < len {
+        if words[index] & 0xc0c0c0c0 != 0 { all = false; }
+        index += 1;
+    }
+    all
+}

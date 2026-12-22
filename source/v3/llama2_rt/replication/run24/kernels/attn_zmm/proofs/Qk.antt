@@ -1,52 +1,47 @@
--- Formally verified proof for attn_zmm::qk_triple_128 (AVX-512 512-bit ZMM Q*K^T).
+-- `qk_triple_128`'s code for AVX2 meets its contract.
 from RattleGenerated.Prelude use ThisTarget
 mod Qk {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleAssembly.Body use
     AreValid, Argument, Implements, passed, shared_slice, unique_slice, unsigned
 from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Floats use fused, on_floats, roles231, sum
+from RattleAssembly.Operands use width32
 from RattleAssembly.Proofs.Filling use
     IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
 from RattleAssembly.Proofs.Lanes use lane-joined
 from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
-from RattleAssembly.State use Registers, lane, r10, r11, r8, rax, rcx, rdi, rdx, rsi, size32
+from RattleAssembly.State use Registers, joined, lane, r10, r11, r8, rax, rdi, rdx, rsi, size32
 use Rattle.attn_zmm.crate.assembly as assembly
 from Rattle.attn_zmm.specs use
     add32, fma32, rot8, qk_ab_lane, qk_cd_lane, qk_out_lane, qk_out,
-    qk_loop, qk_a, qk_b, qk_reduce, qk_done
+    qk_row, qk_done, qk_query_0, qk_reduce_0, qk_query_1, qk_reduce_1, qk_query_2, qk_reduce_2
+from Prim.Native.Nat use bit_xor
+from native.Bits use bit_xor-eq-zero_iff
 from native.Bool use ltb
 from native.List use get_or, length
-from native.Nat use mod-eq_of_lt, mod-lt, mod-mod
+from native.Nat use mod-lt
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
-from std.Logic use ◌⊎◌, inl, inr
 from std.Option use none
 from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
-pub match_sum : {A B C : Type 0} → A ⊎ B → (A → C) → (B → C) → C
-match_sum (inl a) f _ = f a
-match_sum (inr b) _ g = g b
+abbrev fused_lanes : (old a b : ℕ) → ℕ
+fused_lanes old a b = joined size32 8 λ k.
+    on_floats (fused false false roles231) width32 (lane size32 k old) (lane size32 k a) (lane size32 k b)
 
-pub is_lt_or_ge : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
-is_lt_or_ge a b = grind_qf
+abbrev added_lanes : (a b : ℕ) → ℕ
+added_lanes a b = joined size32 8 λ k. on_floats sum width32 0 (lane size32 k a) (lane size32 k b)
+
+zeroed : (vector k : ℕ) → k < 8 → lane size32 k (joined size32 8 λ k. bit_xor (lane size32 k vector) (lane size32 k vector)) ≡ 0
+zeroed vector k is_in =
+    let lane_k = lane size32 k vector in
+    let none_left : bit_xor lane_k lane_k ≡ 0 = grind_qf (bit_xor-eq-zero_iff lane_k lane_k) in
+    rw (lane-joined size32 k 8 _ is_in, none_left) refl
 
 mod _ (to q_packed k_tile : List ℕ) where
   abbrev pub wanted : ℕ → ℕ
   wanted = qk_out q_packed k_tile
-
-  abbrev ab_0 : ℕ → ℕ → ℕ → ℕ
-  ab_0 _ _ _ = 0
-  abbrev cd_0 : ℕ → ℕ → ℕ → ℕ
-  cd_0 _ _ _ = 0
-
-  abbrev ab_2 : ℕ → ℕ → ℕ → ℕ
-  ab_2 t p k =
-      let a0 = fma32 0 (get_or q_packed (p * 128 + 0 + k) 0) (get_or k_tile (t * 128 + 0 + k) 0) in
-      fma32 a0 (get_or q_packed (p * 128 + 32 + k) 0) (get_or k_tile (t * 128 + 32 + k) 0)
-  abbrev cd_2 : ℕ → ℕ → ℕ → ℕ
-  cd_2 t p k =
-      let a0 = fma32 0 (get_or q_packed (p * 128 + 16 + k) 0) (get_or k_tile (t * 128 + 16 + k) 0) in
-      fma32 a0 (get_or q_packed (p * 128 + 48 + k) 0) (get_or k_tile (t * 128 + 48 + k) 0)
 
   abbrev pub arguments : List Argument
   arguments = [ unique_slice (unsigned size32) to, shared_slice (unsigned size32) q_packed,
@@ -55,61 +50,88 @@ mod _ (to q_packed k_tile : List ℕ) where
   abbrev call : List Passed
   call = passed arguments (tabulated (length to) wanted, tt)
 
-  record QRegs (s : Registers) : Type 0 where
-    q0_0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 0) ≡ get_or q_packed (0 * 128 + 0 + k) 0
-    q0_1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 1) ≡ get_or q_packed (0 * 128 + 16 + k) 0
-    q0_2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 2) ≡ get_or q_packed (0 * 128 + 32 + k) 0
-    q0_3 : (k : ℕ) → k < 16 → lane size32 k (s.vector 3) ≡ get_or q_packed (0 * 128 + 48 + k) 0
-    q0_4 : (k : ℕ) → k < 16 → lane size32 k (s.vector 4) ≡ get_or q_packed (0 * 128 + 64 + k) 0
-    q0_5 : (k : ℕ) → k < 16 → lane size32 k (s.vector 5) ≡ get_or q_packed (0 * 128 + 80 + k) 0
-    q0_6 : (k : ℕ) → k < 16 → lane size32 k (s.vector 6) ≡ get_or q_packed (0 * 128 + 96 + k) 0
-    q0_7 : (k : ℕ) → k < 16 → lane size32 k (s.vector 7) ≡ get_or q_packed (0 * 128 + 112 + k) 0
-    q1_0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 8) ≡ get_or q_packed (1 * 128 + 0 + k) 0
-    q1_1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 9) ≡ get_or q_packed (1 * 128 + 16 + k) 0
-    q1_2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 10) ≡ get_or q_packed (1 * 128 + 32 + k) 0
-    q1_3 : (k : ℕ) → k < 16 → lane size32 k (s.vector 11) ≡ get_or q_packed (1 * 128 + 48 + k) 0
-    q1_4 : (k : ℕ) → k < 16 → lane size32 k (s.vector 12) ≡ get_or q_packed (1 * 128 + 64 + k) 0
-    q1_5 : (k : ℕ) → k < 16 → lane size32 k (s.vector 13) ≡ get_or q_packed (1 * 128 + 80 + k) 0
-    q1_6 : (k : ℕ) → k < 16 → lane size32 k (s.vector 14) ≡ get_or q_packed (1 * 128 + 96 + k) 0
-    q1_7 : (k : ℕ) → k < 16 → lane size32 k (s.vector 15) ≡ get_or q_packed (1 * 128 + 112 + k) 0
-    q2_0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 16) ≡ get_or q_packed (2 * 128 + 0 + k) 0
-    q2_1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 17) ≡ get_or q_packed (2 * 128 + 16 + k) 0
-    q2_2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 18) ≡ get_or q_packed (2 * 128 + 32 + k) 0
-    q2_3 : (k : ℕ) → k < 16 → lane size32 k (s.vector 19) ≡ get_or q_packed (2 * 128 + 48 + k) 0
-    q2_4 : (k : ℕ) → k < 16 → lane size32 k (s.vector 20) ≡ get_or q_packed (2 * 128 + 64 + k) 0
-    q2_5 : (k : ℕ) → k < 16 → lane size32 k (s.vector 21) ≡ get_or q_packed (2 * 128 + 80 + k) 0
-    q2_6 : (k : ℕ) → k < 16 → lane size32 k (s.vector 22) ≡ get_or q_packed (2 * 128 + 96 + k) 0
-    q2_7 : (k : ℕ) → k < 16 → lane size32 k (s.vector 23) ≡ get_or q_packed (2 * 128 + 112 + k) 0
+  ab_chain : (t p d k zero_vector q0 k0 q1 k1 q2 k2 q3 k3 : ℕ) → k < 8 → lane size32 k zero_vector ≡ 0
+      → lane size32 k q0 ≡ get_or q_packed (p * 128 + 0 + d) 0 → lane size32 k k0 ≡ get_or k_tile (t * 128 + 0 + d) 0
+      → lane size32 k q1 ≡ get_or q_packed (p * 128 + 32 + d) 0 → lane size32 k k1 ≡ get_or k_tile (t * 128 + 32 + d) 0
+      → lane size32 k q2 ≡ get_or q_packed (p * 128 + 64 + d) 0 → lane size32 k k2 ≡ get_or k_tile (t * 128 + 64 + d) 0
+      → lane size32 k q3 ≡ get_or q_packed (p * 128 + 96 + d) 0 → lane size32 k k3 ≡ get_or k_tile (t * 128 + 96 + d) 0
+      → lane size32 k (fused_lanes (fused_lanes (fused_lanes (fused_lanes zero_vector q0 k0) q1 k1) q2 k2) q3 k3) ≡ qk_ab_lane q_packed k_tile t p d
+  unfolding qk_ab_lane fma32
+  ab_chain t p d k zero_vector q0 k0 q1 k1 q2 k2 q3 k3 is_in none_yet at_q0 at_k0 at_q1 at_k1 at_q2 at_k2 at_q3 at_k3 =
+      rw (lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in,
+          none_yet, at_q0, at_k0, at_q1, at_k1, at_q2, at_k2, at_q3, at_k3) refl
 
-  record Accs (ab cd : ℕ → ℕ → ℕ) (s : Registers) : Type 0 where
-    ab0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 24) ≡ ab 0 k
-    cd0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 25) ≡ cd 0 k
-    ab1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 26) ≡ ab 1 k
-    cd1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 27) ≡ cd 1 k
-    ab2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 28) ≡ ab 2 k
-    cd2 : (k : ℕ) → k < 16 → lane size32 k (s.vector 29) ≡ cd 2 k
+  cd_chain : (t p d k zero_vector q0 k0 q1 k1 q2 k2 q3 k3 : ℕ) → k < 8 → lane size32 k zero_vector ≡ 0
+      → lane size32 k q0 ≡ get_or q_packed (p * 128 + 16 + d) 0 → lane size32 k k0 ≡ get_or k_tile (t * 128 + 16 + d) 0
+      → lane size32 k q1 ≡ get_or q_packed (p * 128 + 48 + d) 0 → lane size32 k k1 ≡ get_or k_tile (t * 128 + 48 + d) 0
+      → lane size32 k q2 ≡ get_or q_packed (p * 128 + 80 + d) 0 → lane size32 k k2 ≡ get_or k_tile (t * 128 + 80 + d) 0
+      → lane size32 k q3 ≡ get_or q_packed (p * 128 + 112 + d) 0 → lane size32 k k3 ≡ get_or k_tile (t * 128 + 112 + d) 0
+      → lane size32 k (fused_lanes (fused_lanes (fused_lanes (fused_lanes zero_vector q0 k0) q1 k1) q2 k2) q3 k3) ≡ qk_cd_lane q_packed k_tile t p d
+  unfolding qk_cd_lane fma32
+  cd_chain t p d k zero_vector q0 k0 q1 k1 q2 k2 q3 k3 is_in none_yet at_q0 at_k0 at_q1 at_k1 at_q2 at_k2 at_q3 at_k3 =
+      rw (lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in,
+          none_yet, at_q0, at_k0, at_q1, at_k1, at_q2, at_k2, at_q3, at_k3) refl
 
-  record Progress (entry : Entry) (t : ℕ) (s : Registers) (c : Contents) : Type 0 where
+  -- ymm0 to ymm3 hold the halves of the sums over the even and the odd blocks.
+  abbrev Halves : (t p : ℕ) → Registers → Type 0
+  Halves t p s =
+      ((k : ℕ) → k < 8 → lane size32 k (s.vector 0) ≡ qk_ab_lane q_packed k_tile t p (0 + k))
+      × ((k : ℕ) → k < 8 → lane size32 k (s.vector 1) ≡ qk_ab_lane q_packed k_tile t p (8 + k))
+      × ((k : ℕ) → k < 8 → lane size32 k (s.vector 2) ≡ qk_cd_lane q_packed k_tile t p (0 + k))
+      × ((k : ℕ) → k < 8 → lane size32 k (s.vector 3) ≡ qk_cd_lane q_packed k_tile t p (8 + k))
+
+  lower : (t p k a b c d : ℕ) → p < 3 → k < 8
+      → (((k : ℕ) → k < 8 → lane size32 k a ≡ qk_ab_lane q_packed k_tile t p (0 + k))
+        × ((k : ℕ) → k < 8 → lane size32 k b ≡ qk_ab_lane q_packed k_tile t p (8 + k))
+        × ((k : ℕ) → k < 8 → lane size32 k c ≡ qk_cd_lane q_packed k_tile t p (0 + k))
+        × ((k : ℕ) → k < 8 → lane size32 k d ≡ qk_cd_lane q_packed k_tile t p (8 + k)))
+      → lane size32 k (added_lanes (added_lanes a b) (added_lanes c d)) ≡ wanted (t * 48 + p * 16 + k)
+  unfolding qk_out_lane add32
+  lower t p k a b c d is_p is_in (at_a, at_b, at_c, at_d) =
+      let i = t * 48 + p * 16 + k in
+      let row : i / 48 ≡ t = omega in
+      let query : i % 48 / 16 ≡ p = omega in
+      let column : i % 16 ≡ 0 + k = omega in
+      let side : ltb (8 + (0 + k)) 16 ≡ true = grind_qf in
+      let partner : 8 + (0 + k) ≡ 8 + k = omega in
+      rw (lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in,
+          at_a k is_in, at_b k is_in, at_c k is_in, at_d k is_in, row, query, column, side, partner) refl
+
+  upper : (t p k a b c d : ℕ) → p < 3 → k < 8
+      → (((k : ℕ) → k < 8 → lane size32 k a ≡ qk_ab_lane q_packed k_tile t p (0 + k))
+        × ((k : ℕ) → k < 8 → lane size32 k b ≡ qk_ab_lane q_packed k_tile t p (8 + k))
+        × ((k : ℕ) → k < 8 → lane size32 k c ≡ qk_cd_lane q_packed k_tile t p (0 + k))
+        × ((k : ℕ) → k < 8 → lane size32 k d ≡ qk_cd_lane q_packed k_tile t p (8 + k)))
+      → lane size32 k (added_lanes (added_lanes b a) (added_lanes d c)) ≡ wanted (t * 48 + p * 16 + 8 + k)
+  unfolding qk_out_lane add32
+  upper t p k a b c d is_p is_in (at_a, at_b, at_c, at_d) =
+      let i = t * 48 + p * 16 + 8 + k in
+      let row : i / 48 ≡ t = omega in
+      let query : i % 48 / 16 ≡ p = omega in
+      let column : i % 16 ≡ 8 + k = omega in
+      let side : ltb (8 + (8 + k)) 16 ≡ false = grind_qf in
+      let partner : 8 + (8 + k) - 16 ≡ 0 + k = omega in
+      rw (lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in,
+          at_a k is_in, at_b k is_in, at_c k is_in, at_d k is_in, row, query, column, side, partner) refl
+
+  renewed : (count after : ℕ) (before wanted elements : ℕ → ℕ) → count ≡ after
+      → IsFilled count before wanted elements → IsFilled after before wanted elements
+  renewed count after before wanted elements same filled = rw (← same) filled
+
+  record Progress (entry : Entry) (t p : ℕ) (s : Registers) (c : Contents) : Type 0 where
     kept : saved s ≡ saved (registers_at entry)
     registers :
         (s.general rdi ≡ entry.general rdi)
-        × (s.general rsi ≡ length to)
+        × (s.general rdx ≡ entry.general rdx)
         × (s.general r8 ≡ entry.general r8)
-        × (s.general rcx ≡ 0)
+        × (s.general rsi ≡ length to)
+        × (s.general rax ≡ 0)
         × (s.general r10 ≡ t * 48)
         × (s.general r11 ≡ t * 128)
         × t ≤ length to / 48
-    filled : IsFilled (t * 48) (λ j. get_or to j 0) wanted (c 0)
+    has_q : (j : ℕ) → c 1 j ≡ get_or q_packed j 0
     has_k : (j : ℕ) → c 2 j ≡ get_or k_tile j 0
-    qs : QRegs s
-
-  ab_mod : (t p k : ℕ) → qk_ab_lane q_packed k_tile t p k % 4294967296 ≡ qk_ab_lane q_packed k_tile t p k
-  unfolding qk_ab_lane fma32
-  ab_mod t p k = let pos32 : 0 < 4294967296 = omega in mod-eq_of_lt (mod-lt _ pos32)
-
-  cd_mod : (t p k : ℕ) → qk_cd_lane q_packed k_tile t p k % 4294967296 ≡ qk_cd_lane q_packed k_tile t p k
-  unfolding qk_cd_lane fma32
-  cd_mod t p k = let pos32 : 0 < 4294967296 = omega in mod-eq_of_lt (mod-lt _ pos32)
+    filled : IsFilled (t * 48 + p * 16) (λ j. get_or to j 0) wanted (c 0)
 
   mod _ (valid : AreValid arguments) (entry : Entry)
       (bounds : ((length q_packed ≡ 384) × (8 * length to ≡ 3 * length k_tile) × (length to % 48 ≡ 0))
@@ -119,333 +141,155 @@ mod _ (to q_packed k_tile : List ℕ) where
     abbrev this : Job
     this = job (assembly.qk_triple_128-body {𝓁}).code call none entry
 
-    by_done : (s : Registers) (c : Contents)
-        → Progress entry (length to / 48) s c
-        → From this qk_done s c
-    by_done s c now =
-        run (now.kept, tt,
-          (λ j is_in. now.filled.below j (omega is_in) ∙ sym (get_or-tabulated _ wanted j is_in),
-          tt))
+    q_lane : (c : Contents) (index i k : ℕ) → ((j : ℕ) → c 1 j ≡ get_or q_packed j 0) → k < 8
+        → index + k ≡ i → i < length q_packed
+        → lane size32 k (joined size32 8 λ k. c 1 (index + k)) ≡ get_or q_packed i 0
+    q_lane c index i k has_q is_in same fits =
+        rw (lane-joined size32 k 8 _ is_in, has_q (index + k), same) (grind_qf only (valid.1.0.1 i fits))
 
-    by_reduce : (t : ℕ) (s : Registers) (c : Contents)
-        → t < length to / 48
-        → Progress entry t s c
-        → Accs (qk_ab_lane q_packed k_tile t) (qk_cd_lane q_packed k_tile t) s
-        → ((s' : Registers) (c' : Contents) → Progress entry (suc t) s' c' → From this qk_loop s' c')
-        → From this qk_reduce s c
-    unfolding qk_out_lane add32
-    by_reduce t s c fits now accs onward =
+    k_lane : (c : Contents) (index i k : ℕ) → ((j : ℕ) → c 2 j ≡ get_or k_tile j 0) → k < 8
+        → index + k ≡ i → i < length k_tile
+        → lane size32 k (joined size32 8 λ k. c 2 (index + k)) ≡ get_or k_tile i 0
+    k_lane c index i k has_k is_in same fits =
+        rw (lane-joined size32 k 8 _ is_in, has_k (index + k), same) (grind_qf only (valid.1.1.0.1 i fits))
+
+    by_reduce_0 : (t : ℕ) (s : Registers) (c : Contents)
+        → t < length to / 48 → Progress entry t 0 s c
+        → Halves t 0 s
+        → ((s' : Registers) (c' : Contents) → Progress entry t 1 s' c' → From this qk_query_1 s' c')
+        → From this qk_reduce_0 s c
+    by_reduce_0 t s c fits now halves onward =
         let registers = now.registers in
-        run (
-          within 0 (t * 48) omega (
-          within 0 (t * 48 + 16) omega (
-          within 0 (t * 48 + 16 + 16) omega (
-            let eq_idx : t * 48 + 16 + 16 + 16 ≡ suc t * 48 = omega in
+        run (within 0 (t * 48 + 0) omega (within 0 (t * 48 + 0 + 8) omega (
             onward _ _ (record {
-              kept = now.kept;
-              registers = omega;
-              filled = rw (← eq_idx) (fills (fills (fills now.filled
-                (λ k is_in_k.
-                    let split = is_lt_or_ge k 8 in
-                    let q1 : (t * 48 + k) / 48 ≡ t = omega in
-                    let p1 : (t * 48 + k) % 48 / 16 ≡ 0 = omega in
-                    let r1 : (t * 48 + k) % 16 ≡ k = omega in
-                    match_sum split
-                      (λ lo. let b1 : ltb (8 + k) 16 ≡ true = grind_qf in simp (lane-joined, mod-mod, b1, accs.ab0 k is_in_k, accs.ab0 (8 + k) omega, accs.cd0 k is_in_k, accs.cd0 (8 + k) omega, ab_mod t 0 (8 + k), cd_mod t 0 (8 + k)) (sym (grind_qf only (q1, p1, r1, b1))))
-                      (λ hi. let b2 : ltb (8 + k) 16 ≡ false = grind_qf in simp (lane-joined, mod-mod, b2, accs.ab0 k is_in_k, accs.ab0 (8 + k - 16) omega, accs.cd0 k is_in_k, accs.cd0 (8 + k - 16) omega, ab_mod t 0 (8 + k - 16), cd_mod t 0 (8 + k - 16)) (sym (grind_qf only (q1, p1, r1, b2))))))
-                (λ k is_in_k.
-                    let split = is_lt_or_ge k 8 in
-                    let q1 : (t * 48 + 16 + k) / 48 ≡ t = omega in
-                    let p1 : (t * 48 + 16 + k) % 48 / 16 ≡ 1 = omega in
-                    let r1 : (t * 48 + 16 + k) % 16 ≡ k = omega in
-                    match_sum split
-                      (λ lo. let b1 : ltb (8 + k) 16 ≡ true = grind_qf in simp (lane-joined, mod-mod, b1, accs.ab1 k is_in_k, accs.ab1 (8 + k) omega, accs.cd1 k is_in_k, accs.cd1 (8 + k) omega, ab_mod t 1 (8 + k), cd_mod t 1 (8 + k)) (sym (grind_qf only (q1, p1, r1, b1))))
-                      (λ hi. let b2 : ltb (8 + k) 16 ≡ false = grind_qf in simp (lane-joined, mod-mod, b2, accs.ab1 k is_in_k, accs.ab1 (8 + k - 16) omega, accs.cd1 k is_in_k, accs.cd1 (8 + k - 16) omega, ab_mod t 1 (8 + k - 16), cd_mod t 1 (8 + k - 16)) (sym (grind_qf only (q1, p1, r1, b2))))))
-                (λ k is_in_k.
-                    let split = is_lt_or_ge k 8 in
-                    let q1 : (t * 48 + 16 + 16 + k) / 48 ≡ t = omega in
-                    let p1 : (t * 48 + 16 + 16 + k) % 48 / 16 ≡ 2 = omega in
-                    let r1 : (t * 48 + 16 + 16 + k) % 16 ≡ k = omega in
-                    match_sum split
-                      (λ lo. let b1 : ltb (8 + k) 16 ≡ true = grind_qf in simp (lane-joined, mod-mod, b1, accs.ab2 k is_in_k, accs.ab2 (8 + k) omega, accs.cd2 k is_in_k, accs.cd2 (8 + k) omega, ab_mod t 2 (8 + k), cd_mod t 2 (8 + k)) (sym (grind_qf only (q1, p1, r1, b1))))
-                      (λ hi. let b2 : ltb (8 + k) 16 ≡ false = grind_qf in simp (lane-joined, mod-mod, b2, accs.ab2 k is_in_k, accs.ab2 (8 + k - 16) omega, accs.cd2 k is_in_k, accs.cd2 (8 + k - 16) omega, ab_mod t 2 (8 + k - 16), cd_mod t 2 (8 + k - 16)) (sym (grind_qf only (q1, p1, r1, b2))))));
-              has_k = now.has_k;
-              qs = record {
-                  q0_0 = now.qs.q0_0;
-                  q0_1 = now.qs.q0_1;
-                  q0_2 = now.qs.q0_2;
-                  q0_3 = now.qs.q0_3;
-                  q0_4 = now.qs.q0_4;
-                  q0_5 = now.qs.q0_5;
-                  q0_6 = now.qs.q0_6;
-                  q0_7 = now.qs.q0_7;
-                  q1_0 = now.qs.q1_0;
-                  q1_1 = now.qs.q1_1;
-                  q1_2 = now.qs.q1_2;
-                  q1_3 = now.qs.q1_3;
-                  q1_4 = now.qs.q1_4;
-                  q1_5 = now.qs.q1_5;
-                  q1_6 = now.qs.q1_6;
-                  q1_7 = now.qs.q1_7;
-                  q2_0 = now.qs.q2_0;
-                  q2_1 = now.qs.q2_1;
-                  q2_2 = now.qs.q2_2;
-                  q2_3 = now.qs.q2_3;
-                  q2_4 = now.qs.q2_4;
-                  q2_5 = now.qs.q2_5;
-                  q2_6 = now.qs.q2_6;
-                  q2_7 = now.qs.q2_7;
-              };
-            })))))
-
-    by_b : (t : ℕ) (s : Registers) (c : Contents)
-        → t < length to / 48
-        → Progress entry t s c
-        → Accs (ab_2 t) (cd_2 t) s
-        → ((s' : Registers) (c' : Contents) → Progress entry (suc t) s' c' → From this qk_loop s' c')
-        → From this qk_b s c
-    unfolding qk_ab_lane qk_cd_lane fma32
-    by_b t s c fits now accs onward =
-        let registers = now.registers in
-        run (
-          within 2 (t * 128 + 64) omega (
-          within 2 (t * 128 + 80) omega (
-          within 2 (t * 128 + 96) omega (
-          within 2 (t * 128 + 112) omega (
-            by_reduce t _ _ fits
-              (record {
                 kept = now.kept;
-                registers = now.registers;
-                filled = now.filled;
+                registers = omega;
+                has_q = now.has_q;
                 has_k = now.has_k;
-                qs = record {
-                  q0_0 = now.qs.q0_0;
-                  q0_1 = now.qs.q0_1;
-                  q0_2 = now.qs.q0_2;
-                  q0_3 = now.qs.q0_3;
-                  q0_4 = now.qs.q0_4;
-                  q0_5 = now.qs.q0_5;
-                  q0_6 = now.qs.q0_6;
-                  q0_7 = now.qs.q0_7;
-                  q1_0 = now.qs.q1_0;
-                  q1_1 = now.qs.q1_1;
-                  q1_2 = now.qs.q1_2;
-                  q1_3 = now.qs.q1_3;
-                  q1_4 = now.qs.q1_4;
-                  q1_5 = now.qs.q1_5;
-                  q1_6 = now.qs.q1_6;
-                  q1_7 = now.qs.q1_7;
-                  q2_0 = now.qs.q2_0;
-                  q2_1 = now.qs.q2_1;
-                  q2_2 = now.qs.q2_2;
-                  q2_3 = now.qs.q2_3;
-                  q2_4 = now.qs.q2_4;
-                  q2_5 = now.qs.q2_5;
-                  q2_6 = now.qs.q2_6;
-                  q2_7 = now.qs.q2_7;
-                };
-              })
-              (record {
-                ab0 = λ k is_in.
-                    let k0 : get_or k_tile (t * 128 + 64 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 64 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 64 + k) omega) in
-                    let k2 : get_or k_tile (t * 128 + 96 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 96 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 96 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.ab0 k is_in, now.qs.q0_4 k is_in, now.qs.q0_6 k is_in, k0, k2) refl);
-                cd0 = λ k is_in.
-                    let k1 : get_or k_tile (t * 128 + 80 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 80 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 80 + k) omega) in
-                    let k3 : get_or k_tile (t * 128 + 112 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 112 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 112 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.cd0 k is_in, now.qs.q0_5 k is_in, now.qs.q0_7 k is_in, k1, k3) refl);
-                ab1 = λ k is_in.
-                    let k0 : get_or k_tile (t * 128 + 64 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 64 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 64 + k) omega) in
-                    let k2 : get_or k_tile (t * 128 + 96 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 96 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 96 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.ab1 k is_in, now.qs.q1_4 k is_in, now.qs.q1_6 k is_in, k0, k2) refl);
-                cd1 = λ k is_in.
-                    let k1 : get_or k_tile (t * 128 + 80 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 80 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 80 + k) omega) in
-                    let k3 : get_or k_tile (t * 128 + 112 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 112 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 112 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.cd1 k is_in, now.qs.q1_5 k is_in, now.qs.q1_7 k is_in, k1, k3) refl);
-                ab2 = λ k is_in.
-                    let k0 : get_or k_tile (t * 128 + 64 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 64 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 64 + k) omega) in
-                    let k2 : get_or k_tile (t * 128 + 96 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 96 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 96 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.ab2 k is_in, now.qs.q2_4 k is_in, now.qs.q2_6 k is_in, k0, k2) refl);
-                cd2 = λ k is_in.
-                    let k1 : get_or k_tile (t * 128 + 80 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 80 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 80 + k) omega) in
-                    let k3 : get_or k_tile (t * 128 + 112 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 112 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 112 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.cd2 k is_in, now.qs.q2_5 k is_in, now.qs.q2_7 k is_in, k1, k3) refl);
-              })
-              onward)))))
+                filled = renewed (t * 48 + 0 * 16 + 8 + 8) (t * 48 + 1 * 16) _ _ _ omega (fills (fills now.filled
+                  (λ k is_in. lower t 0 k _ _ _ _ omega is_in halves))
+                  (λ k is_in. upper t 0 k _ _ _ _ omega is_in halves));
+              }))))
 
-    by_a : (t : ℕ) (s : Registers) (c : Contents)
-        → t < length to / 48
-        → Progress entry t s c
-        → Accs (ab_0 t) (cd_0 t) s
-        → ((s' : Registers) (c' : Contents) → Progress entry (suc t) s' c' → From this qk_loop s' c')
-        → From this qk_a s c
-    unfolding qk_ab_lane qk_cd_lane fma32
-    by_a t s c fits now accs onward =
+    by_query_0 : (t : ℕ) (s : Registers) (c : Contents)
+        → t < length to / 48 → Progress entry t 0 s c
+        → ((s' : Registers) (c' : Contents) → Progress entry t 1 s' c' → From this qk_query_1 s' c')
+        → From this qk_query_0 s c
+    by_query_0 t s c fits now onward =
         let registers = now.registers in
-        run (
-          within 2 (t * 128 + 0) omega (
-          within 2 (t * 128 + 16) omega (
-          within 2 (t * 128 + 32) omega (
-          within 2 (t * 128 + 48) omega (
-            by_b t _ _ fits
-              (record {
+        run (within 1 0 omega (within 2 (t * 128 + 0) omega (within 1 8 omega (within 2 (t * 128 + 8) omega (within 1 16 omega (within 2 (t * 128 + 16) omega (within 1 24 omega (within 2 (t * 128 + 24) omega (within 1 32 omega (within 2 (t * 128 + 32) omega (within 1 40 omega (within 2 (t * 128 + 40) omega (within 1 48 omega (within 2 (t * 128 + 48) omega (within 1 56 omega (within 2 (t * 128 + 56) omega (within 1 64 omega (within 2 (t * 128 + 64) omega (within 1 72 omega (within 2 (t * 128 + 72) omega (within 1 80 omega (within 2 (t * 128 + 80) omega (within 1 88 omega (within 2 (t * 128 + 88) omega (within 1 96 omega (within 2 (t * 128 + 96) omega (within 1 104 omega (within 2 (t * 128 + 104) omega (within 1 112 omega (within 2 (t * 128 + 112) omega (within 1 120 omega (within 2 (t * 128 + 120) omega (
+            by_reduce_0 t _ _ fits (record {
                 kept = now.kept;
-                registers = now.registers;
-                filled = now.filled;
+                registers = omega;
+                has_q = now.has_q;
                 has_k = now.has_k;
-                qs = record {
-                  q0_0 = now.qs.q0_0;
-                  q0_1 = now.qs.q0_1;
-                  q0_2 = now.qs.q0_2;
-                  q0_3 = now.qs.q0_3;
-                  q0_4 = now.qs.q0_4;
-                  q0_5 = now.qs.q0_5;
-                  q0_6 = now.qs.q0_6;
-                  q0_7 = now.qs.q0_7;
-                  q1_0 = now.qs.q1_0;
-                  q1_1 = now.qs.q1_1;
-                  q1_2 = now.qs.q1_2;
-                  q1_3 = now.qs.q1_3;
-                  q1_4 = now.qs.q1_4;
-                  q1_5 = now.qs.q1_5;
-                  q1_6 = now.qs.q1_6;
-                  q1_7 = now.qs.q1_7;
-                  q2_0 = now.qs.q2_0;
-                  q2_1 = now.qs.q2_1;
-                  q2_2 = now.qs.q2_2;
-                  q2_3 = now.qs.q2_3;
-                  q2_4 = now.qs.q2_4;
-                  q2_5 = now.qs.q2_5;
-                  q2_6 = now.qs.q2_6;
-                  q2_7 = now.qs.q2_7;
-                };
+                filled = now.filled;
               })
-              (record {
-                ab0 = λ k is_in.
-                    let k0 : get_or k_tile (t * 128 + 0 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 0 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 0 + k) omega) in
-                    let k2 : get_or k_tile (t * 128 + 32 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 32 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 32 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.ab0 k is_in, now.qs.q0_0 k is_in, now.qs.q0_2 k is_in, k0, k2) refl);
-                cd0 = λ k is_in.
-                    let k1 : get_or k_tile (t * 128 + 16 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 16 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 16 + k) omega) in
-                    let k3 : get_or k_tile (t * 128 + 48 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 48 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 48 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.cd0 k is_in, now.qs.q0_1 k is_in, now.qs.q0_3 k is_in, k1, k3) refl);
-                ab1 = λ k is_in.
-                    let k0 : get_or k_tile (t * 128 + 0 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 0 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 0 + k) omega) in
-                    let k2 : get_or k_tile (t * 128 + 32 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 32 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 32 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.ab1 k is_in, now.qs.q1_0 k is_in, now.qs.q1_2 k is_in, k0, k2) refl);
-                cd1 = λ k is_in.
-                    let k1 : get_or k_tile (t * 128 + 16 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 16 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 16 + k) omega) in
-                    let k3 : get_or k_tile (t * 128 + 48 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 48 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 48 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.cd1 k is_in, now.qs.q1_1 k is_in, now.qs.q1_3 k is_in, k1, k3) refl);
-                ab2 = λ k is_in.
-                    let k0 : get_or k_tile (t * 128 + 0 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 0 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 0 + k) omega) in
-                    let k2 : get_or k_tile (t * 128 + 32 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 32 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 32 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.ab2 k is_in, now.qs.q2_0 k is_in, now.qs.q2_2 k is_in, k0, k2) refl);
-                cd2 = λ k is_in.
-                    let k1 : get_or k_tile (t * 128 + 16 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 16 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 16 + k) omega) in
-                    let k3 : get_or k_tile (t * 128 + 48 + k) 0 % 4294967296 ≡ get_or k_tile (t * 128 + 48 + k) 0 = grind_qf only (valid.1.1.0.1 (t * 128 + 48 + k) omega) in
-                    simp (lane-joined, now.has_k)
-                      (simp (accs.cd2 k is_in, now.qs.q2_1 k is_in, now.qs.q2_3 k is_in, k1, k3) refl);
-              })
-              onward)))))
+              ((λ k is_in. ab_chain t 0 (0 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 0 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 0) _ k now.has_k is_in omega omega) (q_lane c 32 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 32) _ k now.has_k is_in omega omega) (q_lane c 64 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 64) _ k now.has_k is_in omega omega) (q_lane c 96 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 96) _ k now.has_k is_in omega omega)),
+               (λ k is_in. ab_chain t 0 (8 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 8 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 8) _ k now.has_k is_in omega omega) (q_lane c 40 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 40) _ k now.has_k is_in omega omega) (q_lane c 72 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 72) _ k now.has_k is_in omega omega) (q_lane c 104 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 104) _ k now.has_k is_in omega omega)),
+               (λ k is_in. cd_chain t 0 (0 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 16 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 16) _ k now.has_k is_in omega omega) (q_lane c 48 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 48) _ k now.has_k is_in omega omega) (q_lane c 80 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 80) _ k now.has_k is_in omega omega) (q_lane c 112 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 112) _ k now.has_k is_in omega omega)),
+               (λ k is_in. cd_chain t 0 (8 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 24 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 24) _ k now.has_k is_in omega omega) (q_lane c 56 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 56) _ k now.has_k is_in omega omega) (q_lane c 88 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 88) _ k now.has_k is_in omega omega) (q_lane c 120 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 120) _ k now.has_k is_in omega omega)))
+              onward)))))))))))))))))))))))))))))))))
 
-    by_loop : (left t : ℕ) (s : Registers) (c : Contents)
-        → length to / 48 < t + left
-        → Progress entry t s c
-        → From this qk_loop s c
-    by_loop zero t s c is_enough now = absurd (omega now.registers)
-    by_loop (suc left) t s c is_enough now =
+    by_reduce_1 : (t : ℕ) (s : Registers) (c : Contents)
+        → t < length to / 48 → Progress entry t 1 s c
+        → Halves t 1 s
+        → ((s' : Registers) (c' : Contents) → Progress entry t 2 s' c' → From this qk_query_2 s' c')
+        → From this qk_reduce_1 s c
+    by_reduce_1 t s c fits now halves onward =
+        let registers = now.registers in
+        run (within 0 (t * 48 + 16) omega (within 0 (t * 48 + 16 + 8) omega (
+            onward _ _ (record {
+                kept = now.kept;
+                registers = omega;
+                has_q = now.has_q;
+                has_k = now.has_k;
+                filled = renewed (t * 48 + 1 * 16 + 8 + 8) (t * 48 + 2 * 16) _ _ _ omega (fills (fills now.filled
+                  (λ k is_in. lower t 1 k _ _ _ _ omega is_in halves))
+                  (λ k is_in. upper t 1 k _ _ _ _ omega is_in halves));
+              }))))
+
+    by_query_1 : (t : ℕ) (s : Registers) (c : Contents)
+        → t < length to / 48 → Progress entry t 1 s c
+        → ((s' : Registers) (c' : Contents) → Progress entry t 2 s' c' → From this qk_query_2 s' c')
+        → From this qk_query_1 s c
+    by_query_1 t s c fits now onward =
+        let registers = now.registers in
+        run (within 1 128 omega (within 2 (t * 128 + 0) omega (within 1 136 omega (within 2 (t * 128 + 8) omega (within 1 144 omega (within 2 (t * 128 + 16) omega (within 1 152 omega (within 2 (t * 128 + 24) omega (within 1 160 omega (within 2 (t * 128 + 32) omega (within 1 168 omega (within 2 (t * 128 + 40) omega (within 1 176 omega (within 2 (t * 128 + 48) omega (within 1 184 omega (within 2 (t * 128 + 56) omega (within 1 192 omega (within 2 (t * 128 + 64) omega (within 1 200 omega (within 2 (t * 128 + 72) omega (within 1 208 omega (within 2 (t * 128 + 80) omega (within 1 216 omega (within 2 (t * 128 + 88) omega (within 1 224 omega (within 2 (t * 128 + 96) omega (within 1 232 omega (within 2 (t * 128 + 104) omega (within 1 240 omega (within 2 (t * 128 + 112) omega (within 1 248 omega (within 2 (t * 128 + 120) omega (
+            by_reduce_1 t _ _ fits (record {
+                kept = now.kept;
+                registers = omega;
+                has_q = now.has_q;
+                has_k = now.has_k;
+                filled = now.filled;
+              })
+              ((λ k is_in. ab_chain t 1 (0 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 128 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 0) _ k now.has_k is_in omega omega) (q_lane c 160 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 32) _ k now.has_k is_in omega omega) (q_lane c 192 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 64) _ k now.has_k is_in omega omega) (q_lane c 224 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 96) _ k now.has_k is_in omega omega)),
+               (λ k is_in. ab_chain t 1 (8 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 136 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 8) _ k now.has_k is_in omega omega) (q_lane c 168 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 40) _ k now.has_k is_in omega omega) (q_lane c 200 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 72) _ k now.has_k is_in omega omega) (q_lane c 232 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 104) _ k now.has_k is_in omega omega)),
+               (λ k is_in. cd_chain t 1 (0 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 144 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 16) _ k now.has_k is_in omega omega) (q_lane c 176 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 48) _ k now.has_k is_in omega omega) (q_lane c 208 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 80) _ k now.has_k is_in omega omega) (q_lane c 240 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 112) _ k now.has_k is_in omega omega)),
+               (λ k is_in. cd_chain t 1 (8 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 152 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 24) _ k now.has_k is_in omega omega) (q_lane c 184 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 56) _ k now.has_k is_in omega omega) (q_lane c 216 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 88) _ k now.has_k is_in omega omega) (q_lane c 248 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 120) _ k now.has_k is_in omega omega)))
+              onward)))))))))))))))))))))))))))))))))
+
+    by_reduce_2 : (t : ℕ) (s : Registers) (c : Contents)
+        → t < length to / 48 → Progress entry t 2 s c
+        → Halves t 2 s
+        → ((s' : Registers) (c' : Contents) → Progress entry (suc t) 0 s' c' → From this qk_row s' c')
+        → From this qk_reduce_2 s c
+    by_reduce_2 t s c fits now halves onward =
+        let registers = now.registers in
+        run (within 0 (t * 48 + 32) omega (within 0 (t * 48 + 32 + 8) omega (
+            onward _ _ (record {
+                kept = now.kept;
+                registers = omega;
+                has_q = now.has_q;
+                has_k = now.has_k;
+                filled = renewed (t * 48 + 2 * 16 + 8 + 8) (suc t * 48 + 0 * 16) _ _ _ omega (fills (fills now.filled
+                  (λ k is_in. lower t 2 k _ _ _ _ omega is_in halves))
+                  (λ k is_in. upper t 2 k _ _ _ _ omega is_in halves));
+              }))))
+
+    by_query_2 : (t : ℕ) (s : Registers) (c : Contents)
+        → t < length to / 48 → Progress entry t 2 s c
+        → ((s' : Registers) (c' : Contents) → Progress entry (suc t) 0 s' c' → From this qk_row s' c')
+        → From this qk_query_2 s c
+    by_query_2 t s c fits now onward =
+        let registers = now.registers in
+        run (within 1 256 omega (within 2 (t * 128 + 0) omega (within 1 264 omega (within 2 (t * 128 + 8) omega (within 1 272 omega (within 2 (t * 128 + 16) omega (within 1 280 omega (within 2 (t * 128 + 24) omega (within 1 288 omega (within 2 (t * 128 + 32) omega (within 1 296 omega (within 2 (t * 128 + 40) omega (within 1 304 omega (within 2 (t * 128 + 48) omega (within 1 312 omega (within 2 (t * 128 + 56) omega (within 1 320 omega (within 2 (t * 128 + 64) omega (within 1 328 omega (within 2 (t * 128 + 72) omega (within 1 336 omega (within 2 (t * 128 + 80) omega (within 1 344 omega (within 2 (t * 128 + 88) omega (within 1 352 omega (within 2 (t * 128 + 96) omega (within 1 360 omega (within 2 (t * 128 + 104) omega (within 1 368 omega (within 2 (t * 128 + 112) omega (within 1 376 omega (within 2 (t * 128 + 120) omega (
+            by_reduce_2 t _ _ fits (record {
+                kept = now.kept;
+                registers = omega;
+                has_q = now.has_q;
+                has_k = now.has_k;
+                filled = now.filled;
+              })
+              ((λ k is_in. ab_chain t 2 (0 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 256 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 0) _ k now.has_k is_in omega omega) (q_lane c 288 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 32) _ k now.has_k is_in omega omega) (q_lane c 320 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 64) _ k now.has_k is_in omega omega) (q_lane c 352 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 96) _ k now.has_k is_in omega omega)),
+               (λ k is_in. ab_chain t 2 (8 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 264 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 8) _ k now.has_k is_in omega omega) (q_lane c 296 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 40) _ k now.has_k is_in omega omega) (q_lane c 328 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 72) _ k now.has_k is_in omega omega) (q_lane c 360 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 104) _ k now.has_k is_in omega omega)),
+               (λ k is_in. cd_chain t 2 (0 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 272 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 16) _ k now.has_k is_in omega omega) (q_lane c 304 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 48) _ k now.has_k is_in omega omega) (q_lane c 336 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 80) _ k now.has_k is_in omega omega) (q_lane c 368 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 112) _ k now.has_k is_in omega omega)),
+               (λ k is_in. cd_chain t 2 (8 + k) k _ _ _ _ _ _ _ _ _ is_in (zeroed _ k is_in) (q_lane c 280 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 24) _ k now.has_k is_in omega omega) (q_lane c 312 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 56) _ k now.has_k is_in omega omega) (q_lane c 344 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 88) _ k now.has_k is_in omega omega) (q_lane c 376 _ k now.has_q is_in omega omega) (k_lane c (t * 128 + 120) _ k now.has_k is_in omega omega)))
+              onward)))))))))))))))))))))))))))))))))
+
+    by_rows : (left t : ℕ) (s : Registers) (c : Contents)
+        → length to / 48 < t + left → Progress entry t 0 s c → From this qk_row s c
+    by_rows zero t s c is_enough now = absurd (omega now.registers)
+    by_rows (suc left) t s c is_enough now =
         let registers = now.registers in
         run
           (λ is_done.
-              let eqT : t ≡ length to / 48 = grind_qf in
-              by_done _ c (record {
-                kept = now.kept;
-                registers = omega;
-                filled = rw (← eqT) now.filled;
-                has_k = now.has_k;
-                qs = record {
-                  q0_0 = now.qs.q0_0;
-                  q0_1 = now.qs.q0_1;
-                  q0_2 = now.qs.q0_2;
-                  q0_3 = now.qs.q0_3;
-                  q0_4 = now.qs.q0_4;
-                  q0_5 = now.qs.q0_5;
-                  q0_6 = now.qs.q0_6;
-                  q0_7 = now.qs.q0_7;
-                  q1_0 = now.qs.q1_0;
-                  q1_1 = now.qs.q1_1;
-                  q1_2 = now.qs.q1_2;
-                  q1_3 = now.qs.q1_3;
-                  q1_4 = now.qs.q1_4;
-                  q1_5 = now.qs.q1_5;
-                  q1_6 = now.qs.q1_6;
-                  q1_7 = now.qs.q1_7;
-                  q2_0 = now.qs.q2_0;
-                  q2_1 = now.qs.q2_1;
-                  q2_2 = now.qs.q2_2;
-                  q2_3 = now.qs.q2_3;
-                  q2_4 = now.qs.q2_4;
-                  q2_5 = now.qs.q2_5;
-                  q2_6 = now.qs.q2_6;
-                  q2_7 = now.qs.q2_7;
-                };
-              }),
+              let last : length to ≡ t * 48 + 0 * 16 = grind_qf in
+              run (now.kept, tt,
+                (λ j is_in. now.filled.below j (omega (is_in, last)) ∙ sym (get_or-tabulated _ wanted j is_in),
+                tt)),
             λ has_more.
               let fits : t < length to / 48 = grind_qf in
-              by_a t _ _ fits
-                (record {
-                  kept = now.kept;
-                  registers = now.registers;
-                  filled = now.filled;
-                  has_k = now.has_k;
-                  qs = record {
-                  q0_0 = now.qs.q0_0;
-                  q0_1 = now.qs.q0_1;
-                  q0_2 = now.qs.q0_2;
-                  q0_3 = now.qs.q0_3;
-                  q0_4 = now.qs.q0_4;
-                  q0_5 = now.qs.q0_5;
-                  q0_6 = now.qs.q0_6;
-                  q0_7 = now.qs.q0_7;
-                  q1_0 = now.qs.q1_0;
-                  q1_1 = now.qs.q1_1;
-                  q1_2 = now.qs.q1_2;
-                  q1_3 = now.qs.q1_3;
-                  q1_4 = now.qs.q1_4;
-                  q1_5 = now.qs.q1_5;
-                  q1_6 = now.qs.q1_6;
-                  q1_7 = now.qs.q1_7;
-                  q2_0 = now.qs.q2_0;
-                  q2_1 = now.qs.q2_1;
-                  q2_2 = now.qs.q2_2;
-                  q2_3 = now.qs.q2_3;
-                  q2_4 = now.qs.q2_4;
-                  q2_5 = now.qs.q2_5;
-                  q2_6 = now.qs.q2_6;
-                  q2_7 = now.qs.q2_7;
-                  };
-                })
-                (record {
-                  ab0 = λ k is_in. simp lane-joined omega;
-                  cd0 = λ k is_in. simp lane-joined omega;
-                  ab1 = λ k is_in. simp lane-joined omega;
-                  cd1 = λ k is_in. simp lane-joined omega;
-                  ab2 = λ k is_in. simp lane-joined omega;
-                  cd2 = λ k is_in. simp lane-joined omega;
-                })
-                (λ s' c' next. by_loop left (suc t) s' c' omega next))
+              by_query_0 t _ _ fits (record {
+                kept = now.kept;
+                registers = omega;
+                has_q = now.has_q;
+                has_k = now.has_k;
+                filled = now.filled;
+              })
+                (λ s1 c1 after_0. by_query_1 t s1 c1 fits after_0
+                  (λ s2 c2 after_1. by_query_2 t s2 c2 fits after_1
+                    (λ s3 c3 next. by_rows left (suc t) s3 c3 omega next))))
 
   pub implements :
       AreValid arguments
@@ -459,68 +303,19 @@ mod _ (to q_packed k_tile : List ℕ) where
     is_valid =
         (tt, ((length-tabulated _ _,
           λ i is_in.
-              let pos32 : 0 < 4294967296 = omega in
-              rw (get_or-tabulated _ wanted i is_in) (mod-lt _ pos32)), tt));
+              let positive : 0 < 4294967296 = omega in
+              rw (get_or-tabulated _ wanted i is_in) (mod-lt _ positive)), tt));
     is_allowed = get_or-tabulated _ wanted;
     is_only = λ _ others fit each.
         let same = is_tabulated _ wanted others.0 fit.1.0.0 each in (refl, λ i. (same i, tt));
     computes = begin omega λ entry known.
         let passes = known.passes in
-        within 1 0 omega (
-        within 1 16 omega (
-        within 1 32 omega (
-        within 1 48 omega (
-        within 1 64 omega (
-        within 1 80 omega (
-        within 1 96 omega (
-        within 1 112 omega (
-        within 1 128 omega (
-        within 1 144 omega (
-        within 1 160 omega (
-        within 1 176 omega (
-        within 1 192 omega (
-        within 1 208 omega (
-        within 1 224 omega (
-        within 1 240 omega (
-        within 1 256 omega (
-        within 1 272 omega (
-        within 1 288 omega (
-        within 1 304 omega (
-        within 1 320 omega (
-        within 1 336 omega (
-        within 1 352 omega (
-        within 1 368 omega (
-          by_loop valid entry omega (suc (length to / 48)) 0 _ _ omega
-            (record {
-              kept = refl;
-              registers = omega;
-              filled = unfilled;
-              has_k = λ _. refl;
-              qs = record {
-                q0_0 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (0 + k) omega));
-                q0_1 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (16 + k) omega));
-                q0_2 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (32 + k) omega));
-                q0_3 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (48 + k) omega));
-                q0_4 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (64 + k) omega));
-                q0_5 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (80 + k) omega));
-                q0_6 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (96 + k) omega));
-                q0_7 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (112 + k) omega));
-                q1_0 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (128 + k) omega));
-                q1_1 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (144 + k) omega));
-                q1_2 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (160 + k) omega));
-                q1_3 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (176 + k) omega));
-                q1_4 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (192 + k) omega));
-                q1_5 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (208 + k) omega));
-                q1_6 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (224 + k) omega));
-                q1_7 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (240 + k) omega));
-                q2_0 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (256 + k) omega));
-                q2_1 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (272 + k) omega));
-                q2_2 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (288 + k) omega));
-                q2_3 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (304 + k) omega));
-                q2_4 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (320 + k) omega));
-                q2_5 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (336 + k) omega));
-                q2_6 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (352 + k) omega));
-                q2_7 = λ k is_in. simp lane-joined (grind_qf only (valid.1.0.1 (368 + k) omega));
-              };
-            })))))))))))))))))))))))));
+        by_rows valid entry omega (suc (length to / 48)) 0 _ _ omega
+          (record {
+            kept = refl;
+            registers = omega;
+            has_q = λ _. refl;
+            has_k = λ _. refl;
+            filled = unfilled;
+          });
   }

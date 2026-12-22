@@ -1,0 +1,264 @@
+-- Modified for rattle-serve kernel proofs and application contracts.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Sums of byte products that stay in lanes of 16 bits until the code widens them once.
+mod ByteSums where
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use right, shifted, sign_extended
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use joined, lane, size16, size32, size8
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from native.Bits use bit_and-div-two-pow, bit_and-le_right, bit_and-mod-two-pow
+from native.Bool use leb
+from native.Nat use mul-add, mul-le-mul, mul-le-mul_left, mul-sub
+from std.Bool use cond, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What a product adds, and what it takes away.
+abbrev pub gain : (a b : ℕ) → ℕ
+gain a b = cond (leb 128 b) 0 (a * b)
+
+abbrev pub loss : (a b : ℕ) → ℕ
+loss a b = cond (leb 128 b) (a * (256 - b)) 0
+
+abbrev pub carry : (a b : ℕ) → ℕ
+carry a b = cond (leb 128 b) a 0
+
+pub split : (a b : ℕ) → b < 256
+    → a * sign_extended size8 size32 b + loss a b ≡ gain a b + 4294967296 * carry a b
+split a b is_byte = grind (mul-add a b 4294967040, mul-sub a 256 b, mul-le-mul_left {m = b} {n = 256} a)
+
+pub gain-le : (m a b : ℕ) → a ≤ m → b < 256 → gain a b ≤ m * 128
+gain-le m a b is_low is_byte = grind mul-le-mul
+
+pub loss-le : (m a b : ℕ) → a ≤ m → b < 256 → loss a b ≤ m * 128
+loss-le m a b is_low is_byte = grind mul-le-mul
+
+-- A lane of 16 bits that holds a sum whose size is at most `bound`, either way.
+pub record IsNear (bound value sum : ℕ) : Type 0 where
+  pub fits : value < 65536
+  pub near : (value + bound) % 65536 ≤ 2 * bound
+  pub extends : sign_extended size16 size32 value ≡ sum % 4294967296
+
+pub near-add : {b1 v1 s1 b2 v2 s2 : ℕ}
+    → IsNear b1 v1 s1 → IsNear b2 v2 s2 → b1 + b2 < 32768
+    → IsNear (b1 + b2) ((v1 + v2) % 65536) (s1 + s2)
+near-add one two is_small = record {
+  fits = omega;
+  near = omega (one, two);
+  extends = grind (one.fits, one.near, one.extends, two.fits, two.near, two.extends);
+}
+
+nibble-mask : (k : ℕ) → k < 4 → 252645135 / 2 ^ (8 * k) % 256 ≡ 15
+nibble-mask zero _ = refl
+nibble-mask (suc zero) _ = refl
+nibble-mask (suc (suc zero)) _ = refl
+nibble-mask (suc (suc (suc zero))) _ = refl
+nibble-mask (suc (suc (suc (suc k)))) is_in = absurd omega
+
+pub nibble : (x k : ℕ) → k < 4 → lane size8 k (bit_and x 252645135) ≤ 15
+unfolding lane
+nibble x k is_in = 
+    let mask : 252645135 / 2 ^ (8 * k) % 256 ≡ 15 = nibble-mask k is_in in
+    rw (bit_and-div-two-pow (8 * k) x 252645135, bit_and-mod-two-pow 8)
+      (omega (bit_and-le_right (x / 2 ^ (8 * k) % 256) (252645135 / 2 ^ (8 * k) % 256), mask))
+
+clamped : (m p0 p1 c0 c1 g0 g1 l0 l1 : ℕ) → m < 128
+    → p0 + l0 ≡ g0 + 4294967296 * c0 → p1 + l1 ≡ g1 + 4294967296 * c1
+    → g0 ≤ m * 128 → g1 ≤ m * 128 → l0 ≤ m * 128 → l1 ≤ m * 128
+    → IsNear (m * 256) (V.nearest true size16 ((0 + p0 + p1) % 4294967296) % 65536) (0 + p0 + p1)
+clamped m p0 p1 c0 c1 g0 g1 l0 l1 is_small s0 s1 gain0 gain1 loss0 loss1 = record {
+  fits = omega;
+  near = grind;
+  extends = grind;
+}
+
+pub whole-mask : (x : ℕ) → bit_and x 252645135 % 4294967296 ≡ bit_and x 252645135
+whole-mask x = omega (bit_and-le_right x 252645135)
+
+-- The two products of one lane of 16 bits, which are at most `m` times 128 each.
+abbrev pub pair_of : (a b : ℕ) → ℕ
+pair_of a b = V.total 2 λ k. lane size8 k a * sign_extended size8 size32 (lane size8 k b)
+
+pub near-products : (m a b : ℕ) → lane size8 0 a ≤ m → lane size8 1 a ≤ m → m < 128
+    → IsNear (m * 256) (V.on_integers V.byte_products size16 a b % 65536) (pair_of a b)
+near-products m a b low high is_small =
+    let b0 = lane-lt size8 0 b in
+    let b1 = lane-lt size8 1 b in
+    let s0 = split (lane size8 0 a) (lane size8 0 b) b0 in
+    let s1 = split (lane size8 1 a) (lane size8 1 b) b1 in
+    let g0 = gain-le m (lane size8 0 a) (lane size8 0 b) low b0 in
+    let g1 = gain-le m (lane size8 1 a) (lane size8 1 b) high b1 in
+    let l0 = loss-le m (lane size8 0 a) (lane size8 0 b) low b0 in
+    let l1 = loss-le m (lane size8 1 a) (lane size8 1 b) high b1 in
+    clamped _ _ _ _ _ _ _ _ _ is_small s0 s1 g0 g1 l0 l1
+
+-- Widening by ones adds the two lanes of 16 bits.
+by_ones : (x y : ℕ)
+    → 0 + x * sign_extended size16 size32 (lane size16 0 65537)
+        + y * sign_extended size16 size32 (lane size16 1 65537)
+      ≡ x * 1 + y * 1
+unfolding lane
+by_ones x y = omega
+
+pub near-widened : {b1 v1 s1 b2 v2 s2 : ℕ} → IsNear b1 v1 s1 → IsNear b2 v2 s2
+    → (sign_extended size16 size32 v1 * 1 + sign_extended size16 size32 v2 * 1) % 4294967296
+      ≡ (s1 + s2) % 4294967296
+near-widened one two = grind_qf (one.extends, two.extends)
+
+-- ## Whole vectors
+--
+-- `sums k j` is what half `j` of the lane `k` of 32 bits holds.
+
+abbrev pub IsHeld : (bound vector : ℕ) (sums : (k j : ℕ) → ℕ) → Type 0
+IsHeld bound vector sums =
+    (k : ℕ) → k < 8 → (j : ℕ) → j < 2 → IsNear bound (lane size16 (2 * k + j) vector) (sums k j)
+
+abbrev pub half_of : (x y j : ℕ) → ℕ
+half_of x y j = pair_of (lane size16 j x) (lane size16 j y)
+
+pub halves : (x y : ℕ) → half_of x y 0 + half_of x y 1 ≡ W.byte_products x y
+halves x y = rw (lane-lane size8 size16 2 0 0 x refl omega, lane-lane size8 size16 2 1 0 x refl omega,
+    lane-lane size8 size16 2 0 1 x refl omega, lane-lane size8 size16 2 1 1 x refl omega,
+    lane-lane size8 size16 2 0 0 y refl omega, lane-lane size8 size16 2 1 0 y refl omega,
+    lane-lane size8 size16 2 0 1 y refl omega, lane-lane size8 size16 2 1 1 y refl omega) omega
+
+abbrev pub multiplied : (a b : ℕ) → ℕ
+multiplied a b =
+    joined size16 16 λ k. V.on_integers V.byte_products size16 (lane size16 k a) (lane size16 k b)
+
+abbrev pub added : (a b : ℕ) → ℕ
+added a b = joined size16 16 λ k. V.on_integers V.sum size16 (lane size16 k a) (lane size16 k b)
+
+abbrev pub widened : (a b : ℕ) → ℕ
+widened a b =
+    joined size32 8 λ k. V.on_integers V.signed_products size32 (lane size32 k a) (lane size32 k b)
+
+abbrev pub masked_by : (a b : ℕ) → ℕ
+masked_by a b =
+    joined size32 8 λ k. V.on_integers V.both_bits size32 (lane size32 k a) (lane size32 k b)
+
+pub held-products : (m a b : ℕ)
+    → ((k : ℕ) → k < 8 → (i : ℕ) → i < 4 → lane size8 i (lane size32 k a) ≤ m)
+    → m < 128
+    → IsHeld (m * 256) (multiplied a b) λ k j. half_of (lane size32 k a) (lane size32 k b) j
+held-products m a b bytes is_small k is_in j is_half =
+    let part : (i : ℕ) → i < 2 → lane size8 i (lane size16 j (lane size32 k a)) ≤ m = λ i is_low.
+      rw (lane-lane size8 size16 2 i j (lane size32 k a) refl is_low)
+        (bytes k is_in (2 * j + i) omega) in
+    rw (lane-joined size16 (2 * k + j) 16 _ omega,
+        ← lane-lane size16 size32 2 j k a refl is_half, ← lane-lane size16 size32 2 j k b refl is_half)
+      (near-products m _ _ (part 0 omega) (part 1 omega) is_small)
+
+pub held-added : {b1 v1 b2 v2 : ℕ} {s1 s2 : (k j : ℕ) → ℕ}
+    → IsHeld b1 v1 s1 → IsHeld b2 v2 s2 → b1 + b2 < 32768
+    → IsHeld (b1 + b2) (added v1 v2) λ k j. s1 k j + s2 k j
+held-added one two is_small k is_in j is_half =
+    rw (lane-joined size16 (2 * k + j) 16 _ omega)
+      (near-add (one k is_in j is_half) (two k is_in j is_half) is_small)
+
+abbrev pub AreAll : (value vector : ℕ) → Type 0
+AreAll value vector = (k : ℕ) → k < 8 → lane size32 k vector ≡ value
+
+pub held-widened : {bound vector ones : ℕ} {sums : (k j : ℕ) → ℕ}
+    → IsHeld bound vector sums → AreAll 65537 ones
+    → (k : ℕ) → k < 8
+    → lane size32 k (widened vector ones) ≡ (sums k 0 + sums k 1) % 4294967296
+held-widened {vector = v} held ones k is_in =
+    rw (lane-joined size32 k 8 _ is_in, ones k is_in,
+        lane-lane size16 size32 2 0 k v refl omega, lane-lane size16 size32 2 1 k v refl omega,
+        by_ones (sign_extended size16 size32 (lane size16 (2 * k + 0) v))
+          (sign_extended size16 size32 (lane size16 (2 * k + 1) v)))
+      (near-widened (held k is_in 0 omega) (held k is_in 1 omega))
+
+pub held-nibbles : (a mask b : ℕ) → AreAll 252645135 mask
+    → IsHeld 3840 (multiplied (masked_by a mask) b)
+        λ k j. half_of (lane size32 k (masked_by a mask)) (lane size32 k b) j
+held-nibbles a mask b all = held-products 15 (masked_by a mask) b
+    (λ k is_in i is_byte. rw (lane-joined size32 k 8 _ is_in, all k is_in)
+      (rw (whole-mask (lane size32 k a)) (nibble (lane size32 k a) i is_byte))) omega
+
+-- The eight products of one row of a block, in the order that the code adds them.
+pub eight : (t0 t1 t2 t3 t4 t5 t6 t7 l0 h0 l1 h1 l2 h2 l3 h3 l4 h4 l5 h5 l6 h6 l7 h7 : ℕ)
+    → l0 + h0 ≡ t0 → l1 + h1 ≡ t1 → l2 + h2 ≡ t2 → l3 + h3 ≡ t3
+    → l4 + h4 ≡ t4 → l5 + h5 ≡ t5 → l6 + h6 ≡ t6 → l7 + h7 ≡ t7
+    → ((((((((l0 + l1) + l2) + l3) + l4) + l5) + l6) + l7)
+        + (((((((h0 + h1) + h2) + h3) + h4) + h5) + h6) + h7)) % 4294967296
+      ≡ ((((((((0 + t0) % 4294967296 + t1) % 4294967296 + t2) % 4294967296 + t3) % 4294967296
+          + t4) % 4294967296 + t5) % 4294967296 + t6) % 4294967296 + t7) % 4294967296
+eight t0 t1 t2 t3 t4 t5 t6 t7 l0 h0 l1 h1 l2 h2 l3 h3 l4 h4 l5 h5 l6 h6 l7 h7
+    e0 e1 e2 e3 e4 e5 e6 e7 = omega
+
+abbrev pub moved : ℕ → ℕ
+moved a = joined size32 8 λ k. shifted right size32 (lane size32 k a) 4
+
+-- Four vectors of nibbles, the low ones by `y0` to `y3` and the high ones by `y4` to `y7`.
+pub nibble-row : (w0 w1 w2 w3 y0 y1 y2 y3 y4 y5 y6 y7 mask ones : ℕ)
+    → AreAll 252645135 mask → AreAll 65537 ones
+    → (k : ℕ) → k < 8
+    → lane size32 k (widened (added (added (added (added (added (added (added (multiplied (masked_by w0 mask) y0) (multiplied (masked_by (moved w0) mask) y4)) (multiplied (masked_by w1 mask) y1)) (multiplied (masked_by (moved w1) mask) y5)) (multiplied (masked_by w2 mask) y2)) (multiplied (masked_by (moved w2) mask) y6)) (multiplied (masked_by w3 mask) y3)) (multiplied (masked_by (moved w3) mask) y7)) ones)
+      ≡ ((((((((((((((((0 + (W.byte_products (lane size32 k (masked_by w0 mask)) (lane size32 k y0))) % 4294967296) + (W.byte_products (lane size32 k (masked_by (moved w0) mask)) (lane size32 k y4))) % 4294967296) + (W.byte_products (lane size32 k (masked_by w1 mask)) (lane size32 k y1))) % 4294967296) + (W.byte_products (lane size32 k (masked_by (moved w1) mask)) (lane size32 k y5))) % 4294967296) + (W.byte_products (lane size32 k (masked_by w2 mask)) (lane size32 k y2))) % 4294967296) + (W.byte_products (lane size32 k (masked_by (moved w2) mask)) (lane size32 k y6))) % 4294967296) + (W.byte_products (lane size32 k (masked_by w3 mask)) (lane size32 k y3))) % 4294967296) + (W.byte_products (lane size32 k (masked_by (moved w3) mask)) (lane size32 k y7))) % 4294967296)
+nibble-row w0 w1 w2 w3 y0 y1 y2 y3 y4 y5 y6 y7 mask ones masks are_ones k is_in =
+    held-widened (held-added (held-added (held-added (held-added (held-added (held-added (held-added (held-nibbles w0 mask y0 masks) (held-nibbles (moved w0) mask y4 masks) omega) (held-nibbles w1 mask y1 masks) omega) (held-nibbles (moved w1) mask y5 masks) omega) (held-nibbles w2 mask y2 masks) omega) (held-nibbles (moved w2) mask y6 masks) omega) (held-nibbles w3 mask y3 masks) omega) (held-nibbles (moved w3) mask y7 masks) omega) are_ones k is_in
+    ∙ eight _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+        (halves (lane size32 k (masked_by w0 mask)) (lane size32 k y0)) (halves (lane size32 k (masked_by (moved w0) mask)) (lane size32 k y4)) (halves (lane size32 k (masked_by w1 mask)) (lane size32 k y1)) (halves (lane size32 k (masked_by (moved w1) mask)) (lane size32 k y5)) (halves (lane size32 k (masked_by w2 mask)) (lane size32 k y2)) (halves (lane size32 k (masked_by (moved w2) mask)) (lane size32 k y6)) (halves (lane size32 k (masked_by w3 mask)) (lane size32 k y3)) (halves (lane size32 k (masked_by (moved w3) mask)) (lane size32 k y7))
+
+-- The same sums, once the lanes of both factors are known.
+pub held-low : (a mask b y : ℕ) (x : ℕ → ℕ) → AreAll 252645135 mask
+    → ((k : ℕ) → k < 8 → lane size32 k a ≡ x k) → AreAll y b
+    → IsHeld 3840 (multiplied (masked_by a mask) b) λ k j. half_of (bit_and (x k) 252645135) y j
+held-low a mask b y x masks same_a same_b k is_in j is_half =
+    let same : lane size32 k (masked_by a mask) ≡ bit_and (x k) 252645135 =
+      rw (lane-joined size32 k 8 _ is_in, masks k is_in, same_a k is_in) (whole-mask (x k)) in
+    rw (← same, ← same_b k is_in) (held-nibbles a mask b masks k is_in j is_half)
+
+pub held-high : (a mask b y : ℕ) (x : ℕ → ℕ) → AreAll 252645135 mask
+    → ((k : ℕ) → k < 8 → lane size32 k a ≡ x k) → AreAll y b
+    → IsHeld 3840 (multiplied (masked_by (moved a) mask) b)
+        λ k j. half_of (bit_and (x k / 16) 252645135) y j
+held-high a mask b y x masks same_a =
+    held-low (moved a) mask b y (λ k. x k / 16) masks λ k is_in.
+      rw (lane-joined size32 k 8 _ is_in, ← same_a k is_in) (omega (lane-lt size32 k a))
+
+-- ## Codes below 64
+--
+-- Two of their products, but not four, fit a lane of 16 bits.
+abbrev pub IsNarrow : (word : ℕ) → Type 0
+IsNarrow word = (i : ℕ) → i < 4 → lane size8 i word ≤ 63
+
+pub held-narrow : (a b y : ℕ) (x : ℕ → ℕ)
+    → ((k : ℕ) → k < 8 → lane size32 k a ≡ x k) → ((k : ℕ) → k < 8 → IsNarrow (x k)) → AreAll y b
+    → IsHeld 16128 (multiplied a b) λ k j. half_of (x k) y j
+held-narrow a b y x same_a narrow same_b k is_in j is_half =
+    rw (← same_a k is_in, ← same_b k is_in)
+      (held-products 63 a b (λ k is_in i is_byte. rw (same_a k is_in) (narrow k is_in i is_byte)) omega
+        k is_in j is_half)
+
+-- Two groups of weights, widened.
+pub two_groups : (a0 b0 a1 b1 y0 y1 ones : ℕ) (x0 x1 : ℕ → ℕ)
+    → ((k : ℕ) → k < 8 → lane size32 k a0 ≡ x0 k) → ((k : ℕ) → k < 8 → lane size32 k a1 ≡ x1 k)
+    → ((k : ℕ) → k < 8 → IsNarrow (x0 k)) → ((k : ℕ) → k < 8 → IsNarrow (x1 k))
+    → AreAll y0 b0 → AreAll y1 b1 → AreAll 65537 ones
+    → (k : ℕ) → k < 8
+    → lane size32 k (widened (added (multiplied a0 b0) (multiplied a1 b1)) ones)
+      ≡ (W.byte_products (x0 k) y0 + W.byte_products (x1 k) y1) % 4294967296
+two_groups a0 b0 a1 b1 y0 y1 ones x0 x1 is_a0 is_a1 narrow0 narrow1 is_b0 is_b1 are_ones k is_in =
+    held-widened (held-added (held-narrow a0 b0 y0 x0 is_a0 narrow0 is_b0) (held-narrow a1 b1 y1 x1 is_a1 narrow1 is_b1) omega) are_ones k is_in
+    ∙ regrouped _ _ _ _ _ _ (halves (x0 k) y0) (halves (x1 k) y1)
+  where
+    regrouped : (l0 h0 l1 h1 t0 t1 : ℕ) → l0 + h0 ≡ t0 → l1 + h1 ≡ t1
+        → ((l0 + l1) + (h0 + h1)) % 4294967296 ≡ (t0 + t1) % 4294967296
+    regrouped l0 h0 l1 h1 t0 t1 e0 e1 = omega
+
+abbrev pub summed : (a b : ℕ) → ℕ
+summed a b = joined size32 8 λ k. V.on_integers V.sum size32 (lane size32 k a) (lane size32 k b)
+
+-- A first term and four groups, as the code adds them and as the contract does.
+pub four : (first s0 w0 w1 t0 t1 t2 t3 k : ℕ) → k < 8
+    → lane size32 k s0 ≡ first
+    → lane size32 k w0 ≡ (t0 + t1) % 4294967296 → lane size32 k w1 ≡ (t2 + t3) % 4294967296
+    → lane size32 k (summed (summed s0 w0) w1)
+      ≡ ((((first + t0) % 4294967296 + t1) % 4294967296 + t2) % 4294967296 + t3) % 4294967296
+four first s0 w0 w1 t0 t1 t2 t3 k is_in is_first is_0 is_1 =
+    rw (lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in, is_first, is_0, is_1) omega

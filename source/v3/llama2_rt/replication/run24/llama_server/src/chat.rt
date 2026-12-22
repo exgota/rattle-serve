@@ -201,8 +201,11 @@ pub fn prompt(table:&Vocabulary<'_>,config:&ModelConfig,req:&Request,stamp:u64,p
         instructions(&mut text,req,false,explicit_format);
         encode(table,&text,&mut ids)?;
         ids.push(128009);
+        // The templates keep a later system message in its place, which also
+        // leaves the cached prefix before it unchanged.
+        let mut leading=system;
         for msg in &req.messages {
-            if msg.role.as_slice()==b"system" { continue; }
+            if leading { leading=false; continue; }
             if msg.role.as_slice()==b"tool" { header(table,b"ipython",&mut ids)?; }
             else { header(table,&msg.role,&mut ids)?; }
             text.clear(); text.extend_from_slice(b"\n\n");
@@ -248,7 +251,7 @@ pub fn prompt(table:&Vocabulary<'_>,config:&ModelConfig,req:&Request,stamp:u64,p
         while let Some(msg)=req.messages.get(index) {
             let position=index;
             index=index.checked_add(1)?;
-            if msg.role.as_slice()==b"system" { continue; }
+            if system && position==0 { continue; }
             ids.push(151644);
             let mut text=Vec::new();
             if msg.role.as_slice()==b"tool" {

@@ -5,7 +5,7 @@ rattle_library(
     visibility = ["//llama2_rt:__subpackages__"],
     deps = [
         "//library/std",
-        "//llama2_rt/replication/run29_v05/v3/llama2_rt/llama2_kernels",
-        "//llama2_rt/replication/run29_v05/v3/llama2_rt/llama2_quantized_format",
+        "//llama2_rt/replication/run30_v07/v3/llama2_rt/llama2_kernels",
+        "//llama2_rt/replication/run30_v07/v3/llama2_rt/llama2_quantized_format",
     ],
 )

@@ -1,0 +1,30 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 9] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[7 / 9] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile; 0s processwrapper-sandbox
+ERROR: /home/boxes/v07_unified/_mut_stage/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile/BUILD.bazel:2:15: Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name half_tile --output bazel-out/k8-fastbuild/bin/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile/half_tile.theorem ... (remaining 122 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `omega`: the part `.3` of the goal does not follow from what it read. All of that holds, and the part fails, at `(not shown: writing it out takes more than 65536 steps. antt prints a top-level definition by its name, so moving a part that repeats into one may make it small enough)`
+  --> llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile/proofs/Widen.antt:73:37
+   |
+73 |                         registers = omega;
+   |                                     ^^^^^
+      = 16, `length to` = 32, `left` = 32, `s.general rsi` = 32, `length from` = 32, `length to / 32` = 1, and 0 for every other atom. By "the goal" is meant that part, `(not shown: writing it out takes more than 65536 steps. antt prints a top-level definition by its name, so moving a part that repeats into one may make it small enough)`
+      (what `p.3` proves if `p` proves the goal). It read 24 hypotheses about numbers, 22 of them from the fields of hypotheses that are records. 2 of them have no atom in common with the goal, directly or through others, and are not absurd by themselves. It passed over 11 in reach that it does not read. That part is statement 4 of the 6 that the whole goal comes to; those before it are proved. A
+        fact that it needs may stand in no hypothesis: hand it over in the list, `omega h`
+      `grind` with the same list may prove it: it also splits on the premise of a hypothesis, opens more records and compares products by their factors; if `std.Bool.not (native.Bool.ltb (RattleAssembly.Operands.low_part (RattleAssembly.Operands.size_of RattleAssembly.Operands…` is needed, list by its name a lemma from such an equation to `≤`, `<`, `≡` or `≢` between numbers: `omega` does not
+        read the equation, and takes such a lemma as a rule
+      these don't unfold here, and an `unfolding` line may name them: `RattleAssembly.State.joined`, `lane`, `RattleAssembly.Vector.with_bits`, `RattleAssembly.Proofs.Running.stored`
+      (to paste this, add: from Prim.Native.Nat use ◌/◌; from RattleGenerated.Prelude use not)
+
+found 1 error
+Target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 2.831s, Critical Path: 2.67s
+INFO: 7 processes: 1 action cache hit, 2 internal, 5 processwrapper-sandbox.
+ERROR: Build did NOT complete successfully

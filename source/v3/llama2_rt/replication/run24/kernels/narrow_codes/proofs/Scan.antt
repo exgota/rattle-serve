@@ -1,0 +1,250 @@
+-- Modified for rattle-serve kernel proofs and application contracts.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `are_narrow`'s code meets its contract.
+from RattleGenerated.Prelude use ThisTarget, ◌↔◌
+mod Scan {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, boolean, passed, scalar_of, shared_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Operands use is_negative
+from RattleAssembly.Proofs.Bits use with_bits-cong
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined, lane-lt
+from RattleAssembly.Proofs.Masks use has_bit-with_bits, with_bits-lt
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, joined, lane, rax, rdi, rsi, size32
+use RattleAssembly.Vector as V
+from RattleAssembly.Wide use has_bit
+use Rattle.narrow_codes.crate.assembly as assembly
+from Rattle.narrow_codes.specs use AreNarrow, IsNarrow, blocks, finish, narrow
+from native.Bits use bit_and-le_right, bit_and-bit_or_distrib_right, bit_or-eq-zero_iff, bit_or-lt-two-pow, bit_xor_self
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+first_word : (x : ℕ) → lane size32 0 x ≡ x % 4294967296
+first_word x = lane-first size32 0 x omega
+
+either_narrow : (a b : ℕ) → a < 4294967296 → b < 4294967296
+    → IsNarrow (bit_or a b % 4294967296) ↔ (IsNarrow a × IsNarrow b)
+either_narrow a b is_a is_b =
+    let whole : bit_or a b % 4294967296 ≡ bit_or a b = omega (bit_or-lt-two-pow 32 a b is_a is_b) in
+    let both : bit_and (bit_or a b) 3233857728 ≡ bit_or (bit_and a 3233857728) (bit_and b 3233857728) =
+      bit_and-bit_or_distrib_right a b 3233857728 in
+    let parts = bit_or-eq-zero_iff (bit_and a 3233857728) (bit_and b 3233857728) in
+    rw (whole, both) parts
+
+cleared : (vector k : ℕ) → k < 8
+    → lane size32 k (joined size32 8 λ k. V.on_integers V.differing_bits size32 (lane size32 k vector) (lane size32 k vector)) ≡ 0
+cleared vector k is_in = rw (lane-joined size32 k 8 _ is_in, bit_xor_self (lane size32 k vector)) refl
+
+ones : V.with_bits 8 (λ _. true) ≡ 255
+unfolding V.with_bits
+ones = refl
+
+is_one : (answer : Bool) → answer ≡ true → ◌≡◌ {A = ℕ} 1 (cond answer 1 0)
+is_one answer holds = grind_qf only holds
+
+is_nought : (answer : Bool) → (answer ≡ true → ⊥) → ◌≡◌ {A = ℕ} 0 (cond answer 1 0)
+is_nought true fails = absurd (fails refl)
+is_nought false _ = refl
+
+is_full_mask : (n : ℕ) → n < 256 → not (ltb (n % 4294967296) 255) ≡ true → 255 ≤ n
+is_full_mask n is_small above = grind_qf
+
+is_partial_mask : (n : ℕ) → n < 256 → not (ltb (n % 4294967296) 255) ≡ false → n < 255
+is_partial_mask n is_small below = grind_qf
+
+-- The bits that no narrow word has, in each lane, and no bits.
+abbrev codes : ℕ
+codes = joined size32 8 λ _. lane size32 0 3233857728
+
+abbrev none_set : ℕ
+none_set = joined size32 8 λ k. V.on_integers V.differing_bits size32 (lane size32 k codes) (lane size32 k codes)
+
+same_truth : (a b : Bool) → (a ≡ true → b ≡ true) → (b ≡ true → a ≡ true) → a ≡ b
+same_truth true true _ _ = refl
+same_truth false false _ _ = refl
+same_truth true false forth _ = sym (forth refl)
+same_truth false true _ back = back refl
+
+all_narrow : List ℕ → Bool
+all_narrow [] = true
+all_narrow (word ∷ rest) = eqb (bit_and word 3233857728) 0 && all_narrow rest
+
+all_narrow_iff : (words : List ℕ) → (all_narrow words ≡ true) ↔ AreNarrow words
+unfolding all_narrow
+all_narrow_iff [] = (λ _ i is_in. absurd omega, λ _. refl)
+all_narrow_iff (word ∷ rest) =
+    let later = all_narrow_iff rest in
+    (λ is_all i is_in. by_place later.0 is_all i is_in,
+      λ all.
+        let first : bit_and word 3233857728 ≡ 0 = all 0 omega in
+        let others = later.1 (λ i is_in. all (suc i) omega) in
+        grind_qf only (first, others))
+  where
+    by_place : ((all_narrow rest ≡ true) → AreNarrow rest) → (all_narrow (word ∷ rest) ≡ true) → (i : ℕ) → i < length (word ∷ rest)
+        → IsNarrow (get_or (word ∷ rest) i 0)
+    by_place _ is_all zero _ = grind_qf only is_all
+    by_place later is_all (suc i) is_in =
+        let tail : all_narrow rest ≡ true = grind_qf only is_all in
+        later tail i omega
+
+mod _ (words : List ℕ) where
+  -- The vector is narrow where every word so far in that lane is.
+  abbrev Seen : (count vector : ℕ) → Type 0
+  Seen count vector = (k : ℕ) → k < 8
+      → IsNarrow (lane size32 k vector) ↔ ((j : ℕ) → j < count → IsNarrow (get_or words (8 * j + k) 0))
+
+  more : (count after vector next : ℕ) → after ≡ suc count → Seen count vector
+      → ((k : ℕ) → k < 8 → lane size32 k next ≡ get_or words (8 * count + k) 0)
+      → Seen after (joined size32 8 λ k. V.on_integers V.any_bits size32 (lane size32 k vector) (lane size32 k next))
+  more count after vector next is_after seen same k is_in =
+      rw (lane-joined size32 k 8 _ is_in)
+        (let both = either_narrow (lane size32 k vector) (lane size32 k next) (lane-lt size32 k vector) (lane-lt size32 k next) in
+         (λ narrow j is_before. grind ((both.0 narrow).1, (seen k is_in).0 (both.0 narrow).0 j, same k is_in),
+          λ all. both.1 ((seen k is_in).1 (λ j is_before. all j omega), rw (same k is_in) (all count omega))))
+
+
+  all_set : (k : ℕ) → k < 8 → has_bit 255 k ≡ true
+  all_set zero _ = refl
+  all_set (suc zero) _ = refl
+  all_set (suc (suc zero)) _ = refl
+  all_set (suc (suc (suc zero))) _ = refl
+  all_set (suc (suc (suc (suc zero)))) _ = refl
+  all_set (suc (suc (suc (suc (suc zero))))) _ = refl
+  all_set (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+  all_set (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+  all_set (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) is_in = absurd omega
+
+  -- The signs of the comparison are all set where every lane is narrow.
+  abbrev signs_of : (vector mask clear : ℕ) → ℕ
+  signs_of vector mask clear =
+      V.with_bits 8 λ k. is_negative size32 (lane size32 k
+        (joined size32 8 λ k. V.on_integers V.are_equal size32
+          (lane size32 k (joined size32 8 λ k. V.on_integers V.both_bits size32 (lane size32 k vector) (lane size32 k mask)))
+          (lane size32 k clear)))
+
+  sign_is : (vector mask clear k : ℕ) → k < 8
+      → lane size32 k mask ≡ 3233857728 → lane size32 k clear ≡ 0
+      → is_negative size32 (lane size32 k
+          (joined size32 8 λ k. V.on_integers V.are_equal size32
+            (lane size32 k (joined size32 8 λ k. V.on_integers V.both_bits size32 (lane size32 k vector) (lane size32 k mask)))
+            (lane size32 k clear)))
+        ≡ eqb (bit_and (lane size32 k vector) 3233857728) 0
+  sign_is vector mask clear k is_in is_mask is_zero =
+      let small : bit_and (lane size32 k vector) 3233857728 % 4294967296 ≡ bit_and (lane size32 k vector) 3233857728 =
+        omega (bit_and-le_right (lane size32 k vector) 3233857728) in
+      rw (lane-joined size32 k 8 _ is_in, lane-joined size32 k 8 _ is_in, is_mask, is_zero, small) grind_qf
+
+  signs_narrow : (count vector mask clear : ℕ) → Seen count vector
+      → ((k : ℕ) → k < 8 → lane size32 k mask ≡ 3233857728) → ((k : ℕ) → k < 8 → lane size32 k clear ≡ 0)
+      → length words ≡ 8 * count
+      → (255 ≤ signs_of vector mask clear) ↔ AreNarrow words
+  signs_narrow count vector mask clear seen is_mask is_zero whole =
+      (λ is_full i is_in.
+          let k_in : i % 8 < 8 = omega in
+          let full : signs_of vector mask clear ≡ 255 = omega (with_bits-lt 8 λ k. is_negative size32 (lane size32 k
+            (joined size32 8 λ k. V.on_integers V.are_equal size32
+              (lane size32 k (joined size32 8 λ k. V.on_integers V.both_bits size32 (lane size32 k vector) (lane size32 k mask)))
+              (lane size32 k clear)))) in
+          let bit = sym (has_bit-with_bits 8 _ (i % 8) k_in) ∙ ap (λ n. has_bit n (i % 8)) full ∙ all_set (i % 8) k_in in
+          let zero_there : bit_and (lane size32 (i % 8) vector) 3233857728 ≡ 0 =
+            grind_qf only (sign_is vector mask clear (i % 8) k_in (is_mask _ k_in) (is_zero _ k_in), bit) in
+          let place : 8 * (i / 8) + i % 8 ≡ i = omega in
+          rw (← place) (rw place (ap (λ n. bit_and (get_or words n 0) 3233857728) (sym place) ∙ (seen (i % 8) k_in).0 zero_there (i / 8) omega)),
+        λ all.
+          let full : signs_of vector mask clear ≡ V.with_bits 8 λ _. true =
+            with_bits-cong 8 _ _ λ k is_in.
+              let zero_there : bit_and (lane size32 k vector) 3233857728 ≡ 0 =
+                (seen k is_in).1 (λ j is_before. all (8 * j + k) omega) in
+              sign_is vector mask clear k is_in (is_mask k is_in) (is_zero k is_in) ∙ grind_qf only zero_there in
+          rw (full, ones) omega)
+
+  abbrev pub arguments : List Argument
+  arguments = [ shared_slice (unsigned size32) words ]
+
+  record Progress (entry : Entry) (i count : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rsi ≡ length words)
+        × (s.general rax ≡ i)
+        × (i ≡ 8 * count)
+        × (i % 64 ≡ 0)
+        × i ≤ length words
+    has_words : (j : ℕ) → c 0 j ≡ get_or words j 0
+    seen : Seen count (s.vector 0)
+
+  mod _ (valid : AreValid arguments) (entry : Entry) (answer : Bool)
+      (is_answer : (answer ≡ true) ↔ AreNarrow words)
+      (bounds : (length words % 64 ≡ 0) × entry.general rdi + 4 * length words < 2 ^ 64) where
+    abbrev this : Job
+    this = job (assembly.are_narrow-body {𝓁}).code (passed arguments tt) (some (scalar_of boolean answer)) entry
+
+    word_lane : (c : Contents) → ((j : ℕ) → c 0 j ≡ get_or words j 0)
+        → (first index : ℕ) → first ≡ index → index + 8 ≤ length words
+        → (k : ℕ) → k < 8 → lane size32 k (joined size32 8 λ k. c 0 (first + k)) ≡ get_or words (index + k) 0
+    word_lane c has_words first index same fits k is_in =
+        rw (lane-joined size32 k 8 _ is_in, same, has_words (index + k)) (grind_qf only (valid.0.1 (index + k) omega))
+
+    by_blocks : (left i count : ℕ) (s : Registers) (c : Contents)
+        → length words < i + left
+        → Progress entry i count s c
+        → From this blocks s c
+    by_blocks zero i count s c is_enough now = absurd (omega now.registers)
+    by_blocks (suc left) i count s c is_enough now =
+        let registers = now.registers in
+        run
+          (λ is_done.
+              let last : length words ≡ i = grind_qf in
+              let decided : (255 ≤ signs_of (s.vector 0) codes none_set) ↔ AreNarrow words =
+                signs_narrow count (s.vector 0) codes none_set now.seen
+                  (λ k is_in. simp (lane-joined, first_word) refl) (cleared codes) (omega last) in
+              let is_small = with_bits-lt 8 λ k. is_negative size32 (lane size32 k
+                (joined size32 8 λ k. V.on_integers V.are_equal size32
+                  (lane size32 k (joined size32 8 λ k. V.on_integers V.both_bits size32 (lane size32 k (s.vector 0)) (lane size32 k codes)))
+                  (lane size32 k none_set))) in
+              run
+                (λ is_full. run (now.kept,
+                    is_one answer (is_answer.1 (decided.0 (is_full_mask _ is_small is_full))), tt),
+                  λ is_partial. (now.kept,
+                    is_nought answer (λ holds. absurd (omega (decided.1 (is_answer.0 holds), is_partial_mask _ is_small is_partial))),
+                    tt)),
+            λ has_more.
+              let fits : i + 64 ≤ length words = grind_qf in
+              within 0 (i + 0) omega (within 0 (i + 8) omega (within 0 (i + 16) omega (within 0 (i + 24) omega (within 0 (i + 32) omega (within 0 (i + 40) omega (within 0 (i + 48) omega (within 0 (i + 56) omega (
+                by_blocks left (i + 64) (count + 8) _ _ omega (record {
+                  kept = now.kept;
+                  registers = omega;
+                  has_words = now.has_words;
+                  seen = (more (count + 7) (count + 8) _ _ omega (more (count + 6) (count + 7) _ _ omega (more (count + 5) (count + 6) _ _ omega (more (count + 4) (count + 5) _ _ omega (more (count + 3) (count + 4) _ _ omega (more (count + 2) (count + 3) _ _ omega (more (count + 1) (count + 2) _ _ omega (more count (count + 1) _ _ omega now.seen (word_lane c now.has_words (i + 0) (8 * count) omega omega)) (word_lane c now.has_words (i + 8) (8 * (count + 1)) omega omega)) (word_lane c now.has_words (i + 16) (8 * (count + 2)) omega omega)) (word_lane c now.has_words (i + 24) (8 * (count + 3)) omega omega)) (word_lane c now.has_words (i + 32) (8 * (count + 4)) omega omega)) (word_lane c now.has_words (i + 40) (8 * (count + 5)) omega omega)) (word_lane c now.has_words (i + 48) (8 * (count + 6)) omega omega)) (word_lane c now.has_words (i + 56) (8 * (count + 7)) omega omega));
+                }))))))))))
+
+  pub implements :
+      AreValid arguments
+      → (length words % 64 ≡ 0)
+      → Implements (assembly.are_narrow-body {𝓁}) arguments (some boolean)
+          λ answer _. (answer ≡ true) ↔ AreNarrow words
+  implements valid whole = record {
+    result = all_narrow words;
+    left = tt;
+    is_valid = (tt, tt);
+    is_allowed = all_narrow_iff words;
+    is_only = λ other _ _ allowed.
+        (same_truth other (all_narrow words) (λ holds. (all_narrow_iff words).1 (allowed.0 holds))
+          (λ holds. allowed.1 ((all_narrow_iff words).0 holds)), refl);
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        by_blocks valid entry (all_narrow words) (all_narrow_iff words) omega (suc (length words)) 0 0 _ _ omega
+          (record {
+            kept = refl;
+            registers = omega;
+            has_words = λ _. refl;
+            seen = λ k is_in. (λ _ j is_before. absurd omega, λ _. rw (cleared _ k is_in) refl);
+          });
+  }

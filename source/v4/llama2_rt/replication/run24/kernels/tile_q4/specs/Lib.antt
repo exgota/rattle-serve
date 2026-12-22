@@ -1,0 +1,116 @@
+-- tile_q4: 6 positions by 64 rows over one section of 256 weights.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from RattleAssembly.Floats use first_nan, from_integer, fused, of_float, on_floats, product, roles231, value
+from RattleAssembly.Operands use sign_extended, width32
+from RattleAssembly.State use size32, size8
+from RattleAssembly.Wide use byte_products
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use binary32, is_nan
+from native.List use get_or, length
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+from std.Bool use false
+
+abbrev pub extended : ℕ → ℕ
+extended = sign_extended size8 size32
+
+abbrev pub is_nan_f32 : ℕ → Bool
+is_nan_f32 a = is_nan (value width32 a)
+
+abbrev pub quiet_bits : ℕ → ℕ
+quiet_bits a = to_bits binary32 (first_nan [ value width32 a ]) % 4294967296
+
+abbrev pub add_word : ℕ → ℕ → ℕ → ℕ
+add_word sum a b = (sum + byte_products a b) % 4294967296
+
+unfoldable pub cvt32 : ℕ → ℕ
+cvt32 a = of_float from_integer width32 a % 4294967296
+
+unfoldable pub mul32 : ℕ → ℕ → ℕ
+mul32 a b = on_floats product width32 0 a b % 4294967296
+
+unfoldable pub fma32 : ℕ → ℕ → ℕ → ℕ
+fma32 old a b = on_floats (fused false false roles231) width32 old a b % 4294967296
+
+-- `quads` 4-byte words of one row's codes against as many of one position's inputs.
+unfoldable pub dot : List ℕ → List ℕ → (w x start quads : ℕ) → ℕ
+dot weights input w x start zero = start
+dot weights input w x start (suc q) =
+    add_word (dot weights input w x start q) (get_or weights (w + q * 64) 0) (get_or input (x + q * 6) 0)
+
+-- s + scale * (sum * multiplier + other * bias), with one rounding for each operation.
+unfoldable pub group_value : List ℕ → List ℕ → (g p r s : ℕ) → ℕ
+group_value weights input g p r s =
+    let total = dot weights input (g * 640 + 0 + r) (g * 60 + 0 + p) 0 8 in
+    let bias = mul32 (get_or input (g * 60 + 48 + p) 0) (get_or weights (g * 640 + 576 + r) 0) in
+    let value = fma32 bias (cvt32 total) (get_or weights (g * 640 + 512 + r) 0) in
+    fma32 s (get_or input (g * 60 + 54 + p) 0) value
+
+unfoldable pub sums : List ℕ → List ℕ → List ℕ → (groups p r : ℕ) → ℕ
+sums to weights input zero p r = get_or to (p * 64 + r) 0
+sums to weights input (suc g) p r = group_value weights input g p r (sums to weights input g p r)
+
+abbrev pub tile_out : List ℕ → List ℕ → List ℕ → ℕ → ℕ
+tile_out to weights input i = sums to weights input 8 (i / 64) (i % 64)
+
+abbrev pub IsTiled : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+IsTiled to weights input result =
+    (i : ℕ) → i < length to → get_or result i 0 ≡ tile_out to weights input i
+
+abbrev pub group : ℕ
+group = 0
+abbrev pub quad_0 : ℕ
+quad_0 = 1
+abbrev pub quad_test_0 : ℕ
+quad_test_0 = 2
+abbrev pub cell_0 : ℕ
+cell_0 = 3
+abbrev pub cell_1 : ℕ
+cell_1 = 4
+abbrev pub cell_2 : ℕ
+cell_2 = 5
+abbrev pub cell_3 : ℕ
+cell_3 = 6
+abbrev pub cell_4 : ℕ
+cell_4 = 7
+abbrev pub cell_5 : ℕ
+cell_5 = 8
+abbrev pub cell_6 : ℕ
+cell_6 = 9
+abbrev pub cell_7 : ℕ
+cell_7 = 10
+abbrev pub cell_8 : ℕ
+cell_8 = 11
+abbrev pub cell_9 : ℕ
+cell_9 = 12
+abbrev pub cell_10 : ℕ
+cell_10 = 13
+abbrev pub cell_11 : ℕ
+cell_11 = 14
+abbrev pub cell_12 : ℕ
+cell_12 = 15
+abbrev pub cell_13 : ℕ
+cell_13 = 16
+abbrev pub cell_14 : ℕ
+cell_14 = 17
+abbrev pub cell_15 : ℕ
+cell_15 = 18
+abbrev pub cell_16 : ℕ
+cell_16 = 19
+abbrev pub cell_17 : ℕ
+cell_17 = 20
+abbrev pub cell_18 : ℕ
+cell_18 = 21
+abbrev pub cell_19 : ℕ
+cell_19 = 22
+abbrev pub cell_20 : ℕ
+cell_20 = 23
+abbrev pub cell_21 : ℕ
+cell_21 = 24
+abbrev pub cell_22 : ℕ
+cell_22 = 25
+abbrev pub cell_23 : ℕ
+cell_23 = 26
+abbrev pub group_end : ℕ
+group_end = 27

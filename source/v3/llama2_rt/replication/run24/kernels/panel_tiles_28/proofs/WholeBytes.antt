@@ -1,0 +1,80 @@
+-- Modified for rattle-serve kernel proofs and application contracts.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A product by whole bytes is that by their low four bits and 16 times that by their high four bits.
+mod WholeBytes where
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.panel_tiles_28.crate.proofs.ByteSums use
+    AreAll, IsHeld, eight, half_of, halves, held-widened, summed, widened
+from RattleAssembly.Operands use left, shifted, sign_extended
+from RattleAssembly.Proofs.Lanes use lane-joined
+from RattleAssembly.State use joined, lane, size32, size8
+use RattleAssembly.Wide as W
+from native.Bits use bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+mask-byte : (k : ℕ) → k < 4 → 252645135 / 2 ^ (8 * k) % 256 ≡ 15
+mask-byte zero _ = refl
+mask-byte (suc zero) _ = refl
+mask-byte (suc (suc zero)) _ = refl
+mask-byte (suc (suc (suc zero))) _ = refl
+mask-byte (suc (suc (suc (suc k)))) is_in = absurd omega
+
+low_bits : (x k : ℕ) → k < 4 → lane size8 k (bit_and x 252645135) ≡ lane size8 k x % 16
+unfolding lane
+low_bits x k is_in =
+    rw (bit_and-div-two-pow (8 * k) x 252645135, bit_and-mod-two-pow 8, mask-byte k is_in)
+      (bit_and-two-pow-sub-one 4 (x / 2 ^ (8 * k) % 256))
+
+high_bits : (x k : ℕ) → k < 4 → lane size8 k (x / 16) % 16 ≡ lane size8 k x / 16
+unfolding lane
+high_bits x zero _ = omega
+high_bits x (suc zero) _ = omega
+high_bits x (suc (suc zero)) _ = omega
+high_bits x (suc (suc (suc zero))) _ = omega
+high_bits x (suc (suc (suc (suc k)))) is_in = absurd omega
+
+parted : (a y : ℕ) → a * y ≡ a % 16 * y + 16 * (a / 16 * y)
+parted a y =
+    let whole : a ≡ a % 16 + 16 * (a / 16) = omega in
+    grind only (whole)
+
+pub by_nibbles : (x y : ℕ)
+    → W.byte_products x y ≡ W.byte_products (bit_and x 252645135) y + 16 * W.byte_products (bit_and (x / 16) 252645135) y
+by_nibbles x y =
+    let part = λ (k : ℕ). parted (lane size8 k x) (sign_extended size8 size32 (lane size8 k y)) in
+    rw (low_bits x 0 omega, low_bits x 1 omega, low_bits x 2 omega, low_bits x 3 omega,
+        low_bits (x / 16) 0 omega, low_bits (x / 16) 1 omega, low_bits (x / 16) 2 omega, low_bits (x / 16) 3 omega,
+        high_bits x 0 omega, high_bits x 1 omega, high_bits x 2 omega, high_bits x 3 omega)
+      (omega (part 0, part 1, part 2, part 3))
+
+abbrev pub sixteenfold : ℕ → ℕ
+sixteenfold a = joined size32 8 λ k. shifted left size32 (lane size32 k a) 4
+
+summed_lane : (a b k : ℕ) → k < 8 → lane size32 k (summed a b) ≡ (lane size32 k a + lane size32 k b) % 4294967296
+summed_lane a b k is_in = rw (lane-joined size32 k 8 _ is_in) omega
+
+sixteenfold_lane : (a k : ℕ) → k < 8 → lane size32 k (sixteenfold a) ≡ lane size32 k a * 16 % 4294967296
+sixteenfold_lane a k is_in = rw (lane-joined size32 k 8 _ is_in) omega
+
+joined_parts : (low high l0 l1 l2 l3 l4 l5 l6 l7 h0 h1 h2 h3 h4 h5 h6 h7 t0 t1 t2 t3 t4 t5 t6 t7 : ℕ)
+    → t0 ≡ l0 + 16 * h0 → t1 ≡ l1 + 16 * h1 → t2 ≡ l2 + 16 * h2 → t3 ≡ l3 + 16 * h3
+    → t4 ≡ l4 + 16 * h4 → t5 ≡ l5 + 16 * h5 → t6 ≡ l6 + 16 * h6 → t7 ≡ l7 + 16 * h7
+    → low ≡ ((((((((0 + l0) % 4294967296 + l1) % 4294967296 + l2) % 4294967296 + l3) % 4294967296 + l4) % 4294967296 + l5) % 4294967296 + l6) % 4294967296 + l7) % 4294967296 → high ≡ ((((((((0 + h0) % 4294967296 + h1) % 4294967296 + h2) % 4294967296 + h3) % 4294967296 + h4) % 4294967296 + h5) % 4294967296 + h6) % 4294967296 + h7) % 4294967296
+    → (low + high * 16 % 4294967296) % 4294967296 ≡ ((((((((0 + t0) % 4294967296 + t1) % 4294967296 + t2) % 4294967296 + t3) % 4294967296 + t4) % 4294967296 + t5) % 4294967296 + t6) % 4294967296 + t7) % 4294967296
+joined_parts low high l0 l1 l2 l3 l4 l5 l6 l7 h0 h1 h2 h3 h4 h5 h6 h7 t0 t1 t2 t3 t4 t5 t6 t7
+    e0 e1 e2 e3 e4 e5 e6 e7 is_low is_high = omega
+
+-- The eight products of one row, from the sums by the low and by the high bits.
+pub whole_row : (low high ones x0 x1 x2 x3 x4 x5 x6 x7 y0 y1 y2 y3 y4 y5 y6 y7 : ℕ) (sums_low sums_high : (k j : ℕ) → ℕ) (k : ℕ)
+    → IsHeld 30720 low sums_low → IsHeld 30720 high sums_high → AreAll 65537 ones → k < 8
+    → ((j : ℕ) → sums_low k j ≡ (((((((half_of (bit_and x0 252645135) y0 j + half_of (bit_and x1 252645135) y1 j) + half_of (bit_and x2 252645135) y2 j) + half_of (bit_and x3 252645135) y3 j) + half_of (bit_and x4 252645135) y4 j) + half_of (bit_and x5 252645135) y5 j) + half_of (bit_and x6 252645135) y6 j) + half_of (bit_and x7 252645135) y7 j)) → ((j : ℕ) → sums_high k j ≡ (((((((half_of (bit_and (x0 / 16) 252645135) y0 j + half_of (bit_and (x1 / 16) 252645135) y1 j) + half_of (bit_and (x2 / 16) 252645135) y2 j) + half_of (bit_and (x3 / 16) 252645135) y3 j) + half_of (bit_and (x4 / 16) 252645135) y4 j) + half_of (bit_and (x5 / 16) 252645135) y5 j) + half_of (bit_and (x6 / 16) 252645135) y6 j) + half_of (bit_and (x7 / 16) 252645135) y7 j))
+    → lane size32 k (summed (widened low ones) (sixteenfold (widened high ones))) ≡ ((((((((0 + W.byte_products x0 y0) % 4294967296 + W.byte_products x1 y1) % 4294967296 + W.byte_products x2 y2) % 4294967296 + W.byte_products x3 y3) % 4294967296 + W.byte_products x4 y4) % 4294967296 + W.byte_products x5 y5) % 4294967296 + W.byte_products x6 y6) % 4294967296 + W.byte_products x7 y7) % 4294967296
+whole_row low high ones x0 x1 x2 x3 x4 x5 x6 x7 y0 y1 y2 y3 y4 y5 y6 y7 sums_low sums_high k held_low held_high are_ones is_in same_low same_high =
+    rw (summed_lane (widened low ones) (sixteenfold (widened high ones)) k is_in, sixteenfold_lane (widened high ones) k is_in,
+        held-widened held_low are_ones k is_in, held-widened held_high are_ones k is_in,
+        same_low 0, same_low 1, same_high 0, same_high 1)
+      (joined_parts _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+        (by_nibbles x0 y0) (by_nibbles x1 y1) (by_nibbles x2 y2) (by_nibbles x3 y3) (by_nibbles x4 y4) (by_nibbles x5 y5) (by_nibbles x6 y6) (by_nibbles x7 y7)
+        (eight _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (halves (bit_and x0 252645135) y0) (halves (bit_and x1 252645135) y1) (halves (bit_and x2 252645135) y2) (halves (bit_and x3 252645135) y3) (halves (bit_and x4 252645135) y4) (halves (bit_and x5 252645135) y5) (halves (bit_and x6 252645135) y6) (halves (bit_and x7 252645135) y7))
+        (eight _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (halves (bit_and (x0 / 16) 252645135) y0) (halves (bit_and (x1 / 16) 252645135) y1) (halves (bit_and (x2 / 16) 252645135) y2) (halves (bit_and (x3 / 16) 252645135) y3) (halves (bit_and (x4 / 16) 252645135) y4) (halves (bit_and (x5 / 16) 252645135) y5) (halves (bit_and (x6 / 16) 252645135) y6) (halves (bit_and (x7 / 16) 252645135) y7)))

@@ -1,57 +1,13 @@
-tier,case,file,source,old,new,exit,recognized,diagnostic,log
-v4,assembly_attn_zmm_rdi,replication/run24/kernels/attn_zmm/src/lib.rt,d63ec968bd5a64989047efc1f8f130dd9e9da54f28fdf5c9ea1e6b09ec088b2d,"machine_code [
-            mov rax (imm 0),
-            vmovdqu32 zmm0 (indexed rdi","machine_code [
-            mov rax (imm 1),
-            vmovdqu32 zmm0 (indexed rdi",1,True,"error: `omega`: the part `.0` of the goal does not follow from what it read. All of that holds, and the part fails, at `entry.general rdi` = 0, `(entry.general rdi + 4 + 0) / 18446744073709551616` = 0, `wrap size64 (entry.general rdi + 4 + 0)` = 4, `length to` = 384, `entry.general rsi` = 384. By ""the goal"" is meant that part, `wrap size64 (entry.general rdi + 4 + 0) ≡ entry.general rdi + 0`",evidence/runs/data/v05/mutations/assembly_review/v4_assembly_attn_zmm_rdi.log
-v4,assembly_attn_zmm_rdx,replication/run24/kernels/attn_zmm/src/lib.rt,d63ec968bd5a64989047efc1f8f130dd9e9da54f28fdf5c9ea1e6b09ec088b2d,"machine_code [
-            mov rax (imm 0),
-            vmovdqu32 zmm0 (indexed rdx","machine_code [
-            mov rax (imm 1),
-            vmovdqu32 zmm0 (indexed rdx",1,True,"error: `omega`: the part `.0` of the goal does not follow from what it read. All of that holds, and the part fails, at `entry.general rdx` = 0, `(entry.general rdx + 4 + 0) / 18446744073709551616` = 0, `wrap size64 (entry.general rdx + 4 + 0)` = 4, `length q_packed` = 384, `entry.general rcx` = 384. By ""the goal"" is meant that part, `wrap size64 (entry.general rdx + 4 + 0) ≡ entry.general rdx + 0`",evidence/runs/data/v05/mutations/assembly_review/v4_assembly_attn_zmm_rdx.log
-v4,assembly_fused_q4_14_rdi,replication/run24/kernels/fused_q4_14/src/lib.rt,df44837566f89a3e78c8857d2e5ba1d7307663f4d3573f5a86503c956d7b857f,"machine_code [
-            mov rax (imm 0),
-            vmovdqu32 zmm0 (indexed rdi","machine_code [
-            mov rax (imm 1),
-            vmovdqu32 zmm0 (indexed rdi",1,True,"error: `omega`: the part `.0` of the goal does not follow from what it read. All of that holds, and the part fails, at `entry.general rdi` = 0, `(entry.general rdi + 4 + 0) / 18446744073709551616` = 0, `wrap size64 (entry.general rdi + 4 + 0)` = 4, `length to` = 480, `entry.general rsi` = 480. By ""the goal"" is meant that part, `wrap size64 (entry.general rdi + 4 + 0) ≡ entry.general rdi + 0`",evidence/runs/data/v05/mutations/assembly_review/v4_assembly_fused_q4_14_rdi.log
-v4,assembly_fused_q6_7_rdi,replication/run24/kernels/fused_q6_7/src/lib.rt,a9bf188cd155040a2dfb6a76e275f9191968b71c8f498af1ac39a4333cf3233b,"machine_code [
-            mov rax (imm 0),
-            vmovdqu32 zmm0 (indexed rdi","machine_code [
-            mov rax (imm 1),
-            vmovdqu32 zmm0 (indexed rdi",1,True,"error: `omega`: the part `.0` of the goal does not follow from what it read. All of that holds, and the part fails, at `entry.general rdi` = 0, `(entry.general rdi + 4 + 0) / 18446744073709551616` = 0, `wrap size64 (entry.general rdi + 4 + 0)` = 4, `length to` = 368, `entry.general rsi` = 368. By ""the goal"" is meant that part, `wrap size64 (entry.general rdi + 4 + 0) ≡ entry.general rdi + 0`",evidence/runs/data/v05/mutations/assembly_review/v4_assembly_fused_q6_7_rdi.log
-v4,assembly_half_1,replication/run24/kernels/half_1/src/lib.rt,a4bf36de7d7f3a056db6113e1efa6abd8a90f6cae2506c9c2e0ca01fb756488f,"mov ecx (imm 0),","mov ecx (imm 1),",1,True,"error: expected type `1 ≡ sum_0 (i + k)`, but this has type `◌≡◌ {A = ℕ} 1 1`",evidence/runs/data/v05/mutations/assembly_review/v4_assembly_half_1.log
-v4,definitions,replication/run22/protocol/src/json.rt,761f571ccc3998048b2c0202280b2e54dd545100802e0e97431e5c9f0ebd7ef3,request.definitions.push(10);,request.definitions.push(tool.definition[tool.definition.len()]);,1,,,evidence/runs/data/v05/mutations/v4_definitions.log
-v4,index,replication/run24/llama_server/src/main.rt,2828667b4861751fb8f323edcc24dbee078da844eb7b977c49b44e88ef58a416,    let source=File::open,"    if path[capacity]==0 { return None; }
-    let source=File::open",1,,,evidence/runs/data/v05/mutations/v4_index.log
-v4,instructions,replication/run24/llama_server/src/chat.rt,0b5ae1d51b548636fff7b6eba6e66cb6a0e7842215b0acb47aa082d6d8d577dd,text.extend_from_slice(&req.definitions);,text.push(req.definitions[req.definitions.len()]);,1,,,evidence/runs/data/v05/mutations/v4_instructions.log
-v4,response,replication/run22/protocol/src/response.rt,4b7465643f4e9cf6eac76a778be67b53e38de9af438651d4e6a716e5fc44560c,call:req.tools_enabled && !req.automatic,call:req.tools_enabled && req.definitions[req.definitions.len()]==0,1,,,evidence/runs/data/v05/mutations/v4_response.log
-v4,softmax,replication/run24/batch_workers/src/lib.rt,9e8392ab7b8bcfdb61164a5a9f6829a307fce186ee0b8588acc0f2f2fcf89a1e,"(group, tail) = rest.split_at_mut(16)","(group, tail) = rest.split_at_mut(15)",1,,,evidence/runs/data/v05/mutations/v4_softmax.log
-v4,vector,llama2_kernels/src/lib.rt,5bd6c3876c54ca25b33089e14afc83aafae9876c11204f57c32831b96a22cef2,index + 8 ≤ length values.now,index + 7 ≤ length values.now,1,,,evidence/runs/data/v05/mutations/v4_vector.log
-v3,assembly_attn_zmm_rdi,replication/run24/kernels/attn_zmm/src/lib.rt,d63ec968bd5a64989047efc1f8f130dd9e9da54f28fdf5c9ea1e6b09ec088b2d,"machine_code [
-            mov rax (imm 0),
-            vmovdqu32 zmm0 (indexed rdi","machine_code [
-            mov rax (imm 1),
-            vmovdqu32 zmm0 (indexed rdi",1,True,"error: `omega`: the part `.0` of the goal does not follow from what it read. All of that holds, and the part fails, at `entry.general rdi` = 0, `(entry.general rdi + 4 + 0) / 18446744073709551616` = 0, `wrap size64 (entry.general rdi + 4 + 0)` = 4, `length to` = 384, `entry.general rsi` = 384. By ""the goal"" is meant that part, `wrap size64 (entry.general rdi + 4 + 0) ≡ entry.general rdi + 0`",evidence/runs/data/v05/mutations/assembly_review/v3_assembly_attn_zmm_rdi.log
-v3,assembly_attn_zmm_rdx,replication/run24/kernels/attn_zmm/src/lib.rt,d63ec968bd5a64989047efc1f8f130dd9e9da54f28fdf5c9ea1e6b09ec088b2d,"machine_code [
-            mov rax (imm 0),
-            vmovdqu32 zmm0 (indexed rdx","machine_code [
-            mov rax (imm 1),
-            vmovdqu32 zmm0 (indexed rdx",1,True,"error: `omega`: the part `.0` of the goal does not follow from what it read. All of that holds, and the part fails, at `entry.general rdx` = 0, `(entry.general rdx + 4 + 0) / 18446744073709551616` = 0, `wrap size64 (entry.general rdx + 4 + 0)` = 4, `length q_packed` = 384, `entry.general rcx` = 384. By ""the goal"" is meant that part, `wrap size64 (entry.general rdx + 4 + 0) ≡ entry.general rdx + 0`",evidence/runs/data/v05/mutations/assembly_review/v3_assembly_attn_zmm_rdx.log
-v3,assembly_fused_q4_14_rdi,replication/run24/kernels/fused_q4_14/src/lib.rt,df44837566f89a3e78c8857d2e5ba1d7307663f4d3573f5a86503c956d7b857f,"machine_code [
-            mov rax (imm 0),
-            vmovdqu32 zmm0 (indexed rdi","machine_code [
-            mov rax (imm 1),
-            vmovdqu32 zmm0 (indexed rdi",1,True,"error: `omega`: the part `.0` of the goal does not follow from what it read. All of that holds, and the part fails, at `entry.general rdi` = 0, `(entry.general rdi + 4 + 0) / 18446744073709551616` = 0, `wrap size64 (entry.general rdi + 4 + 0)` = 4, `length to` = 480, `entry.general rsi` = 480. By ""the goal"" is meant that part, `wrap size64 (entry.general rdi + 4 + 0) ≡ entry.general rdi + 0`",evidence/runs/data/v05/mutations/assembly_review/v3_assembly_fused_q4_14_rdi.log
-v3,assembly_fused_q6_7_rdi,replication/run24/kernels/fused_q6_7/src/lib.rt,a9bf188cd155040a2dfb6a76e275f9191968b71c8f498af1ac39a4333cf3233b,"machine_code [
-            mov rax (imm 0),
-            vmovdqu32 zmm0 (indexed rdi","machine_code [
-            mov rax (imm 1),
-            vmovdqu32 zmm0 (indexed rdi",1,True,"error: `omega`: the part `.0` of the goal does not follow from what it read. All of that holds, and the part fails, at `entry.general rdi` = 0, `(entry.general rdi + 4 + 0) / 18446744073709551616` = 0, `wrap size64 (entry.general rdi + 4 + 0)` = 4, `length to` = 368, `entry.general rsi` = 368. By ""the goal"" is meant that part, `wrap size64 (entry.general rdi + 4 + 0) ≡ entry.general rdi + 0`",evidence/runs/data/v05/mutations/assembly_review/v3_assembly_fused_q6_7_rdi.log
-v3,assembly_half_1,replication/run24/kernels/half_1/src/lib.rt,a4bf36de7d7f3a056db6113e1efa6abd8a90f6cae2506c9c2e0ca01fb756488f,"mov ecx (imm 0),","mov ecx (imm 1),",1,True,"error: expected type `1 ≡ sum_0 (i + k)`, but this has type `◌≡◌ {A = ℕ} 1 1`",evidence/runs/data/v05/mutations/assembly_review/v3_assembly_half_1.log
-v3,definitions,replication/run22/protocol/src/json.rt,761f571ccc3998048b2c0202280b2e54dd545100802e0e97431e5c9f0ebd7ef3,request.definitions.push(10);,request.definitions.push(tool.definition[tool.definition.len()]);,1,,,evidence/runs/data/v05/mutations/v3_definitions.log
-v3,index,replication/run24/llama_server/src/main.rt,2828667b4861751fb8f323edcc24dbee078da844eb7b977c49b44e88ef58a416,    let source=File::open,"    if path[capacity]==0 { return None; }
-    let source=File::open",1,,,evidence/runs/data/v05/mutations/v3_index.log
-v3,instructions,replication/run24/llama_server/src/chat.rt,0b5ae1d51b548636fff7b6eba6e66cb6a0e7842215b0acb47aa082d6d8d577dd,text.extend_from_slice(&req.definitions);,text.push(req.definitions[req.definitions.len()]);,1,,,evidence/runs/data/v05/mutations/v3_instructions.log
-v3,response,replication/run22/protocol/src/response.rt,4b7465643f4e9cf6eac76a778be67b53e38de9af438651d4e6a716e5fc44560c,call:req.tools_enabled && !req.automatic,call:req.tools_enabled && req.definitions[req.definitions.len()]==0,1,,,evidence/runs/data/v05/mutations/v3_response.log
-v3,softmax,replication/run24/batch_workers/src/lib.rt,9e8392ab7b8bcfdb61164a5a9f6829a307fce186ee0b8588acc0f2f2fcf89a1e,"(group, tail) = rest.split_at_mut(16)","(group, tail) = rest.split_at_mut(15)",1,,,evidence/runs/data/v05/mutations/v3_softmax.log
-v3,vector,llama2_kernels/src/lib.rt,5bd6c3876c54ca25b33089e14afc83aafae9876c11204f57c32831b96a22cef2,index + 8 ≤ length values.now,index + 7 ≤ length values.now,1,,,evidence/runs/data/v05/mutations/v3_vector.log
+mutation,tier,exit_code,outcome
+api_limit_digit,v4,1,rejected
+api_limit_exponent,v4,1,rejected
+api_request_header,v4,1,rejected
+api_sampler_index,v4,1,rejected
+api_server_index,v4,1,rejected
+api_truncated_json,v4,1,rejected
+v3_half_andn,v3,1,rejected
+v3_half_bias,v3,1,rejected
+v3_half_shift,v3,1,rejected
+v4_half_bias,v4,1,rejected
+v4_half_shift,v4,1,rejected
+v4_half_step,v4,1,rejected

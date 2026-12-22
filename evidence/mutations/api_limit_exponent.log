@@ -1,0 +1,71 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 9] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[7 / 9] [Prepa] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar
+[7 / 9] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar; 1s processwrapper-sandbox
+ERROR: /home/boxes/v07_unified/_mut_stage/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar/BUILD.bazel:2:15: Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name json_grammar --output ... (remaining 123 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `impl-Bound-new` has goals that its tactic doesn't prove
+  --> llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar/src/lib.rt:29:5
+   |
+29 |     pub fn new(text:&[u8],open:bool)->Option<Self> {
+   |     ^
+    given loop-b : impl-Bound-new-loop-b → Type κ
+    given loop-padded : impl-Bound-new-loop-padded → Type κ
+    given loop-padded-then-not-down : impl-Bound-new-loop-padded-then-not-down → Type κ
+    given loop-left : impl-Bound-new-loop-left → Type κ
+    given loop-right : impl-Bound-new-loop-right → Type κ
+      -- impl-Bound-new-loop-b is { this-call : ThisCall; args : { text : slice-RefSlice-Value ℕ; open : Bool; }; text : slice-RefSlice-Value ℕ; open : Bool; digits : vec-Vec-Value ℕ alloc-Global-Value; digits-initial : vec-Vec-Value ℕ alloc-Global-Value; point : ℕ; point-initial : ℕ; exponent : ℕ; exponent-initial : ℕ; fraction : Bool; fraction-initial : Bool; scaled : Bool; scaled-initial : Bool; down : Bool; down-initial : Bool; b-iterator : slice-iter-Iter-Value ℕ; b-iterator-initial : slice-iter-Iter-Value ℕ; target : Target; }
+      -- impl-Bound-new-loop-padded is { this-call : ThisCall; args : { text : slice-RefSlice-Value ℕ; open : Bool; }; text : slice-RefSlice-Value ℕ; open : Bool; digits : vec-Vec-Value ℕ alloc-Global-Value; point : ℕ; exponent : ℕ; down : Bool; padded : vec-Vec-Value ℕ alloc-Global-Value; padded-initial : vec-Vec-Value ℕ alloc-Global-Value; for-counter : ℕ; for-counter-initial : ℕ; for-end : ℕ; target : Target; }
+      -- impl-Bound-new-loop-padded-then-not-down is { this-call : ThisCall; args : { text : slice-RefSlice-Value ℕ; open : Bool; }; text : slice-RefSlice-Value ℕ; open : Bool; digits : vec-Vec-Value ℕ alloc-Global-Value; point : ℕ; exponent : ℕ; padded : vec-Vec-Value ℕ alloc-Global-Value; padded-initial : vec-Vec-Value ℕ alloc-Global-Value; for-counter : ℕ; for-counter-initial : ℕ; for-end : ℕ; target : Target; }
+      -- impl-Bound-new-loop-left is { this-call : ThisCall; args : { text : slice-RefSlice-Value ℕ; open : Bool; }; text : slice-RefSlice-Value ℕ; open : Bool; digits : vec-Vec-Value ℕ alloc-Global-Value; point : ℕ; padded : vec-Vec-Value ℕ alloc-Global-Value; left : slice-RefSlice-Value ℕ; left-initial : slice-RefSlice-Value ℕ; target : Target; }
+      -- impl-Bound-new-loop-right is { this-call : ThisCall; args : { text : slice-RefSlice-Value ℕ; open : Bool; }; text : slice-RefSlice-Value ℕ; open : Bool; digits : vec-Vec-Value ℕ alloc-Global-Value; padded : vec-Vec-Value ℕ alloc-Global-Value; left : slice-RefSlice-Value ℕ; right : slice-RefSlice-Value ℕ; right-initial : slice-RefSlice-Value ℕ; target : Target; }
+      -- each loop's invariant is ⊤ until Invariants.antt gives these
+      this-call : ThisCall
+      args : { text : slice-RefSlice-Value ℕ; open : Bool; }
+      target : Target
+      target-width : address_space target ≡ 2 ^ usize_bits
+      wide_words : { pointer_size : target.pointer_size ≡ bits64; address_space : address_space target ≡ 2 ^ 64; }
+      ranges : { text-length : (2 * (length args.text.now)) < (address_space target); text-items : EachItem ℕ (λ item. item < (2 ^ 8)) args.text.now; }
+      new-digits : { result : vec-Vec-Value ℕ alloc-Global-Value; ensures : { value : ⟦result ≡ []⟧ where result = new-digits.result; }; range-facts : vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) new-digits.result; }
+      into_iter : { result : slice-iter-Iter-Value ℕ; ensures : { value : ⟦into_iter_gives self result⟧ where self = args.text, result = into_iter.result; }; }
+      loop-b : { digits : vec-Vec-Value ℕ alloc-Global-Value; point : ℕ; exponent : ℕ; fraction : Bool; scaled : Bool; down : Bool; b-iterator : slice-iter-Iter-Value ℕ; invariant : ⊤; }
+      ranges-loop-b : { digits-facts : vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) loop-b.digits; point : loop-b.point < (address_space target); exponent : loop-b.exponent < (address_space target); }
+      borrow-next : { new : slice-iter-Iter-Value ℕ; }
+      next : { result : option-Option-Value (RefValue ℕ); ensures : { value : ⟦next_gives self.old result self.new⟧ where self = { old = loop-b.b-iterator; new = borrow-next.new; }, result = next.result; }; range-variants : { Some : (this-field-0 : RefValue ℕ) → (next.result ≡ option-Option-make-Some (RefValue ℕ) this-field-0) → this-field-0.now < (2 ^ 8); }; }
+      in-Some : { field-0 : RefValue ℕ; is : next.result ≡ option-Option-make-Some (RefValue ℕ) in-Some.field-0; }
+      ranges-b : { b : in-Some.field-0.now < (2 ^ 8); }
+      if-b-eq101 : { is : ¬ (in-Some.field-0.now ≡ 101); }
+      if-b-eq69 : { is : ¬ (in-Some.field-0.now ≡ 69); }
+      if-b-eq46 : { is : ¬ (in-Some.field-0.now ≡ 46); }
+      if-b-eq45 : { is : ¬ (in-Some.field-0.now ≡ 45); }
+      if-b-ge48 : { is : 48 ≤ in-Some.field-0.now; }
+      if-b-le57 : { is : in-Some.field-0.now ≤ 57; }
+      if-scaled : { is : loop-b.scaled ≡ true; }
+    goal overflow_mul-exponent, line 41 : (loop-b.exponent * 10) < (address_space target)
+    give those in proofs/Invariants.antt, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod invariants ⦃this_target : ThisTarget⦄ where
+      from Rattle.json_grammar.crate.given use impl-Bound-new-given
+      abbrev pub impl-Bound-new {𝓁} : impl-Bound-new-given {𝓁, _}
+      impl-Bound-new = record { loop-b = ..; loop-padded = ..; loop-padded-then-not-down = ..; loop-left = ..; loop-right = ..; }
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.json_grammar.crate.needs use impl-Bound-new-overflow_mul-exponent-goal
+      pub impl-Bound-new-overflow_mul-exponent {𝓁} : impl-Bound-new-overflow_mul-exponent-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      impl-Bound-new-overflow_mul-exponent known = grind_qf
+
+found 1 error
+Target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 5.010s, Critical Path: 4.72s
+INFO: 8 processes: 2 internal, 6 processwrapper-sandbox.
+ERROR: Build did NOT complete successfully

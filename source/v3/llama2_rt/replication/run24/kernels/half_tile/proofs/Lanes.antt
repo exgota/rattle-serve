@@ -1,0 +1,76 @@
+-- One lane of `widen`'s AVX2 code, as arithmetic.
+from Rattle.half_tile.specs use widened
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleAssembly.Operands use invert, sign_extended
+from RattleAssembly.State use size16, size32
+from native.Bits use bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero
+from native.Bool use eqb
+from std.Bool use cond
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- The sign, exponent and mantissa, in the places that a single gives them.
+abbrev pub placed : ℕ → ℕ
+placed half = half / 32768 * 2147483648 + half % 32768 * 8192
+
+abbrev pub shifted : ℕ → ℕ
+shifted half = sign_extended size16 size32 half * 8192 % 4294967296
+
+pub masked : (half : ℕ) → half < 65536 → bit_and (shifted half) 2415910912 ≡ placed half
+masked half fits =
+    let x = shifted half in
+    let low : bit_and x 2415910912 % 8192 ≡ 0 = bit_and-mod-two-pow 13 x 2415910912 ∙ bit_and-zero _ in
+    let high : bit_and x 2415910912 / 8192 ≡ bit_and (x / 8192) 294911 =
+      bit_and-div-two-pow 13 x 2415910912 in
+    let kept : bit_and (x / 8192) 294911 % 32768 ≡ x / 8192 % 32768 =
+      bit_and-mod-two-pow 15 (x / 8192) 294911 ∙ bit_and-two-pow-sub-one 15 (x / 8192 % 32768) ∙ omega in
+    let signs : bit_and (x / 8192) 294911 / 32768 ≡ bit_and (x / 8192 / 32768) 8 =
+      bit_and-div-two-pow 15 (x / 8192) 294911 in
+    let cases : (half < 32768) ⊎ (32768 ≤ half) = omega in
+    elim cases [
+      | inl is_plus ↦
+          let top : x / 8192 / 32768 ≡ 0 = grind_qf only (is_plus) in
+          let sign : bit_and (x / 8192 / 32768) 8 ≡ 0 = rw top refl in
+          let mantissa : x / 8192 % 32768 ≡ half = grind_qf only (is_plus) in
+          omega only (low, high, kept, signs, sign, mantissa, is_plus)
+      | inr is_minus ↦
+          let top : x / 8192 / 32768 ≡ 15 = grind_qf only (is_minus, fits) in
+          let sign : bit_and (x / 8192 / 32768) 8 ≡ 8 = rw top refl in
+          let mantissa : x / 8192 % 32768 ≡ half % 32768 = grind_qf only (is_minus, fits) in
+          omega only (low, high, kept, signs, sign, mantissa, is_minus, fits)
+    ]
+
+-- The mask finds the exponent.
+pub tested : (half : ℕ) → half < 65536 → bit_and (placed half) 260046848 ≡ half % 32768 / 1024 * 8388608
+tested half fits =
+    let x = placed half in
+    let low : bit_and x 260046848 % 8388608 ≡ 0 =
+      bit_and-mod-two-pow 23 x 260046848 ∙ bit_and-zero _ in
+    let high : bit_and x 260046848 / 8388608 ≡ bit_and (x / 8388608) 31 =
+      bit_and-div-two-pow 23 x 260046848 in
+    let kept : bit_and (x / 8388608) 31 ≡ x / 8388608 % 32 = bit_and-two-pow-sub-one 5 (x / 8388608) in
+    omega only (low, high, kept, fits)
+
+-- What the AVX2 instructions leave in the lane, with each one's own reduction.
+abbrev pub lane_of : ℕ → ℕ
+lane_of half =
+    let word =
+      bit_and (sign_extended size16 size32 (half % 65536) % 4294967296 * 8192 % 4294967296 % 4294967296)
+          2415910912
+        % 4294967296 in
+    let exp = bit_and word 260046848 % 4294967296 in
+    let zero_mask = cond (eqb exp 0) 4294967295 0 % 4294967296 in
+    let bias = bit_and (invert size32 zero_mask) 939524096 % 4294967296 in
+    (word + bias) % 4294967296
+
+pub lane-widened : (half : ℕ) → half < 65536 → lane_of half ≡ widened half
+lane-widened half fits =
+    let whole : half % 65536 ≡ half = omega in
+    let once : sign_extended size16 size32 half % 4294967296 * 8192 % 4294967296 % 4294967296 ≡ shifted half =
+      omega in
+    let small : placed half % 4294967296 ≡ placed half = omega in
+    let exp_small : (half % 32768 / 1024 * 8388608) % 4294967296 ≡ half % 32768 / 1024 * 8388608 = omega in
+    rw (whole, once, masked half fits, small, tested half fits, exp_small) grind
+
+pub widened-fits : (half : ℕ) → half < 65536 → widened half < 4294967296
+widened-fits half fits = grind

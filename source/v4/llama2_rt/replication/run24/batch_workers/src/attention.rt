@@ -1,0 +1,182 @@
+// Attention of many consecutive rows of one conversation, for heads of 128 numbers.
+//
+// Queries lie side by side, 16 to a panel, so that each has a lane of its own from the scores to the
+// weights. Keys and values keep one row for each position. Nothing is added across lanes, and every
+// sum has the terms and the order of the row-parallel path, so the results have the same bits.
+use crate::pipeline::Seen;
+use crate::{rounded, u32_to_f32_bits};
+use std::simd::num::SimdFloat;
+use std::simd::{f32x16, u32x16, StdFloat};
+
+pub const HEAD: usize = 128;
+const LANES: usize = 16;
+// Rows of keys or values that are read together: a multiple of 6, which is what one score call takes.
+const ROWS: usize = 48;
+const PANEL: usize = HEAD * LANES;
+
+// Buffers of one thread. Each is used from its first cache line on.
+#[derive(Drop)]
+pub struct Desk { queries: Vec<u32>, scores: Vec<u32>, rows: Vec<u32>, sums: Vec<u32> }
+
+pub fn desk() -> Desk { Desk { queries: Vec::new(), scores: Vec::new(), rows: Vec::new(), sums: Vec::new() } }
+
+fn aligned(buffer: &mut Vec<u32>, length: usize) -> Option<&mut [u32]> {
+    let needed = length.checked_add(15)?;
+    if buffer.len() < needed { buffer.try_resize(needed, 0u32).ok()?; }
+    let first = qwen_weights::line_start(buffer);
+    buffer.get_mut(first..first.checked_add(length)?)
+}
+
+// The queries of consecutive rows for one key/value head, which `share` of the `heads` query heads
+// use. Query i belongs to row `row + i / share` and attends to the first `shortest + i / share` rows.
+#[derive(Clone, Copy)]
+pub struct Block { pub queries: usize, pub shortest: usize, pub row: usize, pub heads: usize, pub head: usize, pub share: usize }
+
+impl Block {
+    fn length(self, query: usize) -> Option<usize> {
+        self.shortest.checked_add(query.min(self.queries.checked_sub(1)?).checked_div(self.share)?)
+    }
+
+    // Where the 128 numbers of a query start, both in the queries and in the result.
+    fn place(self, query: usize) -> Option<usize> {
+        let first = self.row.checked_add(query.checked_div(self.share)?)?.checked_mul(self.heads)?;
+        first.checked_add(self.head.checked_mul(self.share)?)?.checked_add(query.checked_rem(self.share)?)?.checked_mul(HEAD)
+    }
+
+    // The longest history among the 16 queries of a panel.
+    fn longest(self, panel: usize) -> Option<usize> {
+        self.length(panel.checked_mul(LANES)?.checked_add(LANES - 1)?)
+    }
+}
+
+// The bits of 16 numbers. They pass through a vector of words, which makes this one move instead of 16.
+#[inline(always)]
+pub fn bits(values: f32x16) -> [u32; 16] {
+    let values = values.to_array();
+    let mut words = [0u32; 16];
+    for lane in 0..16usize { words[lane] = values[lane].to_bits(); }
+    u32x16::from_array(words).to_array()
+}
+
+#[inline(always)]
+fn floats(line: &[u32; 16]) -> f32x16 {
+    let mut values = [0.0f32; 16];
+    for lane in 0..16usize { values[lane] = f32::from_bits(line[lane]); }
+    f32x16::from_array(values)
+}
+
+#[inline(always)]
+fn store(line: &mut [u32; 16], values: f32x16) {
+    *line = bits(values);
+}
+
+// Turns the scores of 16 queries into weights. A row that a query doesn't see gets the weight 0.
+fn weigh(scores: &mut [u32], block: Block, panel: usize, divisor: f32) -> Option<()> {
+    let first = panel.checked_mul(LANES)?;
+    for lane in 0..LANES {
+        let mut row = block.length(first.checked_add(lane)?)?;
+        while let Some(cell) = scores.get_mut(row.checked_mul(LANES)?.checked_add(lane)?) {
+            *cell = f32::NEG_INFINITY.to_bits();
+            row = row.checked_add(1)?;
+        }
+    }
+    let divisor = f32x16::splat(divisor);
+    let mut peak = f32x16::splat(f32::NEG_INFINITY);
+    let mut rest = &mut *scores;
+    while let Some((line, tail)) = rest.split_first_chunk_mut::<16>() {
+        let values = floats(line) / divisor;
+        peak = peak.simd_max(values);
+        store(line, values);
+        rest = tail;
+    }
+    let mut total = f32x16::splat(0.0);
+    let mut rest = &mut *scores;
+    while let Some((line, tail)) = rest.split_first_chunk_mut::<16>() {
+        let values = (floats(line) - peak).exp();
+        total = total + values;
+        store(line, values);
+        rest = tail;
+    }
+    let mut rest = scores;
+    while let Some((line, tail)) = rest.split_first_chunk_mut::<16>() {
+        store(line, floats(line) / total);
+        rest = tail;
+    }
+    Some(())
+}
+
+pub fn attend(rows: &Seen<'_>, block: Block, query: &[f32], output: &mut [f32], desk: &mut Desk) -> Option<()> {
+    if block.queries == 0 || block.share == 0 || block.shortest == 0 { return None; }
+    let panels = block.queries.checked_add(LANES - 1)? / LANES;
+    let total = block.length(block.queries.checked_sub(1)?)?;
+    // Score calls take 6 rows, so there is room for up to 5 rows past the last.
+    let depth = (total.checked_add(5)? / 6).checked_mul(6)?;
+    let stride = depth.checked_mul(LANES)?;
+    let packed = aligned(&mut desk.queries, panels.checked_mul(PANEL)?)?;
+    for index in 0..panels.checked_mul(LANES)? {
+        let from = block.place(index.min(block.queries.checked_sub(1)?))?;
+        let mut source = query.get(from..from.checked_add(HEAD)?)?;
+        let start = (index / LANES).checked_mul(PANEL)?;
+        let mut lines = packed.get_mut(start..start.checked_add(PANEL)?)?;
+        while let Some((line, tail)) = lines.split_first_chunk_mut::<16>() {
+            let (value, others) = source.split_first()?;
+            line[index % LANES] = value.to_bits();
+            lines = tail;
+            source = others;
+        }
+    }
+    let scores = aligned(&mut desk.scores, panels.checked_mul(stride)?)?;
+    let tile = aligned(&mut desk.rows, ROWS * HEAD)?;
+    let mut time = 0usize;
+    while time < total {
+        let seen = total.checked_sub(time)?.min(ROWS);
+        rows.copy(true, time, tile.get_mut(..seen.checked_mul(HEAD)?)?)?;
+        tile.get_mut(seen.checked_mul(HEAD)?..)?.fill(0u32);
+        for panel in 0..panels {
+            let left = block.longest(panel)?.saturating_sub(time).min(ROWS);
+            let queries = packed.get(panel.checked_mul(PANEL)?..panel.checked_add(1)?.checked_mul(PANEL)?)?;
+            let first = panel.checked_mul(stride)?.checked_add(time.checked_mul(LANES)?)?;
+            for six in 0..left.checked_add(5)? / 6 {
+                let to = first.checked_add(six.checked_mul(6 * LANES)?)?;
+                let from = six.checked_mul(6 * HEAD)?;
+                let result = scores.get_mut(to..to.checked_add(6 * LANES)?)?;
+                let keys = tile.get(from..from.checked_add(6 * HEAD)?)?;
+                if result.len() != 96 || queries.len() != 2048 || keys.len() != 768 { return None; }
+                attention_scores::score(result, queries, keys);
+            }
+        }
+        time = time.checked_add(ROWS)?;
+    }
+    let divisor = f32::from_bits(rounded(HEAD).sqrt().to_bits());
+    for panel in 0..panels {
+        let first = panel.checked_mul(stride)?;
+        let last = first.checked_add(block.longest(panel)?.checked_mul(LANES)?)?;
+        weigh(scores.get_mut(first..last)?, block, panel, divisor)?;
+    }
+    let sums = aligned(&mut desk.sums, panels.checked_mul(PANEL)?)?;
+    sums.fill(0u32);
+    let mut time = 0usize;
+    while time < total {
+        let seen = total.checked_sub(time)?.min(ROWS);
+        rows.copy(false, time, tile.get_mut(..seen.checked_mul(HEAD)?)?)?;
+        for pair in 0..block.queries.checked_add(1)? / 2 {
+            let panel = pair / (LANES / 2);
+            let left = block.longest(panel)?.saturating_sub(time).min(ROWS);
+            if left == 0 { continue; }
+            let to = pair.checked_mul(2 * HEAD)?;
+            let from = panel.checked_mul(stride)?.checked_add(time.checked_mul(LANES)?)?.checked_add(pair % (LANES / 2) * 2)?;
+            let sum = sums.get_mut(to..to.checked_add(2 * HEAD)?)?;
+            let weights = scores.get(from..from.checked_add(left.checked_mul(LANES)?.checked_sub(LANES - 2)?)?)?;
+            let values = tile.get(..left.checked_mul(HEAD)?)?;
+            if sum.len() != 256 || values.len() % 128 != 0 || weights.len().checked_add(14)?.checked_mul(8)? != values.len() { return None; }
+            attention_values::mix(sum, weights, values);
+        }
+        time = time.checked_add(ROWS)?;
+    }
+    for index in 0..block.queries {
+        let to = block.place(index)?;
+        let from = index.checked_mul(HEAD)?;
+        u32_to_f32_bits(output.get_mut(to..to.checked_add(HEAD)?)?, sums.get(from..from.checked_add(HEAD)?)?)?;
+    }
+    Some(())
+}

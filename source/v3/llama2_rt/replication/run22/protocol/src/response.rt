@@ -9,6 +9,16 @@ pub fn now()->u64 {
     u64::from_le_bytes([bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7]])
 }
 
+// Fresh bits for a request without a seed. Linux fills so few bytes whole or
+// not at all. A sandbox may refuse, and then the nanoseconds still differ.
+#[unconfined]
+pub fn entropy()->u64 {
+    let mut b=[0u8;16];
+    if std::os::linux::getrandom(&mut b,0)!=16 { let _=std::os::linux::clock_gettime(0,&mut b); }
+    u64::from_le_bytes([b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]) ^
+        u64::from_le_bytes([b[12],b[13],b[14],b[15],b[8],b[9],b[10],b[11]])
+}
+
 pub fn decimal(out:&mut Vec<u8>,v:u64) { digits(out,v,10); }
 
 fn digits(out:&mut Vec<u8>,mut value:u64,base:u64) {
@@ -27,7 +37,7 @@ fn digits(out:&mut Vec<u8>,mut value:u64,base:u64) {
 
 fn hex(x:u8)->u8 { let n=x%16; if n<10 { 48+n } else { 87+n } }
 
-fn quote(out:&mut Vec<u8>,text:&[u8]) {
+pub fn quote(out:&mut Vec<u8>,text:&[u8]) {
     out.push(34);
     for &b in text {
         if b==34 || b==92 { out.push(92); out.push(b); }

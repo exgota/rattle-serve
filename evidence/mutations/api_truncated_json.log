@@ -1,0 +1,42 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol (1 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol (1 packages loaded, 7 targets configured).
+INFO: Found 1 target...
+[0 / 14] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[11 / 17] [Prepa] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar
+[12 / 17] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar; 1s processwrapper-sandbox ... (2 actions, 1 running)
+[12 / 17] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/v02_product/json_grammar:json_grammar; 2s processwrapper-sandbox ... (2 actions running)
+[14 / 17] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol; 2s processwrapper-sandbox ... (2 actions, 1 running)
+[15 / 17] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol; 4s processwrapper-sandbox
+ERROR: /home/boxes/v07_unified/_mut_stage/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol/BUILD.bazel:2:15: Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name protocol --output bazel-out/k8-fastbuild/bin/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol/protocol.theorem --threads 12 ... (remaining 116 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `json-impl-Parser-a-peek` has goals that its tactic doesn't prove
+  --> llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol/src/json.rt:76:5
+   |
+76 |     fn peek(&self)->u8 { self.bytes[self.at] }
+   |     ^
+      this-call : ThisCall
+      args : { self : RefValue json-Parser-Value; }
+      target : Target
+      target-width : address_space target ≡ 2 ^ usize_bits
+      wide_words : { pointer_size : target.pointer_size ≡ bits64; address_space : address_space target ≡ 2 ^ 64; }
+      ranges : { self-bytes-length : (2 * (length args.self.now.bytes.now)) < (address_space target); self-bytes-items : EachItem ℕ (λ item. item < (2 ^ 8)) args.self.now.bytes.now; self-at : args.self.now.at < (address_space target); self-reason-facts : vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) args.self.now.reason; self-root : args.self.now.root < (address_space target); self-references-facts : vec-Vec-facts (TupleOf (cons (vec-Vec-Value ℕ alloc-Global-Value) (cons ℕ nil))) alloc-Global-Value target (λ item. BothFacts (vec-Vec-facts ℕ alloc-Global-Value target (λ item. item < (2 ^ 8)) (λ item. NoFact) item.0) (item.1 < (address_space target))) (λ item. NoFact) args.self.now.references; }
+    goal in_bounds-self-bytes, line 76 : args.self.now.at < (length args.self.now.bytes.now)
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.protocol.crate.needs use json-impl-Parser-a-peek-in_bounds-self-bytes-goal
+      pub json-impl-Parser-a-peek-in_bounds-self-bytes {𝓁} : json-impl-Parser-a-peek-in_bounds-self-bytes-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      json-impl-Parser-a-peek-in_bounds-self-bytes known = grind_qf
+
+found 1 error
+Target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run22/protocol:protocol failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 9.532s, Critical Path: 9.36s
+INFO: 15 processes: 1 action cache hit, 2 internal, 13 processwrapper-sandbox.
+ERROR: Build did NOT complete successfully

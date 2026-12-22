@@ -1,0 +1,55 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/llama_server:llama_server (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/llama_server:llama_server (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 7] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[6 / 10] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/llama_server:llama_server; 1s processwrapper-sandbox
+ERROR: /home/boxes/v07_unified/_mut_stage/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/llama_server/BUILD.bazel:2:14: Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/llama_server:llama_server failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _binary rule target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/llama_server:llama_server) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name llama_server --output bazel-out/k8-fastbuild/bin/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/llama_server/llama_server.theorem ... (remaining 154 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `sampling-sample_all` has goals that its tactic doesn't prove
+  --> llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/llama_server/src/sampling.rt:13:1
+   |
+13 | fn sample_all(values: &[f32], coin: f32) -> Option<usize> {
+   | ^
+    given loop-index : sampling-sample_all-loop-index → Type κ
+      -- sampling-sample_all-loop-index is { this-call : ThisCall; args : { values : slice-RefSlice-Value Float; coin : Float; }; values : slice-RefSlice-Value Float; coin : Float; cumulative : Float; cumulative-initial : Float; index : ℕ; index-initial : ℕ; index-end : ℕ; target : Target; }
+      -- each loop's invariant is ⊤ until Invariants.antt gives these
+      this-call : ThisCall
+      args : { values : slice-RefSlice-Value Float; coin : Float; }
+      target : Target
+      target-width : address_space target ≡ 2 ^ usize_bits
+      wide_words : { pointer_size : target.pointer_size ≡ bits64; address_space : address_space target ≡ 2 ^ 64; }
+      ranges : { values-length : (2 * (length args.values.now)) < (address_space target); values-items : EachItem Float (λ item. InRange (floats (plain_float binary32)) item) args.values.now; coin : InRange (floats (plain_float binary32)) args.coin; }
+      number-cumulative : { result : Float; range : InRange (floats (float_or_nan binary32)) number-cumulative.result; }
+      len : { result : ℕ; ensures : { value : ⟦result ≡ length self.now⟧ where self = args.values, result = len.result; }; range : len.result < (address_space target); }
+      loop-index : { cumulative : Float; index : ℕ; is-between : loop-index.index ≤ len.result; invariant : ⊤; }
+      ranges-loop-index : { cumulative : InRange (floats (float_or_nan binary32)) loop-index.cumulative; index : loop-index.index < (address_space target); }
+      loop-index-test : { is : loop-index.index < len.result; }
+      -- no longer known: loop-index-test
+      loop-index-test : { is : len.result ≤ loop-index.index; }
+      len-2 : { result : ℕ; ensures : { value : ⟦result ≡ length self.now⟧ where self = args.values, result = len-2.result; }; range : len-2.result < (address_space target); }
+    goal in_bounds-values-2, line 21 : len-2.result < (length args.values.now)
+    give those in proofs/Invariants.antt, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod invariants ⦃this_target : ThisTarget⦄ where
+      from Rattle.llama_server.crate.given use sampling-sample_all-given
+      abbrev pub sampling-sample_all {𝓁} : sampling-sample_all-given {𝓁, _}
+      sampling-sample_all = record { loop-index = ..; }
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.llama_server.crate.needs use sampling-sample_all-in_bounds-values-2-goal
+      pub sampling-sample_all-in_bounds-values-2 {𝓁} : sampling-sample_all-in_bounds-values-2-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      sampling-sample_all-in_bounds-values-2 known = grind_qf
+
+found 1 error
+Target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/llama_server:llama_server failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 4.180s, Critical Path: 4.03s
+INFO: 4 processes: 2 internal, 2 processwrapper-sandbox.
+ERROR: Build did NOT complete successfully

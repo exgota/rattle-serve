@@ -19,7 +19,7 @@
 set -eu
 
 TIERS='v4 v3'
-MUTATIONS='v3_assembly_attn_zmm_rdi v3_assembly_attn_zmm_rdx v3_assembly_fused_q4_14_rdi v3_assembly_fused_q6_7_rdi v3_assembly_half_1 v3_definitions v3_index v3_instructions v3_response v3_softmax v3_vector v4_assembly_attn_zmm_rdi v4_assembly_attn_zmm_rdx v4_assembly_fused_q4_14_rdi v4_assembly_fused_q6_7_rdi v4_assembly_half_1 v4_definitions v4_index v4_instructions v4_response v4_softmax v4_vector'
+MUTATIONS='api_limit_digit api_limit_exponent api_request_header api_sampler_index api_server_index api_truncated_json v3_half_andn v3_half_bias v3_half_shift v4_half_bias v4_half_shift v4_half_step'
 ASSET_PREFIX=rattle-serve-linux-x86_64
 
 directory=${1:-$(dirname -- "$0")}
@@ -141,19 +141,19 @@ for mutation in $MUTATIONS; do
     grep -Eq 'Rattle(Theorem|Typing)|Checking the (theorem|typing) of' "$log" ||
         failed "$log does not show the proof checker running"
     grep -Eq '^error:' "$log" || failed "$log does not show a proof error"
-    grep -Fq "run29_v05/${mutation%%_*}/" "$log" || failed "$log has the wrong tier"
+    expected_tier=v4
     case "$mutation" in
-        *_assembly_*)
-            package=${mutation#*_assembly_}
-            package=${package%_rd[ix]}
+        v3_*) expected_tier=v3 ;;
+    esac
+    grep -Fq "run30_v07/$expected_tier/" "$log" || failed "$log has the wrong tier"
+    case "$mutation" in
+        *_half_*)
             grep -Fq 'RattleTheorem' "$log" || failed "$log lacks a theorem failure"
-            grep -Eq "/$package/proofs/[^:]+[.]antt:[0-9]+" "$log" || failed "$log lacks the expected proof location"
-            case "$mutation" in
-                *_half_1) grep -q '^error: expected type ' "$log" || failed "$log lacks the type error" ;;
-                *) grep -Eq '^error: .omega.[:].*goal does not follow from what it read.*entry.general '"${mutation##*_}" "$log" ||
-                    failed "$log lacks the register counterexample" ;;
-            esac ;;
-        *) grep -Eq '^error: .*has goals that its tactic doesn.t prove' "$log" || failed "$log lacks the tactic failure" ;;
+            grep -Eq '^error: (computed as far as they go|.omega.[:]|expected type )' "$log" ||
+                failed "$log lacks the expected proof mismatch" ;;
+        *)
+            grep -Eq '^error: .*has goals that its tactic doesn.t prove' "$log" ||
+                failed "$log lacks the tactic failure" ;;
     esac
     if grep -Eiq 'out of memory|killed process|segmentation fault|internal compiler error|no space left|timed out' "$log"; then
         failed "$log shows an infrastructure failure, not a proof rejection"

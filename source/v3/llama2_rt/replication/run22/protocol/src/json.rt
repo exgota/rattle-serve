@@ -1,4 +1,10 @@
-use json_grammar::Schema;
+use json_grammar::{Schema,Bound,NODE_LIMIT,REPEAT_LIMIT};
+
+const TOOL_LIMIT:usize=128;
+const MESSAGE_LIMIT:usize=2048;
+// Containers inside a schema's free-form value, and inside a json_object reply.
+const VALUE_LEVELS:usize=3;
+const REPLY_LEVELS:usize=7;
 
 #[derive(Drop)]
 struct Tool { name:Vec<u8>, index:usize, definition:Vec<u8> }
@@ -40,15 +46,33 @@ pub struct Request {
     pub limit:usize,
     pub temperature:f32,
     pub top_p:f32,
-    pub seed:u64,
+    pub seed:Option<u64>,
+    pub interim:bool,
     pub cache:bool,
     pub stops:Vec<Vec<u8>>,
 }
 
 #[derive(Drop)]
-struct Parser<'a> { bytes:&'a [u8], at:usize }
+struct Parser<'a> {
+    bytes:&'a [u8], at:usize,
+    // Why the request was refused. The first reason is the cause.
+    reason:Vec<u8>,
+    // The schema being read: its start, its $ref targets, and whether every
+    // keyword must hold. A target in progress has the index usize::MAX.
+    root:usize, references:Vec<(Vec<u8>,usize)>, strict:bool,
+}
 
 impl<'a> Parser<'a> {
+    fn new(bytes:&'a [u8])->Self {
+        Self { bytes,at:0,reason:Vec::new(),root:0,references:Vec::new(),strict:false }
+    }
+    fn reject(&mut self,text:&[u8],name:&[u8]) {
+        if !self.reason.is_empty() { return; }
+        self.reason.extend_from_slice(text);
+        if name.is_empty() || name.len()>64 { return; }
+        self.reason.extend_from_slice(b": ");
+        self.reason.extend_from_slice(name);
+    }
     fn peek(&self)->u8 { self.bytes.get(self.at).copied().unwrap_or(0) }
     fn byte(&mut self)->Option<u8> {
         let v=*self.bytes.get(self.at)?;
@@ -144,7 +168,7 @@ impl<'a> Parser<'a> {
         Some(key)
     }
     fn skip(&mut self,depth:usize)->Option<()> {
-        if depth>=16 { return None; }
+        if depth>=64 { self.reject(b"JSON nests too deeply",b""); return None; }
         self.space()?;
         let c=self.peek();
         if c==34 { self.string()?; }
@@ -181,6 +205,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // Strings are decoded. Other scalars keep the schema's own spelling.
+    fn constant(&mut self,strings:&mut Vec<Vec<u8>>,others:&mut Vec<Vec<u8>>)->Option<()> {
+        self.space()?;
+        if strings.len()>=512 || others.len()>=512 { self.reject(b"enum has over 512 values",b""); return None; }
+        let c=self.peek();
+        if c==34 {
+            let value=self.string()?;
+            if value.len()>512 { self.reject(b"enum value is over 512 bytes",b""); return None; }
+            strings.push(value);
+        } else if c==91 || c==123 {
+            return self.unsupported(b"enum with an array or object");
+        } else {
+            let start=self.at;
+            self.skip(0)?;
+            let raw=self.bytes.get(start..self.at)?;
+            if raw.len()>64 { return None; }
+            others.push(copy(raw));
+        }
+        Some(())
+    }
+
     fn properties(&mut self,nodes:&mut Vec<Schema>,depth:usize)->Option<Vec<(Vec<u8>,usize)>> {
         self.take(123)?;
         self.space()?;
@@ -188,7 +233,7 @@ impl<'a> Parser<'a> {
         if self.peek()==125 { self.byte()?; return Some(fields); }
         loop {
             let name=self.field()?;
-            if fields.len()>=128 || name.len()>512 { return None; }
+            if fields.len()>=128 || name.len()>512 { self.reject(b"JSON Schema has over 128 properties or 512 bytes in a name",b""); return None; }
             for (old,_) in &fields { if old==&name { return None; } }
             let child=self.schema(nodes,depth)?;
             fields.push((name,child));
@@ -198,96 +243,287 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn schema(&mut self,nodes:&mut Vec<Schema>,depth:usize)->Option<usize> {
-        if depth>=12 { return None; }
-        self.take(123)?;
-        let mut union_node=None;
-        let mut kind=None;
-        let mut fields=None;
-        let mut required=None;
-        let mut choices=None;
-        let mut items=None;
-        let mut closed=false;
-        let mut description=false;
-        let mut title=false;
-        loop {
-            let name=self.field()?;
-            let k=name.as_slice();
-            if (k==b"oneOf" || k==b"anyOf") && union_node.is_none() {
-                union_node=Some(Schema::Union(self.alternatives(nodes,depth+1)?,k==b"oneOf"));
-            }
-            else if k==b"type" && kind.is_none() { kind=Some(self.string()?); }
-            else if k==b"properties" && fields.is_none() { fields=Some(self.properties(nodes,depth+1)?); }
-            else if k==b"required" && required.is_none() { required=Some(self.names()?); }
-            else if k==b"additionalProperties" && !closed && !self.boolean()? { closed=true; }
-            else if k==b"items" && items.is_none() { items=Some(self.schema(nodes,depth+1)?); }
-            else if k==b"enum" && choices.is_none() { choices=Some(self.names()?); }
-            else if k==b"const" && choices.is_none() {
-                let value=self.string()?;
-                if value.len()>512 { return None; }
-                let mut values=Vec::new();
-                values.push(value);
-                choices=Some(values);
-            }
-            else if k==b"description" && !description { self.string()?; description=true; }
-            else if k==b"title" && !title { self.string()?; title=true; }
-            else { return None; }
-            self.space()?;
-            if self.peek()==125 { self.byte()?; break; }
-            self.take(44)?;
-        }
-        if let Some(node)=union_node {
-            if kind.is_some() || fields.is_some() || required.is_some() || choices.is_some() || items.is_some() || closed { return None; }
-            let index=nodes.len();
-            if index>=256 { return None; }
-            nodes.push(node);
-            return Some(index);
-        }
-        let value=if let Some(value)=kind { value } else {
-            if choices.is_none() { return None; }
-            copy(b"string")
-        };
-        let t=value.as_slice();
-        let node=if t==b"object" {
-            if items.is_some() || choices.is_some() { return None; }
-            let mut members=Vec::new();
-            let names=required.unwrap_or(Vec::new());
-            let mut matched=0usize;
-            for (key,child) in fields.unwrap_or(Vec::new()) {
-                let mut needed=false;
-                for name in &names { if &key==name { needed=true; } }
-                if needed { matched=matched.checked_add(1)?; }
-                members.push((key,child,needed));
-            }
-            if matched!=names.len() { return None; }
-            Schema::Object(members)
-        } else {
-            if fields.is_some() || required.is_some() || closed { return None; }
-            if t==b"array" {
-                if choices.is_some() { return None; }
-                Schema::Array(items?)
-            } else {
-                if items.is_some() || (t!=b"string" && choices.is_some()) { return None; }
-                if t==b"string" {
-                    if let Some(values)=choices { Schema::Choices(values) } else { Schema::Text }
-                } else if t==b"number" { Schema::Number }
-                else if t==b"integer" { Schema::Integer }
-                else if t==b"boolean" { Schema::Boolean }
-                else if t==b"null" { Schema::Null }
-                else { return None; }
-            }
-        };
+    fn add(&mut self,nodes:&mut Vec<Schema>,node:Schema)->Option<usize> {
         let index=nodes.len();
-        if index>=256 { return None; }
+        if index>=NODE_LIMIT { self.reject(b"JSON Schema is too large",b""); return None; }
         nodes.push(node);
         Some(index)
+    }
+
+    // A strict schema promises that every keyword holds, so refuse one that
+    // the grammar can't express. Otherwise leave it to the model.
+    fn unsupported(&mut self,keyword:&[u8])->Option<()> {
+        if self.strict { self.reject(b"Unsupported in a strict JSON Schema",keyword); return None; }
+        self.skip(0)
+    }
+
+    fn anything(&mut self,nodes:&mut Vec<Schema>,keyword:&[u8])->Option<usize> {
+        if self.strict { self.reject(b"Unsupported in a strict JSON Schema",keyword); return None; }
+        self.add(nodes,Schema::Any(VALUE_LEVELS))
+    }
+
+    // Read the schema at an earlier position, once its strict flag is known.
+    fn document(&mut self,nodes:&mut Vec<Schema>,start:usize,strict:bool,depth:usize)->Option<usize> {
+        let end=self.at;
+        self.at=start;
+        self.root=start;
+        self.strict=strict;
+        self.references.clear();
+        let index=self.schema(nodes,depth)?;
+        self.at=end;
+        Some(index)
+    }
+
+    // Move to the target of a JSON Pointer such as #/$defs/Name.
+    fn follow(&mut self,pointer:&[u8])->Option<()> {
+        let mut parts=pointer.split(|&c| c==47);
+        if parts.next()?!=b"#" { return None; }
+        for part in parts {
+            let mut name=Vec::new();
+            let mut tilde=false;
+            for &b in part {
+                if tilde { name.push(if b==48 { 126 } else if b==49 { 47 } else { return None; }); tilde=false; }
+                else if b==126 { tilde=true; }
+                else { name.push(b); }
+            }
+            if tilde { return None; }
+            self.space()?;
+            if self.peek()==91 {
+                self.byte()?;
+                for _ in 0..std::str::from_utf8(&name).ok()?.parse::<usize>().ok()? {
+                    self.skip(0)?;
+                    self.take(44)?;
+                }
+            } else {
+                self.take(123)?;
+                while self.field()?!=name {
+                    self.skip(0)?;
+                    self.take(44)?;
+                }
+            }
+        }
+        self.space()
+    }
+
+    // References share one node. A grammar table can't express recursion.
+    fn resolve(&mut self,nodes:&mut Vec<Schema>,pointer:Vec<u8>,depth:usize)->Option<usize> {
+        let position=self.references.len();
+        let mut shared=None;
+        for (known,index) in &self.references { if known==&pointer { shared=Some(*index); } }
+        if let Some(index)=shared {
+            if index!=usize::MAX { return Some(index); }
+            return self.anything(nodes,b"recursive $ref");
+        }
+        let mut target=Parser::new(self.bytes);
+        target.at=self.root;
+        if position>=128 || target.follow(&pointer).is_none() { return self.anything(nodes,&pointer); }
+        self.references.push((pointer,usize::MAX));
+        let back=self.at;
+        self.at=target.at;
+        let index=self.schema(nodes,depth)?;
+        self.at=back;
+        let entry=self.references.get_mut(position)?;
+        entry.1=index;
+        Some(index)
+    }
+
+    // A number, or draft 4's boolean that makes the plain limit exclusive.
+    fn limit(&mut self,keyword:&[u8],value:&mut Option<Bound>,open:&mut bool,exclusive:bool)->Option<()> {
+        let c=self.peek();
+        if exclusive && (c==116 || c==102) { *open=self.boolean()?; return Some(()); }
+        let text=self.number()?;
+        let bound=Bound::new(text.as_bytes(),exclusive);
+        if value.is_some() || bound.is_none() {
+            if self.strict { self.reject(b"Unsupported in a strict JSON Schema",keyword); return None; }
+            return Some(());
+        }
+        *value=bound;
+        Some(())
+    }
+
+    fn schema(&mut self,nodes:&mut Vec<Schema>,depth:usize)->Option<usize> {
+        self.space()?;
+        if depth>=12 { let index=self.anything(nodes,b"over 12 nested levels")?; self.skip(0)?; return Some(index); }
+        if self.peek()==116 { self.boolean()?; return self.add(nodes,Schema::Any(VALUE_LEVELS)); }
+        self.take(123)?;
+        let mut kinds:Vec<Vec<u8>>=Vec::new();
+        let mut reference=None;
+        let mut union=None;
+        let mut fields=None;
+        let mut required=None;
+        let mut items=None;
+        let mut extra=None;
+        let mut closed=false;
+        let mut listed=false;
+        let mut strings=Vec::new();
+        let mut others=Vec::new();
+        let mut low=None;
+        let mut high=None;
+        let mut above=false;
+        let mut below=false;
+        let mut least=0usize;
+        let mut most=usize::MAX;
+        self.space()?;
+        let mut done=self.peek()==125;
+        if done { self.byte()?; }
+        while !done {
+            let name=self.field()?;
+            let k=name.as_slice();
+            if k==b"type" && kinds.is_empty() {
+                if self.peek()==91 { kinds=self.names()?; } else { kinds.push(self.string()?); }
+            }
+            else if k==b"$ref" && reference.is_none() { reference=Some(self.string()?); }
+            else if (k==b"oneOf" || k==b"anyOf") && union.is_none() {
+                let children=self.alternatives(nodes,depth+1)?;
+                union=Some(self.add(nodes,Schema::Union(children,k==b"oneOf" && self.strict))?);
+            }
+            else if k==b"allOf" && union.is_none() {
+                let children=self.alternatives(nodes,depth+1)?;
+                let only=*children.first()?;
+                union=Some(if children.len()==1 { only } else { self.anything(nodes,b"allOf with several schemas")? });
+            }
+            else if k==b"properties" && fields.is_none() { fields=Some(self.properties(nodes,depth+1)?); }
+            else if k==b"required" && required.is_none() { required=Some(self.names()?); }
+            else if k==b"additionalProperties" && extra.is_none() && !closed {
+                if self.peek()==102 { self.boolean()?; closed=true; }
+                else { extra=Some(self.schema(nodes,depth+1)?); }
+            }
+            else if k==b"items" && items.is_none() && self.peek()!=91 { items=Some(self.schema(nodes,depth+1)?); }
+            else if k==b"enum" && !listed {
+                listed=true;
+                self.take(91)?;
+                loop {
+                    self.constant(&mut strings,&mut others)?;
+                    self.space()?;
+                    if self.peek()==93 { self.byte()?; break; }
+                    self.take(44)?;
+                }
+            }
+            else if k==b"const" && !listed { listed=true; self.constant(&mut strings,&mut others)?; }
+            else if k==b"minimum" { self.limit(k,&mut low,&mut above,false)?; }
+            else if k==b"exclusiveMinimum" { self.limit(k,&mut low,&mut above,true)?; }
+            else if k==b"maximum" { self.limit(k,&mut high,&mut below,false)?; }
+            else if k==b"exclusiveMaximum" { self.limit(k,&mut high,&mut below,true)?; }
+            else if k==b"minItems" || k==b"maxItems" {
+                let count=self.number()?.parse::<usize>().ok()?;
+                if count<=REPEAT_LIMIT { if k==b"minItems" { least=count; } else { most=count; } }
+                else if self.strict { self.reject(b"Strict minItems and maxItems can be up to 16",b""); return None; }
+            }
+            // These say nothing about which values are valid. By default that
+            // includes format.
+            else if k==b"$schema" || k==b"$id" || k==b"$comment" || k==b"$defs" || k==b"definitions" ||
+                k==b"title" || k==b"description" || k==b"default" || k==b"examples" || k==b"example" ||
+                k==b"deprecated" || k==b"readOnly" || k==b"writeOnly" || k==b"format" { self.skip(0)?; }
+            else { self.unsupported(k)?; }
+            self.space()?;
+            if self.peek()==125 { self.byte()?; done=true; } else { self.take(44)?; }
+        }
+        let object=fields.is_some() || required.is_some() || extra.is_some() || closed;
+        let array=items.is_some() || least>0 || most!=usize::MAX;
+        let number=low.is_some() || high.is_some();
+        if reference.is_some() || union.is_some() {
+            // Both sides of an intersection would have to hold.
+            if self.strict && (!kinds.is_empty() || object || array || number || listed || (reference.is_some() && union.is_some())) {
+                self.reject(b"Unsupported in a strict JSON Schema",b"keywords beside $ref, anyOf, oneOf or allOf");
+                return None;
+            }
+            if fields.is_none() {
+                if let Some(pointer)=reference { return self.resolve(nodes,pointer,depth+1); }
+                return union;
+            }
+        }
+        if listed { return self.listing(nodes,kinds,strings,others); }
+        if kinds.is_empty() {
+            if object { kinds.push(copy(b"object")); }
+            else if array { kinds.push(copy(b"array")); }
+            else if number { kinds.push(copy(b"number")); }
+            else { return self.add(nodes,Schema::Any(VALUE_LEVELS)); }
+        }
+        if above { if let Some(bound)=low.as_mut() { bound.exclude(); } }
+        if below { if let Some(bound)=high.as_mut() { bound.exclude(); } }
+        let mut children=Vec::new();
+        let mut real=false;
+        for kind in &kinds { if kind.as_slice()==b"number" { real=true; } }
+        for kind in &kinds {
+            let t=kind.as_slice();
+            if real && t==b"integer" { continue; }
+            let node=if t==b"object" {
+                if let Some(members)=fields.take() { self.object(members,required.take().unwrap_or(Vec::new()))? }
+                else if closed { self.object(Vec::new(),required.take().unwrap_or(Vec::new()))? }
+                else {
+                    if self.strict && required.is_some() { self.reject(b"required names a missing property",b""); return None; }
+                    let value=if let Some(index)=extra { index } else { self.add(nodes,Schema::Any(VALUE_LEVELS))? };
+                    Schema::Map(value)
+                }
+            } else if t==b"array" {
+                let item=if let Some(index)=items { index } else { self.add(nodes,Schema::Any(VALUE_LEVELS))? };
+                Schema::Array(item,least,most)
+            } else if t==b"number" || t==b"integer" {
+                if low.is_some() || high.is_some() { Schema::Range(low.take(),high.take(),t==b"number") }
+                else if t==b"number" { Schema::Number }
+                else { Schema::Integer }
+            }
+            else if t==b"string" { Schema::Text }
+            else if t==b"boolean" { Schema::Boolean }
+            else if t==b"null" { Schema::Null }
+            else { self.reject(b"Unknown JSON Schema type",t); return None; };
+            children.push(self.add(nodes,node)?);
+        }
+        let first=*children.first()?;
+        if children.len()==1 { return Some(first); }
+        self.add(nodes,Schema::Union(children,false))
+    }
+
+    // Keep only the listed values that the type allows.
+    fn listing(&mut self,nodes:&mut Vec<Schema>,kinds:Vec<Vec<u8>>,mut strings:Vec<Vec<u8>>,others:Vec<Vec<u8>>)->Option<usize> {
+        let mut text=kinds.is_empty();
+        let mut boolean=text;
+        let mut null=text;
+        let mut integer=text;
+        let mut number=text;
+        for kind in &kinds {
+            let t=kind.as_slice();
+            if t==b"string" { text=true; }
+            else if t==b"boolean" { boolean=true; }
+            else if t==b"null" { null=true; }
+            else if t==b"integer" { integer=true; }
+            else if t==b"number" { integer=true; number=true; }
+        }
+        if !text { strings.clear(); }
+        let mut literals=Vec::new();
+        for value in others {
+            let first=value.first().copied().unwrap_or(0);
+            let whole=!value.contains(&46) && !value.contains(&101) && !value.contains(&69);
+            let fits=if first==110 { null } else if first==116 || first==102 { boolean } else { number || (integer && whole) };
+            if fits { literals.push(value); }
+        }
+        let mut children=Vec::new();
+        if !strings.is_empty() { children.push(self.add(nodes,Schema::Choices(strings))?); }
+        if !literals.is_empty() { children.push(self.add(nodes,Schema::Literals(literals))?); }
+        if children.is_empty() { return self.anything(nodes,b"enum without a usable value"); }
+        let first=*children.first()?;
+        if children.len()==1 { return Some(first); }
+        self.add(nodes,Schema::Union(children,false))
+    }
+
+    fn object(&mut self,fields:Vec<(Vec<u8>,usize)>,names:Vec<Vec<u8>>)->Option<Schema> {
+        let mut members=Vec::new();
+        let mut matched=0usize;
+        for (key,child) in fields {
+            let mut needed=false;
+            for name in &names { if &key==name { needed=true; } }
+            if needed { matched=matched.checked_add(1)?; }
+            members.push((key,child,needed));
+        }
+        if self.strict && matched!=names.len() { self.reject(b"required names a missing property",b""); return None; }
+        Some(Schema::Object(members))
     }
 
     fn specification(&mut self,nodes:&mut Vec<Schema>)->Option<()> {
         self.take(123)?;
         let mut named=false;
         let mut strict=false;
-        let mut description=false;
+        let mut start=None;
         loop {
             let key=self.field()?;
             let k=key.as_slice();
@@ -295,31 +531,47 @@ impl<'a> Parser<'a> {
                 let name=self.string()?;
                 if name.is_empty() || name.len()>64 { return None; }
                 named=true;
-            } else if k==b"strict" && !strict && self.boolean()? { strict=true; }
-            else if k==b"description" && !description { self.string()?; description=true; }
-            else if k==b"schema" && nodes.is_empty() { self.schema(nodes,0)?; }
-            else { return None; }
+            } else if k==b"strict" && self.peek()!=110 { strict=self.boolean()?; }
+            else {
+                if k==b"schema" && start.is_none() { start=Some(self.at); }
+                self.skip(0)?;
+            }
             self.space()?;
             if self.peek()==125 { self.byte()?; break; }
             self.take(44)?;
         }
-        if !named || nodes.is_empty() { return None; }
+        if !named { self.reject(b"json_schema needs a name",b""); return None; }
+        let index=self.document(nodes,start?,strict,0)?;
+        // The compiler starts from the last node.
+        if index.checked_add(1)?!=nodes.len() {
+            let mut children=Vec::new();
+            children.push(index);
+            self.add(nodes,Schema::Union(children,false))?;
+        }
         Some(())
     }
 
     fn format(&mut self,nodes:&mut Vec<Schema>)->Option<()> {
         self.take(123)?;
-        let mut typed=false;
+        let mut kind=None;
         loop {
             let key=self.field()?;
-            if key.as_slice()==b"type" && !typed && self.string()?.as_slice()==b"json_schema" { typed=true; }
-            else if key.as_slice()==b"json_schema" && nodes.is_empty() { self.specification(nodes)?; }
-            else { return None; }
+            if key.as_slice()==b"type" && kind.is_none() { kind=Some(self.string()?); }
+            else if key.as_slice()==b"json_schema" && nodes.is_empty() && self.peek()!=110 { self.specification(nodes)?; }
+            else { self.skip(0)?; }
             self.space()?;
             if self.peek()==125 { self.byte()?; break; }
             self.take(44)?;
         }
-        if !typed || nodes.is_empty() { return None; }
+        let kind=kind?;
+        let t=kind.as_slice();
+        if t==b"json_schema" { if nodes.is_empty() { return None; } }
+        else if !nodes.is_empty() { return None; }
+        else if t==b"json_object" {
+            let value=self.add(nodes,Schema::Any(REPLY_LEVELS))?;
+            self.add(nodes,Schema::Map(value))?;
+        }
+        else if t!=b"text" { self.reject(b"Unknown response_format type",t); return None; }
         Some(())
     }
 
@@ -327,7 +579,7 @@ impl<'a> Parser<'a> {
         let mut children=Vec::new();
         self.take(91)?;
         loop {
-            if children.len()>=16 { return None; }
+            if children.len()>=64 { self.reject(b"A schema union has over 64 branches",b""); return None; }
             children.push(self.schema(nodes,depth)?);
             self.space()?;
             if self.peek()==93 { self.byte()?; return Some(children); }
@@ -348,53 +600,56 @@ impl<'a> Parser<'a> {
         self.take(123)?;
         let mut name=None;
         let mut parameters=None;
-        let mut description=false;
         let mut strict=false;
         loop {
             let field=self.field()?;
             let k=field.as_slice();
             if k==b"name" && name.is_none() { name=Some(self.function_name()?); }
-            else if k==b"description" && !description { self.string()?; description=true; }
-            else if k==b"parameters" && parameters.is_none() {
-                let index=self.schema(nodes,2)?;
-                let Schema::Object(_)=nodes.get(index)? else { return None; };
-                parameters=Some(index);
+            else if k==b"strict" && self.peek()!=110 { strict=self.boolean()?; }
+            else {
+                if k==b"parameters" && parameters.is_none() && self.peek()!=110 { parameters=Some(self.at); }
+                self.skip(0)?;
             }
-            else if k==b"strict" && !strict { self.boolean()?; strict=true; }
-            else { return None; }
             self.space()?;
             if self.peek()==125 { self.byte()?; break; }
             self.take(44)?;
         }
-        let index=if let Some(value)=parameters { value } else {
-            let value=nodes.len();
-            nodes.push(Schema::Object(Vec::new()));
-            value
-        };
-        Some((name?,index))
+        let Some(start)=parameters else { return Some((name?,self.add(nodes,Schema::Object(Vec::new()))?)); };
+        let index=self.document(nodes,start,strict,2)?;
+        let object=match nodes.get(index)? { Schema::Object(_)=>true, Schema::Map(_)=>true, _=>false };
+        if object { return Some((name?,index)); }
+        // Arguments are always an object, even if the schema is a union.
+        let value=self.anything(nodes,b"parameters that aren't one object")?;
+        Some((name?,self.add(nodes,Schema::Map(value))?))
     }
 
     fn tools(&mut self,nodes:&mut Vec<Schema>,tools:&mut Vec<Tool>)->Option<()> {
         self.take(91)?;
+        self.space()?;
+        if self.peek()==93 { self.byte()?; return Some(()); }
         loop {
             self.space()?;
             let start=self.at;
-            if tools.len()>=16 { return None; }
+            if tools.len()>=TOOL_LIMIT { self.reject(b"tools has over 128 entries",b""); return None; }
             self.take(123)?;
             let mut typed=false;
             let mut function=None;
             loop {
                 let key=self.field()?;
-                if key.as_slice()==b"type" && !typed && self.string()?.as_slice()==b"function" { typed=true; }
+                if key.as_slice()==b"type" && !typed {
+                    let kind=self.string()?;
+                    if kind.as_slice()!=b"function" { self.reject(b"Unsupported tool type",&kind); return None; }
+                    typed=true;
+                }
                 else if key.as_slice()==b"function" && function.is_none() { function=Some(self.declaration(nodes)?); }
-                else { return None; }
+                else { self.skip(0)?; }
                 self.space()?;
                 if self.peek()==125 { self.byte()?; break; }
                 self.take(44)?;
             }
             if !typed { return None; }
             let (name,index)=function?;
-            for tool in &*tools { if tool.name==name { return None; } }
+            for tool in &*tools { if tool.name==name { self.reject(b"Two tools have the same name",&name); return None; } }
             tools.push(Tool {name,index,definition:copy(self.bytes.get(start..self.at)?)});
             self.space()?;
             if self.peek()==93 { self.byte()?; return Some(()); }
@@ -421,7 +676,7 @@ impl<'a> Parser<'a> {
                 if self.field()?.as_slice()!=b"name" { return None; }
                 name=Some(self.function_name()?);
                 self.take(125)?;
-            } else { return None; }
+            } else { self.reject(b"tool_choice must be auto, none, required or a function",b""); return None; }
             self.space()?;
             if self.peek()==125 { self.byte()?; break; }
             self.take(44)?;
@@ -438,15 +693,17 @@ impl<'a> Parser<'a> {
             let key=self.field()?;
             if key.as_slice()==b"name" && name.is_none() { name=Some(self.function_name()?); }
             else if key.as_slice()==b"arguments" && arguments.is_none() {
-                let bytes=self.string()?;
-                let mut parser=Parser {bytes:&bytes,at:0};
+                let mut bytes=self.string()?;
+                // Some servers write a call without arguments this way.
+                if bytes.is_empty() { bytes.extend_from_slice(b"{}"); }
+                let mut parser=Parser::new(&bytes);
                 parser.space()?;
                 if parser.peek()!=123 { return None; }
                 parser.skip(0)?;
                 parser.space()?;
                 if parser.at!=bytes.len() { return None; }
                 arguments=Some(bytes);
-            } else { return None; }
+            } else { self.skip(0)?; }
             self.space()?;
             if self.peek()==125 { self.byte()?; break; }
             self.take(44)?;
@@ -460,7 +717,7 @@ impl<'a> Parser<'a> {
         self.space()?;
         if self.peek()==93 { self.byte()?; return Some(calls); }
         loop {
-            if calls.len()>=16 { return None; }
+            if calls.len()>=TOOL_LIMIT { self.reject(b"tool_calls has over 128 entries",b""); return None; }
             self.take(123)?;
             let mut typed=false;
             let mut id=None;
@@ -475,7 +732,7 @@ impl<'a> Parser<'a> {
                 }
                 else if key.as_slice()==b"id" && id.is_none() { id=Some(self.string()?); }
                 else if key.as_slice()==b"function" && function.is_none() { function=Some(self.previous_function()?); }
-                else { return None; }
+                else { self.skip(0)?; }
                 self.space()?;
                 if self.peek()==125 { self.byte()?; break; }
                 self.take(44)?;
@@ -490,16 +747,49 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // Parts are separate blocks of text, so keep each on its own lines.
+    fn content(&mut self)->Option<Vec<u8>> {
+        if self.peek()!=91 { return self.string(); }
+        self.byte()?;
+        let mut out=Vec::new();
+        self.space()?;
+        if self.peek()==93 { self.byte()?; return Some(out); }
+        loop {
+            self.take(123)?;
+            let mut text=None;
+            let mut typed=false;
+            loop {
+                let key=self.field()?;
+                if key.as_slice()==b"type" && !typed {
+                    let kind=self.string()?;
+                    if kind.as_slice()!=b"text" { self.reject(b"Unsupported content part",&kind); return None; }
+                    typed=true;
+                }
+                else if key.as_slice()==b"text" && text.is_none() { text=Some(self.string()?); }
+                else { self.skip(0)?; }
+                self.space()?;
+                if self.peek()==125 { self.byte()?; break; }
+                self.take(44)?;
+            }
+            if !typed { return None; }
+            out.extend_from_slice(&text?);
+            self.space()?;
+            if self.peek()==93 { self.byte()?; return Some(out); }
+            self.take(44)?;
+            out.push(10);
+        }
+    }
+
     fn messages(&mut self,out:&mut Vec<Message>)->Option<()> {
         self.take(91)?;
         let mut pending:Vec<(Vec<u8>,Vec<u8>,Option<Message>)>=Vec::new();
         let mut received=0usize;
         loop {
-            if out.len().checked_add(received)? >=128 { return None; }
+            if out.len().checked_add(received)? >=MESSAGE_LIMIT { self.reject(b"messages has over 2048 entries",b""); return None; }
             self.take(123)?;
             let mut role=None;
             let mut text=None;
-            let mut null=false;
+            let mut refusal=None;
             let mut calls=None;
             let mut identifier=None;
             let mut name=None;
@@ -507,32 +797,32 @@ impl<'a> Parser<'a> {
             loop {
                 let key=self.field()?;
                 let k=key.as_slice();
-                if k==b"role" && role.is_none() { role=Some(self.string()?); }
-                else if k==b"content" && text.is_none() && !null {
-                    if self.peek()==110 { self.literal(b"null")?; null=true; }
-                    else { text=Some(self.string()?); }
-                }
-                else if k==b"reasoning_content" && reasoning.is_none() {
-                    if self.peek()==110 { self.literal(b"null")?; reasoning=Some(Vec::new()); }
-                    else { reasoning=Some(self.string()?); }
-                }
-                else if (k==b"refusal" || k==b"audio" || k==b"function_call" || k==b"annotations") && self.peek()==110 {
-                    self.literal(b"null")?;
-                }
+                // Clients send back whole replies, with null for unused fields.
+                if self.peek()==110 { self.literal(b"null")?; }
+                else if k==b"role" && role.is_none() { role=Some(self.string()?); }
+                else if k==b"content" && text.is_none() { text=Some(self.content()?); }
+                else if k==b"refusal" && refusal.is_none() { refusal=Some(self.string()?); }
+                else if k==b"reasoning_content" && reasoning.is_none() { reasoning=Some(self.string()?); }
+                else if k==b"audio" || k==b"function_call" { self.reject(b"Unsupported message field",k); return None; }
                 else if k==b"tool_calls" && calls.is_none() { calls=Some(self.previous_calls()?); }
                 else if k==b"tool_call_id" && identifier.is_none() { identifier=Some(self.string()?); }
-                else if k==b"name" && name.is_none() { name=Some(self.function_name()?); }
-                else { return None; }
+                else if k==b"name" && name.is_none() { name=Some(self.string()?); }
+                else { self.skip(0)?; }
                 self.space()?;
                 if self.peek()==125 { self.byte()?; break; }
                 self.take(44)?;
             }
-            let who=role?;
+            let mut who=role?;
+            // The templates only know the older name of this role.
+            if who.as_slice()==b"developer" { who=copy(b"system"); }
             let assistant=who.as_slice()==b"assistant";
             let tool=who.as_slice()==b"tool";
-            if !assistant && !tool && who.as_slice()!=b"user" && who.as_slice()!=b"system" { return None; }
-            if who.as_slice()==b"system" && !out.is_empty() { return None; }
+            if !assistant && !tool && who.as_slice()!=b"user" && who.as_slice()!=b"system" {
+                self.reject(b"Unsupported message role",&who);
+                return None;
+            }
             if !assistant && (reasoning.is_some() || calls.is_some()) { return None; }
+            if text.is_none() { text=refusal; }
             if text.is_none() && calls.as_ref()?.is_empty() { return None; }
             let message=Message { role:who,text:text.unwrap_or(Vec::new()),calls:calls.unwrap_or(Vec::new()),reasoning:reasoning.unwrap_or(Vec::new()) };
             if tool {
@@ -557,7 +847,7 @@ impl<'a> Parser<'a> {
                     received=0;
                 }
             } else {
-                if !pending.is_empty() || identifier.is_some() || name.is_some() { return None; }
+                if !pending.is_empty() { self.reject(b"A tool call has no result",b""); return None; }
                 for call in &message.calls {
                     for (old,_,_) in &pending { if old==&call.id { return None; } }
                     pending.push((copy(&call.id),copy(&call.name),None));
@@ -578,7 +868,7 @@ impl<'a> Parser<'a> {
 // Recover the original object slices, including nested arrays and escaped
 // strings, using the same bounded parser as assistant history.
 pub fn generated_calls(bytes:&[u8])->Option<Vec<Invocation>> {
-    let mut parser=Parser {bytes,at:0};
+    let mut parser=Parser::new(bytes);
     let mut calls=Vec::new();
     let batch=parser.peek()==91;
     if batch { parser.byte()?; }
@@ -610,7 +900,10 @@ fn configure(request:&mut Request,mut nodes:Vec<Schema>,tools:Vec<Tool>,choice:C
     let mut selected=None;
     match choice {
         Choice::Disabled=>return Some(()),
-        Choice::Automatic=>request.automatic=true,
+        Choice::Automatic=>{
+            if tools.is_empty() { return Some(()); }
+            request.automatic=true;
+        }
         Choice::Required=>{},
         Choice::Named(name)=>selected=Some(name),
     }
@@ -627,90 +920,147 @@ fn configure(request:&mut Request,mut nodes:Vec<Schema>,tools:Vec<Tool>,choice:C
         branches.push(nodes.len());
         nodes.push(Schema::Object(fields));
     }
-    if branches.is_empty() || nodes.len()>=256 { return None; }
+    if branches.is_empty() || nodes.len()>=NODE_LIMIT { return None; }
     nodes.push(Schema::Union(branches,true));
     request.tools_enabled=true;
     request.schema=nodes;
     Some(())
 }
 
-pub fn parse(bytes:&[u8],chat:bool)->Option<Request> {
-    std::str::from_utf8(bytes).ok()?;
-    let mut parser=Parser { bytes,at:0 };
-    let mut tools=Vec::new();
-    let mut nodes=Vec::new();
-    let mut choice=None;
-    let mut parallel=true;
-    let mut request=Request { definitions:Vec::new(),tools_enabled:false,automatic:false,parallel:false,schema:Vec::new(),cache:true,stops:Vec::new(),chat,stream:false,usage:false,tokens:false,model:Vec::new(),prompt:Vec::new(),
-        messages:Vec::new(),limit:128,temperature:0.0,top_p:1.0,seed:1 };
-    let mut seen=Vec::new();
-    let mut has_limit=false;
-    parser.take(123)?;
-    loop {
-        let key=parser.field()?;
-        for previous in &seen { if previous==&key { return None; } }
-        let k=key.as_slice();
-        if k==b"messages" && chat { parser.messages(&mut request.messages)?; }
-        else if k==b"prompt" && !chat { request.prompt=parser.string()?; }
-        else if k==b"model" { request.model=parser.string()?; }
-        else if k==b"stream" { request.stream=parser.boolean()?; }
-        else if k==b"return_tokens" { request.tokens=parser.boolean()?; }
-        else if k==b"stream_options" {
-            parser.take(123)?;
-            if parser.field()?.as_slice()!=b"include_usage" { return None; }
-            request.usage=parser.boolean()?;
-            parser.take(125)?;
-        }
-        else if k==b"max_tokens" || k==b"max_completion_tokens" {
-            if has_limit { return None; }
-            has_limit=true;
-            request.limit=parser.number()?.parse::<usize>().ok()?;
-        }
-        else if k==b"temperature" { request.temperature=parser.number()?.parse::<f32>().ok()?; }
-        else if k==b"top_p" { request.top_p=parser.number()?.parse::<f32>().ok()?; }
-        else if k==b"seed" { request.seed=parser.number()?.parse::<u64>().ok()?; }
-        else if k==b"n" { if parser.number()? != "1" { return None; } }
-        else if k==b"cache_prompt" { request.cache=parser.boolean()?; }
-        else if k==b"stop" {
-            if parser.peek()==110 { parser.literal(b"null")?; }
-            else {
-                let array=parser.peek()==91;
-                if array { parser.byte()?; }
-                loop {
-                    let stop=parser.string()?;
-                    if stop.is_empty() || stop.len()>256 || request.stops.len()>=8 { return None; }
-                    request.stops.push(stop);
-                    if !array { break; }
-                    parser.space()?;
-                    if parser.peek()==93 { parser.byte()?; break; }
-                    parser.take(44)?;
-                }
-            }
-        }
-        else if k==b"response_format" { parser.format(&mut request.schema)?; }
-        else if chat && k==b"tools" { parser.tools(&mut nodes,&mut tools)?; }
-        else if chat && k==b"tool_choice" { choice=Some(parser.choice()?); }
-        else if chat && k==b"parallel_tool_calls" { parallel=parser.boolean()?; }
-        else if k==b"json_schema" || k==b"tools" || k==b"grammar" || k==b"tool_choice" { return None; }
-        else { parser.skip(0)?; }
-        if seen.len()>=128 { return None; }
-        seen.push(key);
-        parser.space()?;
-        if parser.peek()==125 { parser.byte()?; break; }
-        parser.take(44)?;
+pub fn parse(bytes:&[u8],chat:bool)->Option<Request> { explain(bytes,chat).ok() }
+
+// The error is a reason for the client.
+pub fn explain(bytes:&[u8],chat:bool)->Result<Request,Vec<u8>> {
+    let mut parser=Parser::new(bytes);
+    if let Some(request)=parser.request(chat) { return Ok(request); }
+    if parser.reason.is_empty() {
+        parser.reason.extend_from_slice(b"Invalid request body near byte ");
+        crate::decimal(&mut parser.reason,parser.at as u64);
     }
-    parser.space()?;
-    if parser.at!=bytes.len() || request.limit==0 || request.limit>32768 ||
-        !request.temperature.is_finite() || request.temperature<0.0 || request.temperature>10.0 ||
-        !request.top_p.is_finite() || request.top_p<=0.0 || request.top_p>1.0 ||
-        (request.messages.is_empty() && request.prompt.is_empty()) { return None; }
-    if !tools.is_empty() || choice.is_some() {
-        configure(&mut request,nodes,tools,choice.unwrap_or(Choice::Automatic))?;
-        request.parallel=parallel && request.tools_enabled;
-    }
-    if !request.schema.is_empty() && !request.stops.is_empty() { return None; }
-    Some(request)
+    Err(parser.reason)
 }
+
+impl<'a> Parser<'a> {
+    fn request(&mut self,chat:bool)->Option<Request> {
+        std::str::from_utf8(self.bytes).ok()?;
+        let mut tools=Vec::new();
+        let mut nodes=Vec::new();
+        let mut choice=None;
+        let mut parallel=true;
+        let mut request=Request { definitions:Vec::new(),tools_enabled:false,automatic:false,parallel:false,schema:Vec::new(),cache:true,stops:Vec::new(),chat,stream:false,usage:false,tokens:false,model:Vec::new(),prompt:Vec::new(),
+            messages:Vec::new(),limit:128,temperature:0.0,top_p:1.0,seed:None,interim:false };
+        let mut seen:Vec<Vec<u8>>=Vec::new();
+        let mut has_limit=false;
+        self.take(123)?;
+        loop {
+            let key=self.field()?;
+            for previous in &seen { if previous==&key { return None; } }
+            let k=key.as_slice();
+            // Null means the default, as if the option were left out.
+            if self.peek()==110 { self.literal(b"null")?; }
+            else if k==b"messages" && chat { self.messages(&mut request.messages)?; }
+            else if k==b"prompt" && !chat { request.prompt=self.string()?; }
+            else if k==b"model" { request.model=self.string()?; }
+            else if k==b"stream" { request.stream=self.boolean()?; }
+            else if k==b"return_tokens" { request.tokens=self.boolean()?; }
+            else if k==b"stream_options" { self.stream_options(&mut request)?; }
+            else if k==b"max_tokens" || k==b"max_completion_tokens" {
+                if has_limit { self.reject(b"Send max_tokens or max_completion_tokens, not both",b""); return None; }
+                has_limit=true;
+                request.limit=self.number()?.parse::<usize>().ok()?;
+            }
+            else if k==b"temperature" { request.temperature=self.number()?.parse::<f32>().ok()?; }
+            else if k==b"top_p" { request.top_p=self.number()?.parse::<f32>().ok()?; }
+            else if k==b"seed" {
+                let number=self.number()?;
+                request.seed=Some(if number.as_bytes().first()==Some(&45) { number.parse::<i64>().ok()?.cast_unsigned() }
+                    else { number.parse::<u64>().ok()? });
+            }
+            else if k==b"n" { if self.number()? != "1" { self.reject(b"n must be 1",b""); return None; } }
+            else if k==b"cache_prompt" { request.cache=self.boolean()?; }
+            else if k==b"stop" { self.stops(&mut request.stops)?; }
+            else if k==b"response_format" { self.format(&mut request.schema)?; }
+            else if chat && k==b"tools" { self.tools(&mut nodes,&mut tools)?; }
+            else if chat && k==b"tool_choice" { choice=Some(self.choice()?); }
+            else if chat && k==b"parallel_tool_calls" { parallel=self.boolean()?; }
+            else if k==b"json_schema" || k==b"tools" || k==b"grammar" || k==b"tool_choice" {
+                self.reject(b"Unsupported request field",k);
+                return None;
+            }
+            else { self.skip(0)?; }
+            if seen.len()>=128 { return None; }
+            seen.push(key);
+            self.space()?;
+            if self.peek()==125 { self.byte()?; break; }
+            self.take(44)?;
+        }
+        self.space()?;
+        if self.at!=self.bytes.len() { return None; }
+        if request.limit==0 || request.limit>32768 { self.reject(b"max_tokens must be from 1 to 32768",b""); return None; }
+        if !request.temperature.is_finite() || request.temperature<0.0 || request.temperature>10.0 {
+            self.reject(b"temperature must be from 0 to 10",b"");
+            return None;
+        }
+        if !request.top_p.is_finite() || request.top_p<=0.0 || request.top_p>1.0 {
+            self.reject(b"top_p must be above 0 and at most 1",b"");
+            return None;
+        }
+        if request.messages.is_empty() && request.prompt.is_empty() { self.reject(b"There is no message or prompt",b""); return None; }
+        if !tools.is_empty() || choice.is_some() {
+            if !request.schema.is_empty() {
+                let mut disabled=tools.is_empty();
+                if let Some(Choice::Disabled)=&choice { disabled=true; }
+                if !disabled { self.reject(b"response_format needs tool_choice none when there are tools",b""); return None; }
+            }
+            if configure(&mut request,nodes,tools,choice.unwrap_or(Choice::Automatic)).is_none() {
+                self.reject(b"tool_choice needs a declared tool",b"");
+                return None;
+            }
+            request.parallel=parallel && request.tools_enabled;
+        }
+        if !request.schema.is_empty() && !request.stops.is_empty() {
+            self.reject(b"stop can't be combined with tools or a JSON response_format",b"");
+            return None;
+        }
+        Some(request)
+    }
+
+    fn stream_options(&mut self,request:&mut Request)->Option<()> {
+        self.take(123)?;
+        self.space()?;
+        if self.peek()==125 { self.byte()?; return Some(()); }
+        loop {
+            let key=self.field()?;
+            if key.as_slice()==b"include_usage" && self.peek()!=110 { request.usage=self.boolean()?; }
+            else { self.skip(0)?; }
+            self.space()?;
+            if self.peek()==125 { self.byte()?; return Some(()); }
+            self.take(44)?;
+        }
+    }
+
+    fn stops(&mut self,out:&mut Vec<Vec<u8>>)->Option<()> {
+        let array=self.peek()==91;
+        if array {
+            self.byte()?;
+            self.space()?;
+            if self.peek()==93 { self.byte()?; return Some(()); }
+        }
+        loop {
+            let stop=self.string()?;
+            if stop.is_empty() || stop.len()>256 || out.len()>=8 {
+                self.reject(b"stop takes up to 8 strings of 1 to 256 bytes",b"");
+                return None;
+            }
+            out.push(stop);
+            if !array { return Some(()); }
+            self.space()?;
+            if self.peek()==93 { self.byte()?; return Some(()); }
+            self.take(44)?;
+        }
+    }
+}
+
 fn encode_utf8(code: u32, output: &mut Vec<u8>) {
     if code < 0x80 {
         output.push(code as u8);

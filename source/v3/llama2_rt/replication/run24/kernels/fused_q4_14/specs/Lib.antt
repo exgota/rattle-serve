@@ -77,15 +77,27 @@ abbrev pub subloop : ℕ
 subloop = 0
 abbrev pub epilogue : ℕ
 epilogue = 1
-abbrev pub g0 : ℕ
-g0 = 2
-abbrev pub g2 : ℕ
-g2 = 3
-abbrev pub g4 : ℕ
-g4 = 4
-abbrev pub g6 : ℕ
-g6 = 5
-abbrev pub fp_a : ℕ
-fp_a = 6
-abbrev pub fp_b : ℕ
-fp_b = 7
+abbrev pub tile_0 : ℕ
+tile_0 = 2
+abbrev pub middle_0 : ℕ
+middle_0 = 3
+abbrev pub finish_0 : ℕ
+finish_0 = 4
+abbrev pub tile_1 : ℕ
+tile_1 = 5
+abbrev pub middle_1 : ℕ
+middle_1 = 6
+abbrev pub finish_1 : ℕ
+finish_1 = 7
+abbrev pub tile_2 : ℕ
+tile_2 = 8
+abbrev pub middle_2 : ℕ
+middle_2 = 9
+abbrev pub finish_2 : ℕ
+finish_2 = 10
+abbrev pub tile_3 : ℕ
+tile_3 = 11
+abbrev pub middle_3 : ℕ
+middle_3 = 12
+abbrev pub finish_3 : ℕ
+finish_3 = 13

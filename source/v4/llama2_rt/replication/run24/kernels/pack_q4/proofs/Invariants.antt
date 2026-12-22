@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.pack_q4.crate.given use pack-given
+from Rattle.pack_q4.specs use packed_word
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub pack {𝓁} : pack-given {𝓁, _}
+pack = record {
+  loop-line = λ now.
+      let old = now.args.record.old in
+      (now.record.new ≡ now.args.record.new)
+      × (length now.record.old ≡ 608)
+      × ((i : ℕ)
+          → i / 16 < now.line
+          → i % 16 ≡ now.args.lane
+          → get_or now.record.old i 0 ≡ packed_word now.args.block.now now.args.scale now.args.second_scale (i / 16))
+      × ((i : ℕ) → i < 608 → ¬ (i % 16 ≡ now.args.lane) → get_or now.record.old i 0 ≡ get_or old i 0);
+  loop-line-measure = λ now. 38 - now.line;
+}

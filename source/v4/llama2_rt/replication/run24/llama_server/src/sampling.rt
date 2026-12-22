@@ -16,7 +16,9 @@ fn sample_all(values: &[f32], coin: f32) -> Option<usize> {
         cumulative += number(values[index]);
         if coin < scalar(cumulative) { return Some(index); }
     }
-    values.len().checked_sub(1)
+    // Rounding left the total below this draw. That says nothing about the last
+    // id, so pick the likeliest one, where the shortfall distorts least.
+    llama2_model::argmax(values)
 }
 
 fn nucleus(values: &[f32], top_p: f32, coin: f32) -> Option<usize> {
@@ -103,12 +105,7 @@ pub fn choose(logits:&mut [f32],temperature:f32,top_p:f32,seed:&mut u64,
             } else {
                 machine.mask(table,config,logits,remaining)?;
             }
-            let mut pick=sample(logits,temperature,top_p,seed)?;
-            // The original full sampler falls back to the last vocabulary id
-            // on rounding shortfall. Choose the last positive mass instead.
-            if temperature>0.0 && top_p>=1.0 && *logits.get(pick)?==0.0 {
-                for i in 0..logits.len() { if logits[i]>0.0 { pick=i; } }
-            }
+            let pick=sample(logits,temperature,top_p,seed)?;
             let selected=*logits.get(pick)?;
             if !selected.is_finite() || (temperature>0.0 && selected<=0.0) { return None; }
             pick

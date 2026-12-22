@@ -6,8 +6,86 @@ use llama2_gguf::{ModelConfig,end_token};
 // Children are indices into a postorder arena. A field carries its required bit.
 #[derive(Drop)]
 pub enum Schema {
-    Object(Vec<(Vec<u8>,usize,bool)>), Union(Vec<usize>,bool), Array(usize), Text, Number, Integer, Boolean, Null,
+    Object(Vec<(Vec<u8>,usize,bool)>), Union(Vec<usize>,bool), Text, Number, Integer, Boolean, Null,
     Choices(Vec<Vec<u8>>),
+    // An item and the least and most repeats. usize::MAX is unbounded.
+    Array(usize,usize,usize),
+    // Raw JSON scalars other than strings.
+    Literals(Vec<Vec<u8>>),
+    // Lower and upper limits, and whether a fraction is allowed.
+    Range(Option<Bound>,Option<Bound>,bool),
+    // Any keys, with one schema for all values.
+    Map(usize),
+    // Any JSON value with at most this many levels of containers.
+    Any(usize),
+}
+
+// A decimal limit split at its point, without redundant zeros. Zero has no digits.
+#[derive(Drop)]
+pub struct Bound { negative:bool, whole:Vec<u8>, part:Vec<u8>, open:bool }
+
+impl Bound {
+    // The text is a JSON number. None means too long to compare digit by digit.
+    pub fn new(text:&[u8],open:bool)->Option<Self> {
+        let mut digits=Vec::new();
+        let mut point=0usize;
+        let mut exponent=0usize;
+        let mut fraction=false;
+        let mut scaled=false;
+        let mut down=false;
+        for &b in text {
+            if b==101 || b==69 { scaled=true; }
+            else if b==46 { fraction=true; }
+            else if b==45 { down=scaled; }
+            else if b>=48 && b<=57 {
+                if scaled { exponent=exponent.checked_mul(10)?.checked_add((b-48) as usize)?; }
+                else {
+                    digits.push(b);
+                    if !fraction { point=point.checked_add(1)?; }
+                }
+            }
+        }
+        if exponent>DIGIT_LIMIT { return None; }
+        let mut padded=Vec::new();
+        if down { for _ in 0..exponent { padded.push(48u8); } }
+        padded.extend_from_slice(&digits);
+        if !down {
+            for _ in 0..exponent { padded.push(48u8); }
+            point=point.checked_add(exponent)?;
+        }
+        let mut left=padded.get(..point)?;
+        while left.first()==Some(&48) { left=left.get(1..)?; }
+        let mut right=padded.get(point..)?;
+        while right.last()==Some(&48) { right=right.get(..right.len().checked_sub(1)?)?; }
+        if left.len()>DIGIT_LIMIT || right.len()>DIGIT_LIMIT { return None; }
+        let mut whole=Vec::new();
+        whole.extend_from_slice(left);
+        let mut part=Vec::new();
+        part.extend_from_slice(right);
+        let zero=whole.is_empty() && part.is_empty();
+        Some(Self { negative:!zero && text.first()==Some(&45),whole,part,open })
+    }
+
+    pub fn exclude(&mut self) { self.open=true; }
+
+    fn zero(&self)->bool { self.whole.is_empty() && self.part.is_empty() }
+}
+
+// How the digits so far compare with a limit's digits.
+const LESS:u8=0;
+const EQUAL:u8=1;
+const GREATER:u8=2;
+
+fn compare(so_far:u8,digits:&[u8],position:usize,byte:u8)->u8 {
+    if so_far!=EQUAL { return so_far; }
+    let digit=digits.get(position).copied().unwrap_or(48);
+    if byte<digit { LESS } else if byte>digit { GREATER } else { EQUAL }
+}
+
+// A shorter whole part is smaller, whatever its digits are.
+fn settle(so_far:u8,limit:Option<&Bound>,count:usize)->u8 {
+    if let Some(bound)=limit { if count<bound.whole.len() { return LESS; } }
+    so_far
 }
 
 #[derive(Drop)]
@@ -65,8 +143,13 @@ pub enum Transfer {
 
 // Zero is the dead state. State one has no outgoing transitions.
 const ACCEPT:usize=1;
-const ROW_LIMIT:usize=2048;
+// A row takes 512 bytes, so a table has at most 24 MiB.
+const ROW_LIMIT:usize=49152;
 const CALL_LIMIT:usize=4;
+pub const NODE_LIMIT:usize=2048;
+// The most array positions that are counted, and the longest limit on a number.
+pub const REPEAT_LIMIT:usize=16;
+const DIGIT_LIMIT:usize=40;
 
 fn quoted(text:&[u8])->Option<Vec<u8>> {
     std::str::from_utf8(text).ok()?;
@@ -89,13 +172,16 @@ fn quoted(text:&[u8])->Option<Vec<u8>> {
 // number overlap, as do two arrays (both permit the empty array).
 fn category(node:&Schema)->u8 {
     match node {
-        Schema::Object(_)=>1, Schema::Array(_)=>2, Schema::Text=>3, Schema::Choices(_)=>3,
+        Schema::Object(_)=>1, Schema::Array(_,_,_)=>2, Schema::Text=>3, Schema::Choices(_)=>3,
         Schema::Number=>4, Schema::Integer=>4, Schema::Boolean=>5, Schema::Null=>6,
-        Schema::Union(_,_)=>0,
+        Schema::Map(_)=>1, Schema::Range(_,_,_)=>4,
+        Schema::Union(_,_)=>0, Schema::Literals(_)=>0, Schema::Any(_)=>0,
     }
 }
 
-fn disjoint(nodes:&[Schema],a:usize,b:usize)->Option<bool> {
+// References can share nodes, so limit the pairs rather than the depth.
+fn disjoint(nodes:&[Schema],a:usize,b:usize,budget:&mut usize)->Option<bool> {
+    *budget=(*budget).checked_sub(1)?;
     let left=nodes.get(a)?;
     let right=nodes.get(b)?;
     let x=category(left);
@@ -113,7 +199,7 @@ fn disjoint(nodes:&[Schema],a:usize,b:usize)->Option<bool> {
             for (key,i,required) in first {
                 if !*required || *i>=a { continue; }
                 for (name,j,needed) in second {
-                    if *needed && *j<b && key==name && disjoint(nodes,*i,*j)? { return Some(true); }
+                    if *needed && *j<b && key==name && disjoint(nodes,*i,*j,budget)? { return Some(true); }
                 }
             }
         }
@@ -227,6 +313,133 @@ impl Decoder {
         Some(start)
     }
 
+    // Compare digits with both limits while reading them. The states are the
+    // phase, the digits read in it, and the order against each limit.
+    // Phases: 0 start, 1 whole part, 2 lone zero, 3 after the point, 4 fraction.
+    fn magnitude(&mut self,low:Option<&Bound>,high:Option<&Bound>,fraction:bool,to:usize)->Option<usize> {
+        let empty:&[u8]=b"";
+        let mut low_whole=empty;
+        let mut low_part=empty;
+        let mut high_whole=empty;
+        let mut high_part=empty;
+        let mut above=GREATER;
+        let mut below=LESS;
+        if let Some(bound)=low { low_whole=bound.whole.as_slice(); low_part=bound.part.as_slice(); above=EQUAL; }
+        if let Some(bound)=high { high_whole=bound.whole.as_slice(); high_part=bound.part.as_slice(); below=EQUAL; }
+        let wide=low_whole.len().max(high_whole.len()).checked_add(1)?;
+        let deep=low_part.len().max(high_part.len());
+        let start=self.row()?;
+        let mut states:Vec<(u8,usize,u8,u8,usize)>=Vec::new();
+        states.push((0,0,above,below,start));
+        let mut cursor=0usize;
+        while let Some(&(phase,count,a,b,row))=states.get(cursor) {
+            cursor=cursor.checked_add(1)?;
+            let mut x=a;
+            let mut y=b;
+            if phase==1 || phase==2 { x=settle(a,low,count); y=settle(b,high,count); }
+            // The number may end here. A limit's remaining fraction isn't zero.
+            if phase==1 || phase==2 || phase==4 {
+                let read=if phase==4 { count } else { 0 };
+                let mut over=x==GREATER;
+                if x==EQUAL && read>=low_part.len() { if let Some(bound)=low { over=!bound.open; } }
+                let mut under=y==LESS;
+                if y==EQUAL {
+                    if read<high_part.len() { under=true; }
+                    else if let Some(bound)=high { under=!bound.open; }
+                }
+                if over && under { self.copy_edges(to,row)?; }
+            }
+            for byte in 46..=57u8 {
+                let mut next=(0u8,0usize,x,y);
+                if byte==47 { continue; }
+                if byte==46 {
+                    if !fraction || (phase!=1 && phase!=2) { continue; }
+                    next.0=3;
+                } else if phase==0 && byte==48 { next=(2,0,a,b); }
+                else if phase==0 || phase==1 {
+                    let read=count.checked_add(1)?.min(wide);
+                    next=(1,read,compare(a,low_whole,count,byte),compare(b,high_whole,count,byte));
+                    if low.is_some() && read>low_whole.len() { next.2=GREATER; }
+                    if high.is_some() && read>high_whole.len() { continue; }
+                } else if phase>=3 {
+                    next=(4,count.checked_add(1)?.min(deep),compare(a,low_part,count,byte),compare(b,high_part,count,byte));
+                } else { continue; }
+                if next.0>=3 && (next.2==LESS || next.3==GREATER) { continue; }
+                let mut target=0usize;
+                for &(p,n,above,below,id) in &states {
+                    if p==next.0 && n==next.1 && above==next.2 && below==next.3 { target=id; break; }
+                }
+                if target==0 {
+                    target=self.row()?;
+                    states.push((next.0,next.1,next.2,next.3,target));
+                }
+                self.edge(row,byte,target)?;
+            }
+        }
+        Some(start)
+    }
+
+    // A negative number's digits have the limits swapped.
+    fn range(&mut self,low:&Option<Bound>,high:&Option<Bound>,fraction:bool,to:usize)->Option<usize> {
+        let start=self.row()?;
+        let mut floor=None;
+        let mut signed=true;
+        if let Some(bound)=low { if !bound.negative { floor=Some(bound); signed=false; } }
+        let mut ceiling=None;
+        let mut unsigned=true;
+        if let Some(bound)=high {
+            if bound.negative { unsigned=false; }
+            if bound.negative || (bound.open && bound.zero()) { ceiling=Some(bound); }
+        }
+        if unsigned {
+            let digits=self.magnitude(floor,high.as_ref(),fraction,to)?;
+            self.copy_edges(digits,start)?;
+        }
+        if signed {
+            let digits=self.magnitude(ceiling,low.as_ref(),fraction,to)?;
+            self.edge(start,45,digits)?;
+        }
+        Some(start)
+    }
+
+    // The row after a container's element, and the row after its comma.
+    fn separator(&mut self,close:u8,to:usize)->Option<(usize,usize)> {
+        let after=self.prefix(close,to)?;
+        let repeat=self.row()?;
+        self.edge(after,44,repeat)?;
+        Some((after,repeat))
+    }
+
+    fn mapping(&mut self,value:usize,repeat:usize,to:usize)->Option<usize> {
+        let colon=self.prefix(58,value)?;
+        let key=self.string(colon)?;
+        self.copy_edges(key,repeat)?;
+        self.edge(key,125,to)?;
+        self.prefix(123,key)
+    }
+
+    // A finite table can't match nested brackets without a level limit.
+    fn any(&mut self,levels:usize,to:usize)->Option<usize> {
+        let start=self.string(to)?;
+        let number=self.numeric(to,true)?;
+        self.copy_edges(number,start)?;
+        self.word(start,b"false",to)?;
+        self.word(start,b"true",to)?;
+        self.word(start,b"null",to)?;
+        if let Some(inner)=levels.checked_sub(1) {
+            let (after,repeat)=self.separator(93,to)?;
+            let item=self.any(inner,after)?;
+            self.copy_edges(item,repeat)?;
+            self.edge(item,93,to)?;
+            self.edge(start,91,item)?;
+            let (after,repeat)=self.separator(125,to)?;
+            let value=self.any(inner,after)?;
+            let object=self.mapping(value,repeat,to)?;
+            self.copy_edges(object,start)?;
+        }
+        Some(start)
+    }
+
     // A work list of paired states handles common prefixes and cycles.
     // Reuse identical continuations. The same row budget covers all products.
     fn merge_states(&mut self,left:usize,right:usize)->Option<usize> {
@@ -285,7 +498,7 @@ impl Decoder {
     }
 
     fn build(&mut self,nodes:&[Schema],index:usize,to:usize,depth:usize)->Option<usize> {
-        if depth>=12 { return None; }
+        if depth>12 { return None; }
         match nodes.get(index)? {
             Schema::Object(fields)=>self.object(nodes,fields,index,to,depth),
             Schema::Union(children,exclusive)=>{
@@ -295,7 +508,8 @@ impl Decoder {
                     if child>=index { return None; }
                     if *exclusive {
                         for j in 0..i {
-                            if !disjoint(nodes,child,*children.get(j)?)? { return None; }
+                            let mut budget=65536usize;
+                            if !disjoint(nodes,child,*children.get(j)?,&mut budget)? { return None; }
                         }
                     }
                     let branch=self.build(nodes,child,to,depth+1)?;
@@ -304,15 +518,63 @@ impl Decoder {
                 if start==0 { return None; }
                 Some(start)
             }
-            Schema::Array(child)=>{
+            Schema::Array(child,least,most)=>{
                 if *child>=index { return None; }
-                let repeat=self.row()?;
-                let after=self.prefix(93,to)?;
-                self.edge(after,44,repeat)?;
-                let item=self.build(nodes,*child,after,depth+1)?;
-                self.copy_edges(item,repeat)?;
-                self.edge(item,93,to)?;
-                self.prefix(91,item)
+                if *least==0 && *most==usize::MAX {
+                    let (after,repeat)=self.separator(93,to)?;
+                    let item=self.build(nodes,*child,after,depth+1)?;
+                    self.copy_edges(item,repeat)?;
+                    self.edge(item,93,to)?;
+                    return self.prefix(91,item);
+                }
+                // One copy of the item per counted position, from the last.
+                let endless=*most==usize::MAX;
+                let copies=if endless { *least } else { *most };
+                if copies>REPEAT_LIMIT || *least>copies { return None; }
+                let mut next=0usize;
+                let mut count=copies;
+                while count>0 {
+                    let after=self.row()?;
+                    if count>=*least { self.edge(after,93,to)?; }
+                    let last=endless && count==copies;
+                    if last { next=self.row()?; }
+                    if next!=0 { self.edge(after,44,next)?; }
+                    let item=self.build(nodes,*child,after,depth+1)?;
+                    if last { self.copy_edges(item,next)?; }
+                    next=item;
+                    count=count.checked_sub(1)?;
+                }
+                let first=self.row()?;
+                if next!=0 { self.copy_edges(next,first)?; }
+                if *least==0 { self.edge(first,93,to)?; }
+                self.prefix(91,first)
+            }
+            Schema::Map(child)=>{
+                if *child>=index { return None; }
+                let (after,repeat)=self.separator(125,to)?;
+                let value=self.build(nodes,*child,after,depth+1)?;
+                self.mapping(value,repeat,to)
+            }
+            Schema::Any(levels)=>self.any(*levels,to),
+            Schema::Range(low,high,fraction)=>self.range(low,high,*fraction,to),
+            Schema::Literals(values)=>{
+                if values.is_empty() { return None; }
+                let start=self.row()?;
+                for value in values {
+                    // Unlike a string, 1 can go on as 12, so each end keeps
+                    // its own row with the exits of the continuation.
+                    let mut state=start;
+                    for &b in value {
+                        let next=*self.rows.get(state)?.get(b as usize)?;
+                        if next==0 {
+                            let child=self.row()?;
+                            self.edge(state,b,child)?;
+                            state=child;
+                        } else { state=next as usize; }
+                    }
+                    self.copy_edges(to,state)?;
+                }
+                Some(start)
             }
             Schema::Text=>self.string(to),
             Schema::Number=>self.numeric(to,true),
@@ -368,7 +630,7 @@ impl Decoder {
 
     pub fn compile(nodes:&[Schema],limit:usize,parallel:bool)->Option<Self> {
         let root=nodes.len().checked_sub(1)?;
-        if nodes.len()>256 { return None; }
+        if nodes.len()>NODE_LIMIT { return None; }
         let mut decoder=Self { rows:Vec::new(),distance:Vec::new(),state:0,masks:Vec::new(),saved:Vec::new(),replace:0,comparisons:0,automatic:false,line_start:true,matched:0,candidate:0,array:false,parallel };
         decoder.row()?;
         decoder.row()?;
@@ -377,21 +639,58 @@ impl Decoder {
         for b in 0..=255u8 {
             if b!=123 && *decoder.rows.get(decoder.state)?.get(b as usize)?!=0 { return None; }
         }
+        decoder.compact()?;
         if parallel { decoder.batch()?; }
         decoder.distances()?;
         if *decoder.distance.get(decoder.state)? >limit { return None; }
         Some(decoder)
     }
 
+    // Merging keys leaves rows that nothing reaches. Keep only the others.
+    fn compact(&mut self)->Option<()> {
+        let mut moved:Vec<usize>=Vec::new();
+        moved.try_resize(self.rows.len(),0usize).ok()?;
+        *moved.get_mut(ACCEPT)?=ACCEPT;
+        *moved.get_mut(self.state)?=2;
+        let mut order=Vec::new();
+        order.push(self.state);
+        let mut cursor=0usize;
+        while let Some(&index)=order.get(cursor) {
+            cursor=cursor.checked_add(1)?;
+            for &target in self.rows.get(index)? {
+                let slot=moved.get_mut(target as usize)?;
+                if target==0 || *slot!=0 { continue; }
+                order.push(target as usize);
+                *slot=order.len().checked_add(1)?;
+            }
+        }
+        let mut rows=Vec::new();
+        for index in 0..=ACCEPT { rows.push(self.rows.get(index)?.clone()); }
+        for &index in &order {
+            let mut edges=Vec::new();
+            edges.try_reserve_exact(256).ok()?;
+            for &target in self.rows.get(index)? {
+                let id=*moved.get(target as usize)?;
+                if id>=ROW_LIMIT { return None; }
+                edges.push(id as u16);
+            }
+            rows.push(edges);
+        }
+        self.rows=rows;
+        self.state=2;
+        Some(())
+    }
+
     // Keep the object entry for single calls. Copy its transitions once
     // per array position, redirecting ACCEPT to a bounded separator row.
+    // A large table gets fewer positions, or none.
     // The union and its pair comparisons are built just once. Install '['
     // last so a nested batch cannot re-enter through the object root.
     fn batch(&mut self)->Option<()> {
         let count=self.rows.len();
-        if count>ROW_LIMIT { return None; }
         let mut next=0usize;
         for _ in 0..CALL_LIMIT {
+            if self.rows.len().checked_add(count)?>ROW_LIMIT { break; }
             let offset=self.rows.len().checked_sub(1)?;
             let mut separator=Vec::new();
             separator.try_resize(256,0u16).ok()?;
@@ -412,6 +711,7 @@ impl Decoder {
             next=offset.checked_add(self.state)?;
         }
         if next>0xffff { return None; }
+        if next==0 { self.parallel=false; }
         *self.rows.get_mut(self.state)?.get_mut(91)?=next as u16;
         Some(())
     }

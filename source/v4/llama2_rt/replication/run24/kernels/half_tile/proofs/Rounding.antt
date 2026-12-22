@@ -1,0 +1,30 @@
+-- What the cache loses. These say what the two conversions' contracts mean together.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.half_tile.specs use narrowed, widened
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- Every stored pattern survives a round trip.
+pub narrowed-widened : (half : ℕ)
+    → half < 65536
+    → (half % 32768 ≡ 0) ⊎ (1024 ≤ half % 32768 × half % 32768 < 31744)
+    → narrowed (widened half) ≡ half
+narrowed-widened half fits kind = grind
+
+-- A normal value moves by at most half a unit in the last place, and keeps its sign.
+pub widened-narrowed : (word : ℕ)
+    → word < 4294967296
+    → 947912704 ≤ word % 2147483648
+    → word % 2147483648 < 1199566848
+    → (widened (narrowed word) ≤ word + 4096)
+      × (word ≤ widened (narrowed word) + 4096)
+      × (widened (narrowed word) / 2147483648 ≡ word / 2147483648)
+      × (narrowed word % 32768 < 31744)
+widened-narrowed word fits low high = (grind, grind, grind, grind)
+
+-- A smaller one goes to the zero of its sign.
+pub widened-flushed : (word : ℕ)
+    → word < 4294967296
+    → word % 2147483648 < 947912704
+    → widened (narrowed word) ≡ word / 2147483648 * 2147483648
+widened-flushed word fits low = grind

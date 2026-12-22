@@ -22,9 +22,7 @@ from std.List use List, [], ◌∷◌
 from std.Option use none
 from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
-from native.Bits use bit_and-le_right
-pub masked : (x : ℕ) → bit_and x 252645135 % 4294967296 ≡ bit_and x 252645135
-masked x = omega (bit_and-le_right x 252645135)
+from Rattle.nibbles.crate.proofs.ByteSums use AreAll, nibble-row, whole-mask
 
 pub first_word : (x : ℕ) → lane size32 0 x ≡ x % 4294967296
 first_word x = lane-first size32 0 x omega
@@ -53,6 +51,8 @@ mod _ (to weights input : List ℕ) where
         × (s.general r10 ≡ i * 4)
         × i ≤ length to
         × (i % 16 ≡ 0)
+    masks : AreAll 252645135 (s.vector 14)
+    ones : AreAll 65537 (s.vector 15)
     has_input : (j : ℕ) → c 2 j ≡ get_or input j 0
     has_source : (j : ℕ) → c 1 j ≡ get_or weights j 0
     filled : IsFilled i (λ j. get_or to j 0) wanted (c 0)
@@ -78,39 +78,62 @@ mod _ (to weights input : List ℕ) where
               tt)),
             λ has_more.
               let fits : i + 16 ≤ length to = grind_qf in
-              within 1 (4 * i + 0) omega (within 2 (i / 2 + 0) omega (within 2 (i / 2 + 4) omega (
-              within 1 (4 * i + 16) omega (within 2 (i / 2 + 1) omega (within 2 (i / 2 + 5) omega (
-              within 1 (4 * i + 32) omega (within 2 (i / 2 + 2) omega (within 2 (i / 2 + 6) omega (
-              within 1 (4 * i + 48) omega (within 2 (i / 2 + 3) omega (within 2 (i / 2 + 7) omega (
-                    within 0 i omega (
-                      by_blocks left (i + 16) _ _ omega (record {
-                        kept = now.kept;
-                        registers = omega;
-                        has_input = now.has_input;
-                        has_source = now.has_source;
-                        filled = fills now.filled λ k is_in.
-                            let base : (i + k) / 16 * 64 + (i + k) % 16 ≡ 4 * i + k = omega in
-                            let offset : (i + k) / 16 * 8 ≡ i / 2 = omega in
-                            let w0 : get_or weights (4 * i + 0 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 0) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 0 + k) omega) in
-                            let high0 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 0) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 0) 0 / 16 = omega w0 in
-                            let x0 : (get_or input (i / 2 + 0) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 0) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 0) omega) in
-                            let w1 : get_or weights (4 * i + 16 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 16) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 16 + k) omega) in
-                            let high1 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 16) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 16) 0 / 16 = omega w1 in
-                            let x1 : (get_or input (i / 2 + 1) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 1) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 1) omega) in
-                            let w2 : get_or weights (4 * i + 32 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 32) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 32 + k) omega) in
-                            let high2 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 32) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 32) 0 / 16 = omega w2 in
-                            let x2 : (get_or input (i / 2 + 2) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 2) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 2) omega) in
-                            let w3 : get_or weights (4 * i + 48 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 48) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 48 + k) omega) in
-                            let high3 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 48) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 48) 0 / 16 = omega w3 in
-                            let x3 : (get_or input (i / 2 + 3) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 3) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 3) omega) in
-                            let x4 : (get_or input (i / 2 + 4) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 4) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 4) omega) in
-                            let x5 : (get_or input (i / 2 + 5) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 5) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 5) omega) in
-                            let x6 : (get_or input (i / 2 + 6) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 6) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 6) omega) in
-                            let x7 : (get_or input (i / 2 + 7) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 7) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 7) omega) in
-                            simp (lane-joined, now.has_source, now.has_input)
-                              (simp first_word
-                              (simp (w0, x0, w1, x1, w2, x2, w3, x3, x4, x5, x6, x7, masked, high0, high1, high2, high3) refl));
-                      })))))))))))))))
+              within 2 (i / 2 + 0) omega (within 2 (i / 2 + 4) omega (within 1 (4 * i + 0) omega (within 1 (4 * i + 8) omega (within 2 (i / 2 + 1) omega (within 2 (i / 2 + 5) omega (within 1 (4 * i + 16) omega (within 1 (4 * i + 24) omega (within 2 (i / 2 + 2) omega (within 2 (i / 2 + 6) omega (within 1 (4 * i + 32) omega (within 1 (4 * i + 40) omega (within 2 (i / 2 + 3) omega (within 2 (i / 2 + 7) omega (within 1 (4 * i + 48) omega (within 1 (4 * i + 56) omega (within 0 i omega (within 0 (i + 8) omega (
+                by_blocks left (i + 16) _ _ omega (record {
+                  kept = now.kept;
+                  registers = omega;
+                  masks = now.masks;
+                  ones = now.ones;
+                  has_input = now.has_input;
+                  has_source = now.has_source;
+                  filled =
+                    let twice : i + 16 ≡ i + 8 + 8 = omega in
+                    rw twice (fills (fills now.filled (λ k is_in.
+                      let base : (i + k) / 16 * 64 + (i + k) % 16 ≡ 4 * i + k = omega in
+                      let offset : (i + k) / 16 * 8 ≡ i / 2 = omega in
+                      let w0 : get_or weights (4 * i + 0 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 0) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 0 + k) omega) in
+                      let high0 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 0) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 0) 0 / 16 = omega w0 in
+                      let x0 : (get_or input (i / 2 + 0) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 0) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 0) omega) in
+                      let w1 : get_or weights (4 * i + 16 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 16) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 16 + k) omega) in
+                      let high1 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 16) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 16) 0 / 16 = omega w1 in
+                      let x1 : (get_or input (i / 2 + 1) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 1) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 1) omega) in
+                      let w2 : get_or weights (4 * i + 32 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 32) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 32 + k) omega) in
+                      let high2 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 32) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 32) 0 / 16 = omega w2 in
+                      let x2 : (get_or input (i / 2 + 2) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 2) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 2) omega) in
+                      let w3 : get_or weights (4 * i + 48 + k) 0 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 48) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 48 + k) omega) in
+                      let high3 : get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 48) 0 / 16 % 4294967296 ≡ get_or weights ((i + k) / 16 * 64 + (i + k) % 16 + 48) 0 / 16 = omega w3 in
+                      let x3 : (get_or input (i / 2 + 3) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 3) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 3) omega) in
+                      let x4 : (get_or input (i / 2 + 4) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 4) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 4) omega) in
+                      let x5 : (get_or input (i / 2 + 5) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 5) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 5) omega) in
+                      let x6 : (get_or input (i / 2 + 6) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 6) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 6) omega) in
+                      let x7 : (get_or input (i / 2 + 7) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + k) / 16 * 8 + 7) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 7) omega) in
+                      nibble-row _ _ _ _ _ _ _ _ _ _ _ _ _ _ now.masks now.ones k is_in
+                      ∙ simp (lane-joined, now.has_source, now.has_input, now.masks)
+                        (simp first_word
+                        (simp (w0, x0, w1, x1, w2, x2, w3, x3, x4, x5, x6, x7, whole-mask, high0, high1, high2, high3) refl)))) (λ k is_in.
+                      let base : (i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 ≡ 4 * i + 8 + k = omega in
+                      let offset : (i + 8 + k) / 16 * 8 ≡ i / 2 = omega in
+                      let w0 : get_or weights (4 * i + 8 + k) 0 % 4294967296 ≡ get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 0) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 8 + k) omega) in
+                      let high0 : get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 0) 0 / 16 % 4294967296 ≡ get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 0) 0 / 16 = omega w0 in
+                      let x0 : (get_or input (i / 2 + 0) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + 8 + k) / 16 * 8 + 0) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 0) omega) in
+                      let w1 : get_or weights (4 * i + 24 + k) 0 % 4294967296 ≡ get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 16) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 24 + k) omega) in
+                      let high1 : get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 16) 0 / 16 % 4294967296 ≡ get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 16) 0 / 16 = omega w1 in
+                      let x1 : (get_or input (i / 2 + 1) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + 8 + k) / 16 * 8 + 1) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 1) omega) in
+                      let w2 : get_or weights (4 * i + 40 + k) 0 % 4294967296 ≡ get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 32) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 40 + k) omega) in
+                      let high2 : get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 32) 0 / 16 % 4294967296 ≡ get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 32) 0 / 16 = omega w2 in
+                      let x2 : (get_or input (i / 2 + 2) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + 8 + k) / 16 * 8 + 2) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 2) omega) in
+                      let w3 : get_or weights (4 * i + 56 + k) 0 % 4294967296 ≡ get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 48) 0 = grind_qf only (base, valid.1.0.1 (4 * i + 56 + k) omega) in
+                      let high3 : get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 48) 0 / 16 % 4294967296 ≡ get_or weights ((i + 8 + k) / 16 * 64 + (i + 8 + k) % 16 + 48) 0 / 16 = omega w3 in
+                      let x3 : (get_or input (i / 2 + 3) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + 8 + k) / 16 * 8 + 3) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 3) omega) in
+                      let x4 : (get_or input (i / 2 + 4) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + 8 + k) / 16 * 8 + 4) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 4) omega) in
+                      let x5 : (get_or input (i / 2 + 5) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + 8 + k) / 16 * 8 + 5) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 5) omega) in
+                      let x6 : (get_or input (i / 2 + 6) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + 8 + k) / 16 * 8 + 6) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 6) omega) in
+                      let x7 : (get_or input (i / 2 + 7) 0 % 4294967296) % 4294967296 ≡ get_or input ((i + 8 + k) / 16 * 8 + 7) 0 = grind_qf only (offset, valid.1.1.0.1 (i / 2 + 7) omega) in
+                      nibble-row _ _ _ _ _ _ _ _ _ _ _ _ _ _ now.masks now.ones k is_in
+                      ∙ simp (lane-joined, now.has_source, now.has_input, now.masks)
+                        (simp first_word
+                        (simp (w0, x0, w1, x1, w2, x2, w3, x3, x4, x5, x6, x7, whole-mask, high0, high1, high2, high3) refl))));
+                }))))))))))))))))))))
 
   pub implements :
       AreValid arguments
@@ -132,6 +155,8 @@ mod _ (to weights input : List ℕ) where
           (record {
             kept = refl;
             registers = omega;
+            masks = λ k is_in. simp (lane-joined, first_word) refl;
+            ones = λ k is_in. simp (lane-joined, first_word) refl;
             has_input = λ _. refl;
             has_source = λ _. refl;
             filled = unfilled;

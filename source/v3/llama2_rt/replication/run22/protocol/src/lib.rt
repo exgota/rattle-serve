@@ -1,11 +1,11 @@
 #![never_panics]
 #![targets("x86_64-linux")]
 mod json;
-pub use json::{Request,Message,parse,generated_calls};
+pub use json::{Request,Message,parse,explain,generated_calls};
 mod http;
-pub use http::{receive,fail,listen,send,Call};
+pub use http::{receive,fail,refuse,listen,send,arrival,Arrival,Call};
 mod response;
-pub use response::{Output,models,health,now,decimal};
+pub use response::{Output,models,health,now,entropy,decimal};
 
 use std::net::{IpAddr,Ipv4Addr};
 

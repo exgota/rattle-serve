@@ -1,0 +1,32 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 9] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[7 / 9] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile; 1s processwrapper-sandbox
+ERROR: /home/boxes/v07_unified/_mut_stage/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile/BUILD.bazel:2:15: Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name half_tile --output bazel-out/k8-fastbuild/bin/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile/half_tile.theorem ... (remaining 122 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: computed as far as they go, the two types differ only where one has `4096` (expected) and the other has `8192` (found), in 3 places
+  --> llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile/proofs/Widen.antt:79:84
+   |
+79 |                                 now.has_masks.1 k is_in, now.has_masks.2 k is_in) (lane-widened (get_or from (i + k) 0) (valid.1.0.1 (i + k) omega)))
+   |                                                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+      `omega` may prove what is wanted; `omega h` also reads a term `h`
+      `◌%◌`, `◌^◌` (of `Prim.Native.Nat`) do not unfold here: write `simp unary_clauses at h` to rewrite the type of a term `h`, or `simp unary_clauses t` to rewrite the goal for `t` to prove, with `from native.Numerals use unary_clauses`. A native operation computes only at literals. That set serves `a + suc n`. For `0 + n` and `suc a + n` put `zero-add` and `suc-add` of `native.Nat` beside
+        it, `simp (unary_clauses, zero-add, suc-add) t`, or rewrite by an equation that `omega` proves
+      expected type `cond (not (is_eq (compare (bit_and (bit_and (cond (is_le (compare 32768 (get_or from (i + k) 0 % 65536))) (get_or from (i + k) 0 % 65536 + 4294901760) (get_or from (i + k) 0 % 65536) % 4294967296 * 4096 % 4294967296 % 4294967296) 2415910912 % 4294967296) 260046848) 0))) ((bit_and (cond (is_le (compare 32768 (get_or from (i + k) 0 % 65536))) (get_or from (i + k) 0 % 65536 +
+        4294901760) (get_or from (i + k) 0 % 65536) % 4294967296 * 4096 % 4294967296 % 4294967296) 2415910912 % 4294967296 + 939524096) % 4294967296) (bit_and (cond (is_le (compare 32768 (get_or from (i + k) 0 % 65536))) (get_or from (i + k) 0 % 65536 + 4294901760) (get_or from (i + k) 0 % 65536) % 4294967296 * 4096 % 4294967296 % 4294967296) 2415910912 % 4294967296) % 4294967296 ≡ wanted (i + k)`
+      but this has type `lane_of (get_or from (i + k) 0) ≡ widened (get_or from (i + k) 0)`
+      one side (expected) is shown computed, as a hole's goal is
+      `get_or from (i + k) 0` computes no further: `get_or` matches on `from`
+      (to paste this, add: from Prim.Native.Nat use bit_and, compare; from Rattle.half_tile.crate.proofs.Lanes use lane_of; from RattleGenerated.Prelude use cond, not; from native.Compare use is_eq, is_le)
+
+found 1 error
+Target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 2.832s, Critical Path: 2.67s
+INFO: 8 processes: 2 internal, 6 processwrapper-sandbox.
+ERROR: Build did NOT complete successfully

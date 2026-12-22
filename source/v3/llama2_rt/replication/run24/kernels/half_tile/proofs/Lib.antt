@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Lanes
+pub mod Rounding
+mod Widen
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use ℕ
+use Rattle.half_tile.crate.assembly as assembly
+use Rattle.half_tile.crate.needs as needs
+from native.List use get_elem?-eq-get_or, get_or-set-ne, get_or-set_same
+
+pub widen-asm-by_hand {𝓁} : assembly.widen {𝓁}
+widen-asm-by_hand _ to from valid same_length =
+    Widen.implements {𝓁} to.old from.now valid same_length
+
+pub widen-loop-index-preserved {𝓁} : needs.widen-loop-index-preserved-goal {𝓁}
+widen-loop-index-preserved known =
+    let (same_end, done, left) = known.loop-index.invariant in
+    (same_end,
+      λ i is_done. grind (get_elem?-eq-get_or {A = ℕ} _ 0, get_or-set-ne, get_or-set_same),
+      λ i is_left. grind get_or-set-ne)
+
+pub widen-returns {𝓁} : needs.widen-returns-goal {𝓁}
+widen-returns known i is_in = rw (← known.loop-index.invariant.0, known.end-to) (known.loop-index.invariant.1 i omega)

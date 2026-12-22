@@ -1,0 +1,45 @@
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.State use lane, size8
+from native.Bits use bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one
+from native.List use get_or, length
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A word of four codes that are each below 64, as those of Q6_K are.
+abbrev pub IsNarrow : (word : ℕ) → Type 0
+IsNarrow word = bit_and word 3233857728 ≡ 0
+
+abbrev pub AreNarrow : (words : List ℕ) → Type 0
+AreNarrow words = (i : ℕ) → i < length words → IsNarrow (get_or words i 0)
+
+high_bits : (k : ℕ) → k < 4 → 3233857728 / 2 ^ (8 * k) % 256 / 64 ≡ 3
+high_bits zero _ = refl
+high_bits (suc zero) _ = refl
+high_bits (suc (suc zero)) _ = refl
+high_bits (suc (suc (suc zero))) _ = refl
+high_bits (suc (suc (suc (suc k)))) is_in = absurd omega
+
+pub narrow-byte : (word k : ℕ) → k < 4 → IsNarrow word → lane size8 k word ≤ 63
+unfolding lane
+narrow-byte word k is_in narrow =
+    let byte = word / 2 ^ (8 * k) % 256 in
+    let bits = 3233857728 / 2 ^ (8 * k) % 256 in
+    let part : bit_and byte bits ≡ 0 =
+      sym (bit_and-mod-two-pow 8 (word / 2 ^ (8 * k)) (3233857728 / 2 ^ (8 * k)))
+      ∙ ap (λ n. n % 256) (sym (bit_and-div-two-pow (8 * k) word 3233857728) ∙ ap (λ n. n / 2 ^ (8 * k)) narrow ∙ none k)
+    in
+    let top : bit_and (byte / 64) (bits / 64) ≡ 0 =
+      sym (bit_and-div-two-pow 6 byte bits) ∙ ap (λ n. n / 64) part in
+    let whole : byte / 64 % 4 ≡ 0 =
+      sym (bit_and-two-pow-sub-one 2 (byte / 64)) ∙ ap (λ n. bit_and (byte / 64) n) (sym (high_bits k is_in)) ∙ top in
+    omega whole
+  where
+    none : (k : ℕ) → 0 / 2 ^ (8 * k) ≡ 0
+    none k = omega
+
+abbrev pub blocks : ℕ
+blocks = 0
+abbrev pub finish : ℕ
+finish = 1
+abbrev pub narrow : ℕ
+narrow = 2

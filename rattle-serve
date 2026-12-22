@@ -16,7 +16,7 @@
 # Options that are not listed above are passed to the server unchanged.
 set -eu
 
-RELEASE_TAG='v0.5'
+RELEASE_TAG='v0.7'
 DEFAULT_HOST=127.0.0.1
 DEFAULT_PORT=8080
 ASSET_PREFIX=rattle-serve-linux-x86_64

@@ -1,0 +1,91 @@
+-- Packing of one row of a K4 block of 256 weights.
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List
+from std.Path use ◌≡◌
+
+-- ---- What a kernel reads from a record
+
+-- The low four bits of the four codes in a word.
+abbrev pub low_bits : (word quad : ℕ) → ℕ
+low_bits word quad =
+    bit_and (cond (ltb quad 4) word (word / 16 % 4294967296)) 252645135 % 4294967296
+
+-- Four codes of row `lane`, one in each byte.
+abbrev pub code : List ℕ → (g quad lane : ℕ) → ℕ
+code packed g quad lane =
+    low_bits (get_or packed (g * 64 + quad % 4 * 16 + lane) 0) quad
+
+-- One byte of a word: the small integer of group g.
+abbrev pub byte_shifted : (word g : ℕ) → ℕ
+byte_shifted word g =
+    cond (eqb (g % 4) 0) word (cond (eqb (g % 4) 1) (word / 256 % 4294967296)
+      (cond (eqb (g % 4) 2) (word / 65536 % 4294967296) (word / 16777216 % 4294967296)))
+
+abbrev pub byte_of : (word g : ℕ) → ℕ
+byte_of word g = bit_and (byte_shifted word g) 255 % 4294967296
+
+-- ---- What the file says
+
+-- Four bytes of a block.
+abbrev pub file_word : List ℕ → (at : ℕ) → ℕ
+file_word block at =
+    get_or block at 0 + get_or block (at + 1) 0 * 256 + get_or block (at + 2) 0 * 65536
+    + get_or block (at + 3) 0 * 16777216
+
+-- Four codes in a row, one in each byte. Two groups share 32 bytes.
+abbrev pub low_shifted : List ℕ → (g quad : ℕ) → ℕ
+low_shifted block g quad =
+    let word = file_word block (16 + g / 2 * 32 + quad * 4) in
+    cond (eqb (g % 2) 0) word (word / 16)
+
+abbrev pub file_code : List ℕ → (g quad : ℕ) → ℕ
+file_code block g quad = bit_and (low_shifted block g quad) 252645135
+
+-- The multiplier (kind 0) or the bias (kind 1) of a group: 6 bits, of which groups 4 to 7 have
+-- the high two on top of those of groups 0 to 3.
+abbrev pub file_rate : List ℕ → (g kind : ℕ) → ℕ
+file_rate block g kind =
+    let pair = get_or block (8 + g) 0 in
+    cond (ltb g 4) (get_or block (4 + kind * 4 + g) 0 % 64)
+      (cond (eqb kind 0) (pair % 16) (pair / 16 % 16) + get_or block (kind * 4 + g) 0 / 64 % 4 * 16)
+
+-- ---- The packed words
+
+unfoldable pub nibble_line : List ℕ → (line : ℕ) → ℕ
+nibble_line block line = file_code block (line / 4) (line % 4) + file_code block (line / 4) (line % 4 + 4) * 16
+
+unfoldable pub rate_line : List ℕ → (line : ℕ) → ℕ
+rate_line block line =
+    file_rate block (line % 2 * 4) (line / 2) + file_rate block (line % 2 * 4 + 1) (line / 2) * 256
+    + file_rate block (line % 2 * 4 + 2) (line / 2) * 65536
+    + file_rate block (line % 2 * 4 + 3) (line / 2) * 16777216
+
+-- The word of one row in a line of 16 words.
+abbrev pub packed_word : List ℕ → (scale second_scale line : ℕ) → ℕ
+packed_word block scale second_scale line =
+    cond (ltb line 32) (nibble_line block line)
+      (cond (ltb line 36) (rate_line block (line - 32))
+        (cond (eqb line 36) scale second_scale))
+
+-- ---- What packing promises
+
+abbrev pub word_at : List ℕ → ℕ → ℕ
+word_at packed at = get_or packed at 0
+
+-- Every code that a kernel reads from row `lane` is the file's.
+abbrev pub HoldsCodes : (packed block : List ℕ) → (lane : ℕ) → Type 0
+HoldsCodes packed block lane =
+    (g quad : ℕ) → g < 8 → quad < 8 → code packed g quad lane ≡ file_code block g quad
+
+-- And so is every small integer.
+abbrev pub HoldsRates : (packed block : List ℕ) → (lane : ℕ) → Type 0
+HoldsRates packed block lane =
+    (g kind : ℕ) → g < 8 → kind < 2
+    → byte_of (word_at packed (512 + kind * 32 + g / 4 * 16 + lane)) g ≡ file_rate block g kind
+
+abbrev pub KeepsOthers : (before after : List ℕ) → (lane : ℕ) → Type 0
+KeepsOthers before after lane =
+    (i : ℕ) → i < 608 → ¬ (i % 16 ≡ lane) → word_at after i ≡ word_at before i

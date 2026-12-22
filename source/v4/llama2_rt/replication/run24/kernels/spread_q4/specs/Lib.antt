@@ -1,0 +1,87 @@
+-- spread_q4: one record of 16 rows by 256 weights, spread to 16 words in every 64.
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from RattleAssembly.Floats use first_nan, from_integer, fused, of_float, on_floats, product, roles231, value
+from RattleAssembly.Operands use sign_extended, width32
+from RattleAssembly.State use size32, size8
+from RattleAssembly.Wide use byte_products
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use binary32, is_nan
+from native.List use get_or, length
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub extended : ℕ → ℕ
+extended = sign_extended size8 size32
+
+abbrev pub is_nan_f32 : ℕ → Bool
+is_nan_f32 a = is_nan (value width32 a)
+
+abbrev pub quiet_bits : ℕ → ℕ
+quiet_bits a = to_bits binary32 (first_nan [ value width32 a ]) % 4294967296
+
+unfoldable pub cvt32 : ℕ → ℕ
+cvt32 a = of_float from_integer width32 a % 4294967296
+
+unfoldable pub mul32 : ℕ → ℕ → ℕ
+mul32 a b = on_floats product width32 0 a b % 4294967296
+
+
+-- The low four bits of the four codes in a word.
+abbrev pub low_bits : (word quad : ℕ) → ℕ
+low_bits word quad =
+    bit_and (cond (ltb quad 4) word (word / 16 % 4294967296)) 252645135 % 4294967296
+
+-- Four codes of row `lane`, one in each byte.
+abbrev pub code : List ℕ → (g quad lane : ℕ) → ℕ
+code packed g quad lane =
+    low_bits (get_or packed (g * 64 + quad % 4 * 16 + lane) 0) quad
+
+-- One byte of a word: the small integer of group g.
+abbrev pub byte_shifted : (word g : ℕ) → ℕ
+byte_shifted word g =
+    cond (eqb (g % 4) 0) word (cond (eqb (g % 4) 1) (word / 256 % 4294967296)
+      (cond (eqb (g % 4) 2) (word / 65536 % 4294967296) (word / 16777216 % 4294967296)))
+
+abbrev pub byte_of : (word g : ℕ) → ℕ
+byte_of word g = bit_and (byte_shifted word g) 255 % 4294967296
+
+-- The multiplier (kind 0) or the bias (kind 1) of row `lane` in group g.
+abbrev pub rate : List ℕ → (g kind lane : ℕ) → ℕ
+rate packed g kind lane =
+    let byte = byte_of (get_or packed (512 + kind * 32 + g / 4 * 16 + lane) 0) g in
+    mul32 (get_or packed (576 + kind * 16 + lane) 0) (cvt32 byte)
+
+abbrev pub item : List ℕ → (g row lane : ℕ) → ℕ
+item packed g row lane =
+    cond (ltb row 8) (code packed g row lane) (rate packed g (row - 8) lane)
+
+-- Word i of the output, where `old` was before.
+unfoldable pub spread_word : List ℕ → (i old : ℕ) → ℕ
+spread_word packed i old =
+    cond (ltb (i % 64) 16)
+      (item packed (i / 640) (i / 64 % 10) (i % 64)) old
+
+abbrev pub IsSpread : List ℕ → List ℕ → List ℕ → Type 0
+IsSpread to packed result =
+    (i : ℕ) → i < length to → get_or result i 0 ≡ spread_word packed i (get_or to i 0)
+
+abbrev pub group_0 : ℕ
+group_0 = 0
+abbrev pub group_1 : ℕ
+group_1 = 1
+abbrev pub group_2 : ℕ
+group_2 = 2
+abbrev pub group_3 : ℕ
+group_3 = 3
+abbrev pub group_4 : ℕ
+group_4 = 4
+abbrev pub group_5 : ℕ
+group_5 = 5
+abbrev pub group_6 : ℕ
+group_6 = 6
+abbrev pub group_7 : ℕ
+group_7 = 7
+abbrev pub finish : ℕ
+finish = 8

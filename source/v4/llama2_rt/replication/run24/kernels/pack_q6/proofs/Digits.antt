@@ -1,0 +1,113 @@
+-- What the masks keep of a word, in arithmetic, and that packed parts come out again.
+mod Digits where
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc, bit_and_left_comm,
+    bit_or-eq-add
+from native.Nat use div-add-mod'
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- A mask works on the lowest byte and on the rest apart.
+byte_step : (a m b : ℕ) → b < 256 → bit_and a (m * 256 + b) ≡ bit_and (a / 256) m * 256 + bit_and (a % 256) b
+byte_step a m b small =
+    sym (div-add-mod' (bit_and a (m * 256 + b)) (2 ^ 8))
+    ∙ ap₂ (λ (x y : ℕ). x * 256 + y)
+        (bit_and-div-two-pow 8 a (m * 256 + b) ∙ ap (bit_and (a / 256)) (omega small))
+        (bit_and-mod-two-pow 8 a (m * 256 + b) ∙ ap (bit_and (a % 256)) (omega small))
+
+abbrev pub bytes4 : (a b c d : ℕ) → ℕ
+bytes4 a b c d = ((d * 256 + c) * 256 + b) * 256 + a
+
+four_steps : (x b : ℕ) → b < 256
+    → bit_and x (((b * 256 + b) * 256 + b) * 256 + b)
+      ≡ bytes4 (bit_and (x % 256) b) (bit_and (x / 256 % 256) b) (bit_and (x / 256 / 256 % 256) b) (bit_and (x / 256 / 256 / 256) b)
+four_steps x b small =
+    byte_step x ((b * 256 + b) * 256 + b) b small
+    ∙ ap (λ (t : ℕ). t * 256 + bit_and (x % 256) b) (
+        byte_step (x / 256) (b * 256 + b) b small
+        ∙ ap (λ (t : ℕ). t * 256 + bit_and (x / 256 % 256) b) (byte_step (x / 256 / 256) b b small))
+
+-- The low four bits of each byte.
+pub nibbles_are : (x : ℕ)
+    → bit_and x 252645135 ≡ bytes4 (x % 16) (x / 256 % 16) (x / 256 / 256 % 16) (x / 256 / 256 / 256 % 16)
+nibbles_are x =
+    let low = bit_and-two-pow-sub-one 4 in
+    let kept : (y : ℕ) → bit_and (y % 256) 15 ≡ y % 16 = λ y. low (y % 256) ∙ omega in
+    four_steps x 15 omega
+    ∙ λ i. bytes4 (kept x i) (kept (x / 256) i) (kept (x / 256 / 256) i) (low (x / 256 / 256 / 256) i)
+
+-- The low two bits of each byte.
+pub pairs_are : (x : ℕ)
+    → bit_and x 50529027 ≡ bytes4 (x % 4) (x / 256 % 4) (x / 256 / 256 % 4) (x / 256 / 256 / 256 % 4)
+pairs_are x =
+    let low = bit_and-two-pow-sub-one 2 in
+    let kept : (y : ℕ) → bit_and (y % 256) 3 ≡ y % 4 = λ y. low (y % 256) ∙ omega in
+    four_steps x 3 omega
+    ∙ λ i. bytes4 (kept x i) (kept (x / 256) i) (kept (x / 256 / 256) i) (low (x / 256 / 256 / 256) i)
+
+-- Bits 4 and 5 of each byte.
+pub middle_are : (x : ℕ)
+    → bit_and x 808464432
+      ≡ bytes4 (x / 16 % 4 * 16) (x / 256 / 16 % 4 * 16) (x / 256 / 256 / 16 % 4 * 16) (x / 256 / 256 / 256 / 16 % 4 * 16)
+middle_are x =
+    let nibble : (y : ℕ) → bit_and y 48 ≡ y / 16 % 4 * 16 = λ y.
+      sym (div-add-mod' (bit_and y 48) (2 ^ 4))
+      ∙ ap₂ (λ (a b : ℕ). a * 16 + b)
+          (bit_and-div-two-pow 4 y 48 ∙ bit_and-two-pow-sub-one 2 (y / 16))
+          (bit_and-mod-two-pow 4 y 48 ∙ bit_and-zero (y % 16))
+      ∙ omega in
+    let kept : (y : ℕ) → bit_and (y % 256) 48 ≡ y / 16 % 4 * 16 = λ y. nibble (y % 256) ∙ omega in
+    four_steps x 48 omega
+    ∙ λ i. bytes4 (kept x i) (kept (x / 256) i) (kept (x / 256 / 256) i) (nibble (x / 256 / 256 / 256) i)
+
+-- Two words of nibbles in one.
+pub low_nibbles : (a b : ℕ)
+    → bit_and (bit_and a 252645135 + bit_and b 252645135 * 16) 252645135 % 4294967296 ≡ bit_and a 252645135
+low_nibbles a b =
+    omega (nibbles_are a, nibbles_are b, nibbles_are (bit_and a 252645135 + bit_and b 252645135 * 16))
+
+pub high_nibbles : (a b : ℕ)
+    → bit_and ((bit_and a 252645135 + bit_and b 252645135 * 16) / 16 % 4294967296) 252645135 % 4294967296
+      ≡ bit_and b 252645135
+high_nibbles a b =
+    omega
+      (nibbles_are a, nibbles_are b,
+        nibbles_are ((bit_and a 252645135 + bit_and b 252645135 * 16) / 16 % 4294967296))
+
+-- Four words of bit pairs in one: `pair_n` is the word whose pairs have the weight 4 ^ n.
+abbrev pub pairs4 : (a b c d : ℕ) → ℕ
+pairs4 a b c d = bit_and a 50529027 + bit_and b 50529027 * 4 + bit_and c 50529027 * 16 + bit_and d 50529027 * 64
+
+pub pair_0 : (a b c d : ℕ) → bit_and (pairs4 a b c d * 16 % 4294967296) 808464432 ≡ bit_and a 50529027 * 16
+pair_0 a b c d =
+    omega (pairs_are a, pairs_are b, pairs_are c, pairs_are d, middle_are (pairs4 a b c d * 16 % 4294967296))
+
+pub pair_1 : (a b c d : ℕ)
+    → bit_and (pairs4 a b c d / 4 % 4294967296 * 16 % 4294967296) 808464432 ≡ bit_and b 50529027 * 16
+pair_1 a b c d =
+    omega
+      (pairs_are a, pairs_are b, pairs_are c, pairs_are d,
+        middle_are (pairs4 a b c d / 4 % 4294967296 * 16 % 4294967296))
+
+pub pair_2 : (a b c d : ℕ)
+    → bit_and (pairs4 a b c d / 16 % 4294967296 * 16 % 4294967296) 808464432 ≡ bit_and c 50529027 * 16
+pair_2 a b c d =
+    omega
+      (pairs_are a, pairs_are b, pairs_are c, pairs_are d,
+        middle_are (pairs4 a b c d / 16 % 4294967296 * 16 % 4294967296))
+
+pub pair_3 : (a b c d : ℕ)
+    → bit_and (pairs4 a b c d / 64 % 4294967296 * 16 % 4294967296) 808464432 ≡ bit_and d 50529027 * 16
+pair_3 a b c d =
+    omega
+      (pairs_are a, pairs_are b, pairs_are c, pairs_are d,
+        middle_are (pairs4 a b c d / 64 % 4294967296 * 16 % 4294967296))
+
+-- Nibbles and the two bits above them don't meet.
+pub joined : (a y : ℕ)
+    → bit_or (bit_and a 252645135) (bit_and y 808464432) ≡ bit_and a 252645135 + bit_and y 808464432
+joined a y =
+    bit_or-eq-add _ _ (
+      bit_and_assoc a 252645135 (bit_and y 808464432)
+      ∙ ap (bit_and a) (bit_and_left_comm 252645135 y 808464432 ∙ bit_and-zero y)
+      ∙ bit_and-zero a)

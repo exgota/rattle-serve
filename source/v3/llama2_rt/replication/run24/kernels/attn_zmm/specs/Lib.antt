@@ -70,21 +70,27 @@ qk_out q k_tile i = qk_out_lane q k_tile (i / 48) (i % 48 / 16) (i % 16)
 abbrev pub QkTriple : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
 QkTriple to q k_tile result = (i : ℕ) → i < length to → get_or result i 0 ≡ qk_out q k_tile i
 
-abbrev pub pv_loop : ℕ
-pv_loop = 0
-abbrev pub pv_lo : ℕ
-pv_lo = 1
-abbrev pub pv_hi : ℕ
-pv_hi = 2
+abbrev pub pv_tile : ℕ
+pv_tile = 0
+abbrev pub pv_row : ℕ
+pv_row = 1
+abbrev pub pv_finish : ℕ
+pv_finish = 2
 abbrev pub pv_done : ℕ
 pv_done = 3
-abbrev pub qk_loop : ℕ
-qk_loop = 4
-abbrev pub qk_a : ℕ
-qk_a = 5
-abbrev pub qk_b : ℕ
-qk_b = 6
-abbrev pub qk_reduce : ℕ
-qk_reduce = 7
+abbrev pub qk_row : ℕ
+qk_row = 4
 abbrev pub qk_done : ℕ
-qk_done = 8
+qk_done = 5
+abbrev pub qk_query_0 : ℕ
+qk_query_0 = 6
+abbrev pub qk_reduce_0 : ℕ
+qk_reduce_0 = 7
+abbrev pub qk_query_1 : ℕ
+qk_query_1 = 8
+abbrev pub qk_reduce_1 : ℕ
+qk_reduce_1 = 9
+abbrev pub qk_query_2 : ℕ
+qk_query_2 = 10
+abbrev pub qk_reduce_2 : ℕ
+qk_reduce_2 = 11

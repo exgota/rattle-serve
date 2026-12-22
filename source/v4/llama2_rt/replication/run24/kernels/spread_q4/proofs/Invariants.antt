@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.spread_q4.crate.given use spread-given
+from Rattle.spread_q4.specs use spread_word
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub spread {𝓁} : spread-given {𝓁, _}
+spread = record {
+  loop-index = λ now.
+      let to = now.args.to.old in
+      (now.to.new ≡ now.args.to.new)
+      × ((i : ℕ)
+          → i < now.index
+          → get_or now.to.old i 0 ≡ spread_word now.args.packed.now i (get_or to i 0))
+      × ((i : ℕ) → now.index ≤ i → i < length to → get_or now.to.old i 0 ≡ get_or to i 0);
+  loop-index-measure = λ now. 5072 - now.index;
+}

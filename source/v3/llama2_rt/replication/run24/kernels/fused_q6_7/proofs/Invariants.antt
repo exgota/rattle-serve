@@ -1,13 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.fused_q6_7.crate.given use fuse-given
+from Rattle.fused_q6_7.crate.given use fuse_reference-given
 from Rattle.fused_q6_7.specs use fused_out
 from native.List use get_or, length
 from std.Path use ◌≡◌
 
-abbrev pub fuse {𝓁} : fuse-given {𝓁, _}
-fuse = record {
+abbrev pub fuse_reference {𝓁} : fuse_reference-given {𝓁, _}
+fuse_reference = record {
   loop-index = λ now.
       let to = now.args.to.old in
       (now.to.new ≡ now.args.to.new)

@@ -5,13 +5,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.half_28.crate.given use products-given
+from Rattle.half_28.crate.given use products_reference-given
 from Rattle.half_28.specs use product
 from native.List use get_or, length
 from std.Path use ◌≡◌
 
-abbrev pub products {𝓁} : products-given {𝓁, _}
-products = record {
+abbrev pub products_reference {𝓁} : products_reference-given {𝓁, _}
+products_reference = record {
   loop-index = λ now.
       let to = now.args.to.old in
       (now.to.new ≡ now.args.to.new)

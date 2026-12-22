@@ -1,0 +1,427 @@
+-- direct_q4_1: written by the kernel generator, one lemma for each label of the schedule.
+from RattleGenerated.Prelude use ThisTarget
+mod Tile {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, passed, shared_slice, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, lane, r8, rax, rdi, rdx, size32
+use Rattle.direct_q4_1.crate.assembly as assembly
+from Rattle.direct_q4_1.specs use add_word, byte_of, byte_shifted, code, cvt32, direct_out, dot, fma32, group_value, low_bits, mul32, rate, sums, group_0, group_1, group_2, group_3, group_4, group_5, group_6, group_7, finish
+from native.Bits use bit_xor_self
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from native.Nat use mod-lt
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod_again : (x : ℕ) → x % 4294967296 % 4294967296 ≡ x % 4294967296
+mod_again x = omega
+
+first_word : (x : ℕ) → lane size32 0 x ≡ x % 4294967296
+first_word x = lane-first size32 0 x omega
+
+value-lt : (x : ℕ) → x % 4294967296 < 4294967296
+value-lt x = mod-lt x omega
+
+abbrev Lanes : ℕ → (ℕ → ℕ) → Type 0
+Lanes vector values = (k : ℕ) → k < 16 → lane size32 k vector ≡ values k
+
+mod _ (to packed input : List ℕ) where
+  abbrev old : ℕ → ℕ
+  old j = get_or to j 0
+
+  abbrev pub wanted : ℕ → ℕ
+  wanted = direct_out to packed input
+
+  abbrev pub arguments : List Argument
+  arguments = [ unique_slice (unsigned size32) to, shared_slice (unsigned size32) packed,
+      shared_slice (unsigned size32) input ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated (length to) wanted, tt)
+
+  wanted_at : (p k i : ℕ) → i ≡ p * 16 + k → k < 16 → wanted i ≡ sums to packed input 8 p k
+  wanted_at p k i is_at lane_fits =
+      let at_lane : i % 16 ≡ k = omega in
+      let at_position : i / 16 ≡ p = omega in
+      rw (at_lane, at_position) refl
+
+  record Held (entry : Entry) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general r8 ≡ entry.general r8)
+    has_packed : (j : ℕ) → c 1 j ≡ get_or packed j 0
+    has_input : (j : ℕ) → c 2 j ≡ get_or input j 0
+    has_to : (j : ℕ) → c 0 j ≡ get_or to j 0
+
+  mod _ (valid : AreValid arguments) (entry : Entry)
+      (bounds : ((length to ≡ 16) × (length packed ≡ 608) × (length input ≡ 80))
+        × entry.general rdi + 4 * length to < 2 ^ 64
+        × entry.general rdx + 4 * length packed < 2 ^ 64
+        × entry.general r8 + 4 * length input < 2 ^ 64) where
+    abbrev this : Job
+    this = job (assembly.multiply-body {𝓁}).code call none entry
+
+    record_word : (j : ℕ) → j < 608 → get_or packed j 0 % 4294967296 ≡ get_or packed j 0
+    record_word j is_in = grind_qf only (valid.1.0.1 j omega)
+
+    input_word : (j : ℕ) → j < 80 → get_or input j 0 % 4294967296 ≡ get_or input j 0
+    input_word j is_in = grind_qf only (valid.1.1.0.1 j omega)
+
+    by_finish : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 8 0 k)
+        → From this finish s c
+    by_finish s c now a0 =
+        let registers = now.registers in
+        run (
+          within 0 0 omega (
+            (now.kept, tt,
+              ((λ j is_in. (fills {index = 0} {before = c 0} {after = wanted} unfilled
+              (λ k is_in. a0 k is_in ∙ sym (wanted_at 0 k (0 + k) omega is_in))).below j omega ∙ sym (get_or-tabulated _ wanted j is_in)), tt))))
+
+    by_group_7 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 7 0 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 29) (λ k. get_or packed (576 + k) 0)
+        → Lanes (s.vector 28) (λ k. get_or packed (592 + k) 0)
+        → From this group_7 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_7 s c now a0 m31 m30 d29 d28 =
+        let registers = now.registers in
+        run (
+          within 1 448 omega (
+          within 2 70 omega (
+          within 1 464 omega (
+          within 2 71 omega (
+          within 1 480 omega (
+          within 2 72 omega (
+          within 1 496 omega (
+          within 2 73 omega (
+          within 1 448 omega (
+          within 2 74 omega (
+          within 1 464 omega (
+          within 2 75 omega (
+          within 1 480 omega (
+          within 2 76 omega (
+          within 1 496 omega (
+          within 2 77 omega (
+          within 1 528 omega (
+          within 1 560 omega (
+          within 2 78 omega (
+          within 2 79 omega (
+            by_finish _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, bit_xor_self, m31 k is_in, m30 k is_in, d29 k is_in, d28 k is_in, record_word (448 + k) omega, record_word (464 + k) omega, record_word (480 + k) omega, record_word (496 + k) omega, record_word (528 + k) omega, record_word (560 + k) omega, input_word 70 omega, input_word 71 omega, input_word 72 omega, input_word 73 omega, input_word 74 omega, input_word 75 omega, input_word 76 omega, input_word 77 omega, input_word 78 omega, input_word 79 omega) refl))))))))))))))))))))))))
+
+    by_group_6 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 6 0 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 29) (λ k. get_or packed (576 + k) 0)
+        → Lanes (s.vector 28) (λ k. get_or packed (592 + k) 0)
+        → From this group_6 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_6 s c now a0 m31 m30 d29 d28 =
+        let registers = now.registers in
+        run (
+          within 1 384 omega (
+          within 2 60 omega (
+          within 1 400 omega (
+          within 2 61 omega (
+          within 1 416 omega (
+          within 2 62 omega (
+          within 1 432 omega (
+          within 2 63 omega (
+          within 1 384 omega (
+          within 2 64 omega (
+          within 1 400 omega (
+          within 2 65 omega (
+          within 1 416 omega (
+          within 2 66 omega (
+          within 1 432 omega (
+          within 2 67 omega (
+          within 1 528 omega (
+          within 1 560 omega (
+          within 2 68 omega (
+          within 2 69 omega (
+            by_group_7 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, bit_xor_self, m31 k is_in, m30 k is_in, d29 k is_in, d28 k is_in, record_word (384 + k) omega, record_word (400 + k) omega, record_word (416 + k) omega, record_word (432 + k) omega, record_word (528 + k) omega, record_word (560 + k) omega, input_word 60 omega, input_word 61 omega, input_word 62 omega, input_word 63 omega, input_word 64 omega, input_word 65 omega, input_word 66 omega, input_word 67 omega, input_word 68 omega, input_word 69 omega) refl)))
+              m31 m30 d29 d28)))))))))))))))))))))
+
+    by_group_5 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 5 0 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 29) (λ k. get_or packed (576 + k) 0)
+        → Lanes (s.vector 28) (λ k. get_or packed (592 + k) 0)
+        → From this group_5 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_5 s c now a0 m31 m30 d29 d28 =
+        let registers = now.registers in
+        run (
+          within 1 320 omega (
+          within 2 50 omega (
+          within 1 336 omega (
+          within 2 51 omega (
+          within 1 352 omega (
+          within 2 52 omega (
+          within 1 368 omega (
+          within 2 53 omega (
+          within 1 320 omega (
+          within 2 54 omega (
+          within 1 336 omega (
+          within 2 55 omega (
+          within 1 352 omega (
+          within 2 56 omega (
+          within 1 368 omega (
+          within 2 57 omega (
+          within 1 528 omega (
+          within 1 560 omega (
+          within 2 58 omega (
+          within 2 59 omega (
+            by_group_6 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, bit_xor_self, m31 k is_in, m30 k is_in, d29 k is_in, d28 k is_in, record_word (320 + k) omega, record_word (336 + k) omega, record_word (352 + k) omega, record_word (368 + k) omega, record_word (528 + k) omega, record_word (560 + k) omega, input_word 50 omega, input_word 51 omega, input_word 52 omega, input_word 53 omega, input_word 54 omega, input_word 55 omega, input_word 56 omega, input_word 57 omega, input_word 58 omega, input_word 59 omega) refl)))
+              m31 m30 d29 d28)))))))))))))))))))))
+
+    by_group_4 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 4 0 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 29) (λ k. get_or packed (576 + k) 0)
+        → Lanes (s.vector 28) (λ k. get_or packed (592 + k) 0)
+        → From this group_4 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_4 s c now a0 m31 m30 d29 d28 =
+        let registers = now.registers in
+        run (
+          within 1 256 omega (
+          within 2 40 omega (
+          within 1 272 omega (
+          within 2 41 omega (
+          within 1 288 omega (
+          within 2 42 omega (
+          within 1 304 omega (
+          within 2 43 omega (
+          within 1 256 omega (
+          within 2 44 omega (
+          within 1 272 omega (
+          within 2 45 omega (
+          within 1 288 omega (
+          within 2 46 omega (
+          within 1 304 omega (
+          within 2 47 omega (
+          within 1 528 omega (
+          within 1 560 omega (
+          within 2 48 omega (
+          within 2 49 omega (
+            by_group_5 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, bit_xor_self, m31 k is_in, m30 k is_in, d29 k is_in, d28 k is_in, record_word (256 + k) omega, record_word (272 + k) omega, record_word (288 + k) omega, record_word (304 + k) omega, record_word (528 + k) omega, record_word (560 + k) omega, input_word 40 omega, input_word 41 omega, input_word 42 omega, input_word 43 omega, input_word 44 omega, input_word 45 omega, input_word 46 omega, input_word 47 omega, input_word 48 omega, input_word 49 omega) refl)))
+              m31 m30 d29 d28)))))))))))))))))))))
+
+    by_group_3 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 3 0 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 29) (λ k. get_or packed (576 + k) 0)
+        → Lanes (s.vector 28) (λ k. get_or packed (592 + k) 0)
+        → From this group_3 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_3 s c now a0 m31 m30 d29 d28 =
+        let registers = now.registers in
+        run (
+          within 1 192 omega (
+          within 2 30 omega (
+          within 1 208 omega (
+          within 2 31 omega (
+          within 1 224 omega (
+          within 2 32 omega (
+          within 1 240 omega (
+          within 2 33 omega (
+          within 1 192 omega (
+          within 2 34 omega (
+          within 1 208 omega (
+          within 2 35 omega (
+          within 1 224 omega (
+          within 2 36 omega (
+          within 1 240 omega (
+          within 2 37 omega (
+          within 1 512 omega (
+          within 1 544 omega (
+          within 2 38 omega (
+          within 2 39 omega (
+            by_group_4 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, bit_xor_self, m31 k is_in, m30 k is_in, d29 k is_in, d28 k is_in, record_word (192 + k) omega, record_word (208 + k) omega, record_word (224 + k) omega, record_word (240 + k) omega, record_word (512 + k) omega, record_word (544 + k) omega, input_word 30 omega, input_word 31 omega, input_word 32 omega, input_word 33 omega, input_word 34 omega, input_word 35 omega, input_word 36 omega, input_word 37 omega, input_word 38 omega, input_word 39 omega) refl)))
+              m31 m30 d29 d28)))))))))))))))))))))
+
+    by_group_2 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 2 0 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 29) (λ k. get_or packed (576 + k) 0)
+        → Lanes (s.vector 28) (λ k. get_or packed (592 + k) 0)
+        → From this group_2 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_2 s c now a0 m31 m30 d29 d28 =
+        let registers = now.registers in
+        run (
+          within 1 128 omega (
+          within 2 20 omega (
+          within 1 144 omega (
+          within 2 21 omega (
+          within 1 160 omega (
+          within 2 22 omega (
+          within 1 176 omega (
+          within 2 23 omega (
+          within 1 128 omega (
+          within 2 24 omega (
+          within 1 144 omega (
+          within 2 25 omega (
+          within 1 160 omega (
+          within 2 26 omega (
+          within 1 176 omega (
+          within 2 27 omega (
+          within 1 512 omega (
+          within 1 544 omega (
+          within 2 28 omega (
+          within 2 29 omega (
+            by_group_3 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, bit_xor_self, m31 k is_in, m30 k is_in, d29 k is_in, d28 k is_in, record_word (128 + k) omega, record_word (144 + k) omega, record_word (160 + k) omega, record_word (176 + k) omega, record_word (512 + k) omega, record_word (544 + k) omega, input_word 20 omega, input_word 21 omega, input_word 22 omega, input_word 23 omega, input_word 24 omega, input_word 25 omega, input_word 26 omega, input_word 27 omega, input_word 28 omega, input_word 29 omega) refl)))
+              m31 m30 d29 d28)))))))))))))))))))))
+
+    by_group_1 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 1 0 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 29) (λ k. get_or packed (576 + k) 0)
+        → Lanes (s.vector 28) (λ k. get_or packed (592 + k) 0)
+        → From this group_1 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_1 s c now a0 m31 m30 d29 d28 =
+        let registers = now.registers in
+        run (
+          within 1 64 omega (
+          within 2 10 omega (
+          within 1 80 omega (
+          within 2 11 omega (
+          within 1 96 omega (
+          within 2 12 omega (
+          within 1 112 omega (
+          within 2 13 omega (
+          within 1 64 omega (
+          within 2 14 omega (
+          within 1 80 omega (
+          within 2 15 omega (
+          within 1 96 omega (
+          within 2 16 omega (
+          within 1 112 omega (
+          within 2 17 omega (
+          within 1 512 omega (
+          within 1 544 omega (
+          within 2 18 omega (
+          within 2 19 omega (
+            by_group_2 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, bit_xor_self, m31 k is_in, m30 k is_in, d29 k is_in, d28 k is_in, record_word (64 + k) omega, record_word (80 + k) omega, record_word (96 + k) omega, record_word (112 + k) omega, record_word (512 + k) omega, record_word (544 + k) omega, input_word 10 omega, input_word 11 omega, input_word 12 omega, input_word 13 omega, input_word 14 omega, input_word 15 omega, input_word 16 omega, input_word 17 omega, input_word 18 omega, input_word 19 omega) refl)))
+              m31 m30 d29 d28)))))))))))))))))))))
+
+    by_group_0 : (s : Registers) (c : Contents)
+        → Held entry s c
+        → Lanes (s.vector 0) (λ k. sums to packed input 0 0 k)
+        → Lanes (s.vector 31) (λ _. 252645135)
+        → Lanes (s.vector 30) (λ _. 255)
+        → Lanes (s.vector 29) (λ k. get_or packed (576 + k) 0)
+        → Lanes (s.vector 28) (λ k. get_or packed (592 + k) 0)
+        → From this group_0 s c
+    unfolding sums group_value dot cvt32 mul32 fma32
+    by_group_0 s c now a0 m31 m30 d29 d28 =
+        let registers = now.registers in
+        run (
+          within 1 0 omega (
+          within 2 0 omega (
+          within 1 16 omega (
+          within 2 1 omega (
+          within 1 32 omega (
+          within 2 2 omega (
+          within 1 48 omega (
+          within 2 3 omega (
+          within 1 0 omega (
+          within 2 4 omega (
+          within 1 16 omega (
+          within 2 5 omega (
+          within 1 32 omega (
+          within 2 6 omega (
+          within 1 48 omega (
+          within 2 7 omega (
+          within 1 512 omega (
+          within 1 544 omega (
+          within 2 8 omega (
+          within 2 9 omega (
+            by_group_1 _ _
+              (record { kept = now.kept; registers = omega; has_packed = now.has_packed; has_input = now.has_input; has_to = now.has_to; })
+              (λ k is_in. simp (lane-joined, now.has_packed, now.has_input)
+                (simp first_word (simp (a0 k is_in, bit_xor_self, m31 k is_in, m30 k is_in, d29 k is_in, d28 k is_in, record_word (0 + k) omega, record_word (16 + k) omega, record_word (32 + k) omega, record_word (48 + k) omega, record_word (512 + k) omega, record_word (544 + k) omega, input_word 0 omega, input_word 1 omega, input_word 2 omega, input_word 3 omega, input_word 4 omega, input_word 5 omega, input_word 6 omega, input_word 7 omega, input_word 8 omega, input_word 9 omega) refl)))
+              m31 m30 d29 d28)))))))))))))))))))))
+
+  wanted-lt : (i : ℕ) → wanted i < 4294967296
+  unfolding sums group_value fma32
+  wanted-lt i = value-lt _
+
+  pub implements :
+      AreValid arguments
+      → (length to ≡ 16) × (length packed ≡ 608) × (length input ≡ 80)
+      → Implements (assembly.multiply-body {𝓁}) arguments none
+          λ _ left. (i : ℕ) → i < length to → get_or left.0 i 0 ≡ wanted i
+  unfolding sums
+  implements valid same_length = record {
+    result = tt;
+    left = (tabulated (length to) wanted, tt);
+    is_valid =
+        (tt, ((length-tabulated _ _,
+          λ i is_in. rw (get_or-tabulated _ wanted i is_in) (wanted-lt i)), tt));
+    is_allowed = get_or-tabulated _ wanted;
+    is_only = λ _ others fit each.
+        let same = is_tabulated _ wanted others.0 fit.1.0.0 each in (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        let loaded_word : (j : ℕ) → j < 608 → get_or packed j 0 % 4294967296 ≡ get_or packed j 0 =
+          λ j is_in. grind_qf only (valid.1.0.1 j omega) in
+        let loaded_sum : (j : ℕ) → j < 16 → get_or to j 0 % 4294967296 ≡ get_or to j 0 =
+          λ j is_in. grind_qf only (valid.0.1 j omega) in
+        within 1 576 omega ( within 1 592 omega ( within 0 0 omega ( by_group_0 valid entry omega _ _
+            (record { kept = refl; registers = omega; has_packed = λ _. refl; has_input = λ _. refl; has_to = λ _. refl; })
+            (λ k is_in. simp lane-joined (loaded_sum (0 + k) omega))
+            (λ k is_in. simp lane-joined refl)
+            (λ k is_in. simp lane-joined refl)
+            (λ k is_in. simp lane-joined (loaded_word (576 + k) omega))
+            (λ k is_in. simp lane-joined (loaded_word (592 + k) omega)))));
+  }

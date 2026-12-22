@@ -1,0 +1,110 @@
+-- `widen`'s code meets its contract.
+from RattleGenerated.Prelude use ThisTarget
+mod Widen {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, passed, shared_slice, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use lane-joined
+from RattleAssembly.Proofs.Masks use has_bit-with_bits
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, lane, rax, rdi, rdx, rsi, size16, size32
+use Rattle.half_tile.crate.assembly as assembly
+from Rattle.half_tile.crate.proofs.Lanes use lane-widened, widened-fits
+from Rattle.half_tile.specs use blocks, widened
+from native.List use get_or, length
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (to from : List ℕ) where
+  abbrev pub wanted : ℕ → ℕ
+  wanted i = widened (get_or from i 0)
+
+  abbrev pub arguments : List Argument
+  arguments = [ unique_slice (unsigned size32) to, shared_slice (unsigned size16) from ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated (length to) wanted, tt)
+
+  -- It holds at the head of the loop.
+  record Progress (entry : Entry) (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general rsi ≡ length to)
+        × (s.general rax ≡ i)
+        × i ≤ length to
+        × (i % 32 ≡ 0)
+    has_masks :
+        ((k : ℕ) → k < 16 → lane size32 k (s.vector 2) ≡ 2415910912)
+        × ((k : ℕ) → k < 16 → lane size32 k (s.vector 3) ≡ 260046848)
+        × ((k : ℕ) → k < 16 → lane size32 k (s.vector 4) ≡ 939524096)
+    has_source : (j : ℕ) → c 1 j ≡ get_or from j 0
+    filled : IsFilled i (λ j. get_or to j 0) wanted (c 0)
+
+  mod _ (valid : AreValid arguments) (entry : Entry)
+      (bounds : ((length to ≡ length from) × (length to % 32 ≡ 0))
+        × entry.general rdi + 4 * length to < 2 ^ 64
+        × entry.general rdx + 2 * length from < 2 ^ 64) where
+    abbrev this : Job
+    this = job (assembly.widen-body {𝓁}).code call none entry
+
+    by_blocks : (left i : ℕ) (s : Registers) (c : Contents)
+        → length to < i + left
+        → Progress entry i s c
+        → From this blocks s c
+    by_blocks zero i s c is_enough now = absurd (omega now.registers)
+    by_blocks (suc left) i s c is_enough now =
+        let registers = now.registers in
+        run
+          (λ is_done. run (now.kept, tt,
+              (λ j is_in. now.filled.below j grind_qf ∙ sym (get_or-tabulated _ wanted j is_in),
+              tt)),
+            λ has_more.
+              let fits : i + 32 ≤ length to = grind_qf in
+              within 1 i omega (within 0 i omega (
+              within 1 (i + 16) omega (within 0 (i + 16) omega (
+                      by_blocks left (i + 16 + 16) _ _ omega (record {
+                        kept = now.kept;
+                        registers = omega;
+                        has_masks = now.has_masks;
+                        has_source = now.has_source;
+                        filled = fills
+                            (fills now.filled λ k is_in.
+                              simp (lane-joined, has_bit-with_bits, now.has_source, now.has_masks.0 k is_in,
+                                now.has_masks.1 k is_in, now.has_masks.2 k is_in) (lane-widened (get_or from (i + k) 0) (valid.1.0.1 (i + k) omega)))
+                            λ k is_in.
+                              simp (lane-joined, has_bit-with_bits, now.has_source, now.has_masks.0 k is_in,
+                                now.has_masks.1 k is_in, now.has_masks.2 k is_in) (lane-widened (get_or from (i + 16 + k) 0) (valid.1.0.1 (i + 16 + k) omega));
+                      }))))))
+
+  pub implements :
+      AreValid arguments
+      → (length to ≡ length from) × (length to % 32 ≡ 0)
+      → Implements (assembly.widen-body {𝓁}) arguments none
+          λ _ left. (i : ℕ) → i < length to → get_or left.0 i 0 ≡ wanted i
+  implements valid same_length = record {
+    result = tt;
+    left = (tabulated (length to) wanted, tt);
+    is_valid =
+        (tt, ((length-tabulated _ _,
+          λ i is_in. rw (get_or-tabulated _ wanted i is_in) (widened-fits _ (valid.1.0.1 i omega))), tt));
+    is_allowed = get_or-tabulated _ wanted;
+    is_only = λ _ others fit each.
+        let same = is_tabulated _ wanted others.0 fit.1.0.0 each in (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        by_blocks valid entry omega (suc (length to)) 0 _ _ omega
+          (record {
+            kept = refl;
+            registers = omega;
+            has_masks = (λ k is_in. lane-joined size32 k 16 _ is_in, λ k is_in. lane-joined size32 k 16 _ is_in,
+                λ k is_in. lane-joined size32 k 16 _ is_in);
+            has_source = λ _. refl;
+            filled = unfilled;
+          });
+  }

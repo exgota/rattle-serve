@@ -1,0 +1,33 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile (0 packages loaded, 0 targets configured)
+INFO: Analyzed target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile (0 packages loaded, 0 targets configured).
+INFO: Found 1 target...
+[0 / 9] [Prepa] BazelWorkspaceStatusAction stable-status.txt
+[7 / 9] Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile; 0s processwrapper-sandbox
+ERROR: /home/boxes/v07_unified/_mut_stage/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile/BUILD.bazel:2:15: Checking the theorem of //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile) bazel-out/k8-fastbuild/bin/rattle theorem --crate-name half_tile --output bazel-out/k8-fastbuild/bin/llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile/half_tile.theorem ... (remaining 122 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: computed as far as they go, the two types differ only where one has `939524096` (expected) and the other has `922746880` (found)
+   --> llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile/proofs/Widen.antt:106:28
+    |
+106 |                 λ k is_in. lane-joined size32 k 16 _ is_in);
+    |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+      as printed, the two types differ only where one has `939524096` (expected), right after `… )))) (set_general r11 (wrap size32 2415910912) (registers_at entry)))))))) ≡`
+      and the other has `922746880` (found)
+      `omega` may prove what is wanted; `omega h` also reads a term `h`
+      expected type `lane size32 k (joined size32 16 (λ x. low_part size32 r11 (set_general r11 (wrap size32 922746880) (set_vector 3 (joined size32 (lane_count bits512 size32) (λ x'. low_part size32 r11 (set_general r11 (wrap size32 260046848) (set_vector 2 (joined size32 (lane_count bits512 size32) (λ x''. low_part size32 r11 (set_general r11 (wrap size32 2415910912) (registers_at entry))))
+        (set_general r11 (wrap size32 2415910912) (registers_at entry)))))) (set_general r11 (wrap size32 260046848) (set_vector 2 (joined size32 (lane_count bits512 size32) (λ x'. low_part size32 r11 (set_general r11 (wrap size32 2415910912) (registers_at entry)))) (set_general r11 (wrap size32 2415910912) (registers_at entry)))))))) ≡ 939524096`
+      but this has type `lane size32 k (joined size32 16 (λ x. low_part size32 r11 (set_general r11 (wrap size32 922746880) (set_vector 3 (joined size32 (lane_count bits512 size32) (λ x'. low_part size32 r11 (set_general r11 (wrap size32 260046848) (set_vector 2 (joined size32 (lane_count bits512 size32) (λ x''. low_part size32 r11 (set_general r11 (wrap size32 2415910912) (registers_at entry))))
+        (set_general r11 (wrap size32 2415910912) (registers_at entry)))))) (set_general r11 (wrap size32 260046848) (set_vector 2 (joined size32 (lane_count bits512 size32) (λ x'. low_part size32 r11 (set_general r11 (wrap size32 2415910912) (registers_at entry)))) (set_general r11 (wrap size32 2415910912) (registers_at entry)))))))) ≡ 922746880`
+      the `_` at 101:57 was given its value when the text at 101:9–109:12 was checked
+      both types are shown computed, as a hole's goal is
+      (to paste this, add: from RattleAssembly.Operands use low_part, wrap; from RattleAssembly.State use joined, r11, set_general, set_vector; from RattleAssembly.Vector use bits512, lane_count)
+
+found 1 error
+Target //llama2_rt/replication/run30_v07/v4/llama2_rt/replication/run24/kernels/half_tile:half_tile failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 2.962s, Critical Path: 2.75s
+INFO: 7 processes: 1 action cache hit, 2 internal, 5 processwrapper-sandbox.
+ERROR: Build did NOT complete successfully

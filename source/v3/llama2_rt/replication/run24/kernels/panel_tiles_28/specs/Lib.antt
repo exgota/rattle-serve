@@ -34,21 +34,59 @@ abbrev pub blocks : ℕ
 blocks = 0
 abbrev pub finish : ℕ
 finish = 1
-abbrev pub group_0 : ℕ
-group_0 = 2
-abbrev pub group_1 : ℕ
-group_1 = 3
-abbrev pub group_2 : ℕ
-group_2 = 4
-abbrev pub group_3 : ℕ
-group_3 = 5
-abbrev pub group_4 : ℕ
-group_4 = 6
-abbrev pub group_5 : ℕ
-group_5 = 7
-abbrev pub group_6 : ℕ
-group_6 = 8
-abbrev pub group_7 : ℕ
-group_7 = 9
-abbrev pub stores : ℕ
-stores = 10
+abbrev pub tile_0 : ℕ
+tile_0 = 2
+abbrev pub rest_0 : ℕ
+rest_0 = 3
+abbrev pub tile_1 : ℕ
+tile_1 = 4
+abbrev pub rest_1 : ℕ
+rest_1 = 5
+abbrev pub tile_2 : ℕ
+tile_2 = 6
+abbrev pub rest_2 : ℕ
+rest_2 = 7
+abbrev pub tile_3 : ℕ
+tile_3 = 8
+abbrev pub rest_3 : ℕ
+rest_3 = 9
+abbrev pub tile_4 : ℕ
+tile_4 = 10
+abbrev pub rest_4 : ℕ
+rest_4 = 11
+abbrev pub tile_5 : ℕ
+tile_5 = 12
+abbrev pub rest_5 : ℕ
+rest_5 = 13
+abbrev pub tile_6 : ℕ
+tile_6 = 14
+abbrev pub rest_6 : ℕ
+rest_6 = 15
+abbrev pub tile_7 : ℕ
+tile_7 = 16
+abbrev pub rest_7 : ℕ
+rest_7 = 17
+abbrev pub tile_8 : ℕ
+tile_8 = 18
+abbrev pub rest_8 : ℕ
+rest_8 = 19
+abbrev pub tile_9 : ℕ
+tile_9 = 20
+abbrev pub rest_9 : ℕ
+rest_9 = 21
+abbrev pub tile_10 : ℕ
+tile_10 = 22
+abbrev pub rest_10 : ℕ
+rest_10 = 23
+abbrev pub tile_11 : ℕ
+tile_11 = 24
+abbrev pub rest_11 : ℕ
+rest_11 = 25
+abbrev pub tile_12 : ℕ
+tile_12 = 26
+abbrev pub rest_12 : ℕ
+rest_12 = 27
+abbrev pub tile_13 : ℕ
+tile_13 = 28
+abbrev pub rest_13 : ℕ
+rest_13 = 29

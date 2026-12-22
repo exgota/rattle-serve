@@ -1,0 +1,270 @@
+// Products of K4 and K6 matrices, whose records `qwen_weights::record` describes. A few positions go
+// straight against one record at a time; long windows go through `pipeline`, which spreads records for
+// the 64-row tiles. Both do the same operations in the same order, so the results have the same bits.
+use crate::Weights;
+use llama2_kernels::{number, scalar};
+use qwen_weights::{line_start, record};
+use std::num::{MaybeNan, casts::FloatCast};
+
+pub fn holds(weights: &Weights) -> bool { qwen_weights::record_words(weights.kind).is_some() }
+
+// Which inputs a group of matrices needs.
+#[derive(Clone, Copy)]
+pub struct Need { pub panel: bool, pub four: bool, pub six: bool }
+
+impl Need {
+    pub fn none() -> Need { Need { panel: false, four: false, six: false } }
+
+    pub fn with(self, weights: &Weights) -> Need {
+        match weights.kind {
+            12 => Need { four: true, ..self },
+            14 => Need { six: true, ..self },
+            _ => Need { panel: true, ..self },
+        }
+    }
+}
+
+// ---- Input columns ----
+
+#[inline(always)]
+fn word(bytes: &[i8; 32], quad: usize) -> Option<u32> {
+    let at = quad.checked_mul(4)?;
+    let four = bytes.get(at..)?.split_first_chunk::<4>()?.0;
+    Some(u32::from_le_bytes([four[0].to_le_bytes()[0], four[1].to_le_bytes()[0],
+        four[2].to_le_bytes()[0], four[3].to_le_bytes()[0]]))
+}
+
+#[inline(always)]
+fn half_sums(bytes: &[i8; 32]) -> (i32, i32) {
+    let mut low = 0i32;
+    let mut high = 0i32;
+    for i in 0..16usize { low = low.wrapping_add(bytes[i] as i32); }
+    for i in 16..32usize { high = high.wrapping_add(bytes[i] as i32); }
+    (low, high)
+}
+
+// The first value of an integer sum: it removes the offset of 32 that the codes of K6 carry.
+#[inline(always)]
+fn start_value(sum: i32) -> u32 {
+    0u32.wrapping_sub(u32::from_le_bytes(sum.wrapping_mul(32).to_le_bytes()))
+}
+
+// Writes one quantized row as column `place` of a block of WIDTH columns, for all sections of 256.
+// `to` starts at the block's words in the first section, and the sections are `span` words apart.
+// A group has CELLS words: [quad][column] codes, then [column] totals and scales for K4, or
+// [half][column] first values and scales for K6.
+pub fn column<const WIDTH: usize, const CELLS: usize>(to: &mut [u32], span: usize, place: usize, codes: &[i8], scales: &[f32]) -> Option<()> {
+    if place >= WIDTH { return None; }
+    let six = CELLS / 11 == WIDTH;
+    for group in 0..scales.len() {
+        let bytes = codes.get(group.checked_mul(32)?..)?.split_first_chunk::<32>()?.0;
+        let at = (group / 8).checked_mul(span)?.checked_add((group % 8).checked_mul(CELLS)?)?;
+        let cells = to.get_mut(at..)?.split_first_chunk_mut::<CELLS>()?.0;
+        for q in 0..8usize { *cells.get_mut(q.checked_mul(WIDTH)?.checked_add(place)?)? = word(bytes, q)?; }
+        let (low, high) = half_sums(bytes);
+        let after = WIDTH.checked_mul(8)?.checked_add(place)?;
+        let scale = (*scales.get(group)?).to_bits();
+        if six {
+            *cells.get_mut(after)? = start_value(low);
+            *cells.get_mut(after.checked_add(WIDTH)?)? = start_value(high);
+            *cells.get_mut(after.checked_add(WIDTH)?.checked_add(WIDTH)?)? = scale;
+        } else {
+            let total: MaybeNan<f32> = FloatCast::cast(low.wrapping_add(high));
+            *cells.get_mut(after)? = scalar(total).to_bits();
+            *cells.get_mut(after.checked_add(WIDTH)?)? = scale;
+        }
+    }
+    Some(())
+}
+
+// Inputs of the direct kernels: [section][block of 8, 4, 2 or 1 positions][words of one block].
+#[derive(Drop)]
+pub struct Columns { positions: usize, sections: usize, four: Vec<u32>, six: Vec<u32> }
+
+// The width of the block after which `left` positions remain to be placed, itself included.
+#[inline(always)]
+fn block_width(left: usize) -> usize {
+    if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+}
+
+pub fn pack(codes: &[i8], scales: &[f32], positions: usize, need: Need) -> Option<Columns> {
+    if positions == 0 { return None; }
+    let groups = scales.len() / positions;
+    if groups == 0 || groups % 8 != 0 || groups.checked_mul(positions)? != scales.len()
+        || codes.len() != scales.len().checked_mul(32)? { return None; }
+    let sections = groups / 8;
+    let mut four = Vec::new();
+    let mut six = Vec::new();
+    let span_four = positions.checked_mul(80)?;
+    let span_six = positions.checked_mul(88)?;
+    if need.four { four.try_resize(span_four.checked_mul(sections)?, 0u32).ok()?; }
+    if need.six { six.try_resize(span_six.checked_mul(sections)?, 0u32).ok()?; }
+    let mut start = 0usize;
+    while start < positions {
+        let width = block_width(positions - start);
+        for place in 0..width {
+            let row = start.checked_add(place)?;
+            let from = row.checked_mul(groups)?;
+            let end = from.checked_add(groups)?;
+            let scale = scales.get(from..end)?;
+            let code = codes.get(from.checked_mul(32)?..end.checked_mul(32)?)?;
+            if need.four {
+                let to = four.get_mut(start.checked_mul(80)?..)?;
+                match width {
+                    8 => column::<8, 80>(to, span_four, place, code, scale)?,
+                    4 => column::<4, 40>(to, span_four, place, code, scale)?,
+                    2 => column::<2, 20>(to, span_four, place, code, scale)?,
+                    _ => column::<1, 10>(to, span_four, place, code, scale)?,
+                }
+            }
+            if need.six {
+                let to = six.get_mut(start.checked_mul(88)?..)?;
+                match width {
+                    8 => column::<8, 88>(to, span_six, place, code, scale)?,
+                    4 => column::<4, 44>(to, span_six, place, code, scale)?,
+                    2 => column::<2, 22>(to, span_six, place, code, scale)?,
+                    _ => column::<1, 11>(to, span_six, place, code, scale)?,
+                }
+            }
+        }
+        start = start.checked_add(width)?;
+    }
+    Some(Columns { positions, sections, four, six })
+}
+
+// ---- Products ----
+
+const MOST: usize = 28;
+
+// Adds the products of one record with every column of one section to `sums`, [position][16 rows].
+#[inline(always)]
+fn multiply(mut sums: &mut [u32], packed: &[u32], mut input: &[u32], six: bool) -> Option<()> {
+    while !sums.is_empty() {
+        let width = block_width(sums.len() / 16);
+        let (to, rest) = sums.split_at_mut_checked(width.checked_mul(16)?)?;
+        let (now, later) = input.split_at_checked(width.checked_mul(if six { 88 } else { 80 })?)?;
+        if six {
+            if packed.len() != 848 { return None; }
+            match width {
+                8 => { if to.len() != 128 || now.len() != 704 { return None; } direct_q6_8::multiply(to, packed, now); }
+                4 => { if to.len() != 64 || now.len() != 352 { return None; } direct_q6_4::multiply(to, packed, now); }
+                2 => { if to.len() != 32 || now.len() != 176 { return None; } direct_q6_2::multiply(to, packed, now); }
+                _ => { if to.len() != 16 || now.len() != 88 { return None; } direct_q6_1::multiply(to, packed, now); }
+            }
+        } else {
+            if packed.len() != 608 { return None; }
+            match width {
+                8 => { if to.len() != 128 || now.len() != 640 { return None; } direct_q4_8::multiply(to, packed, now); }
+                4 => { if to.len() != 64 || now.len() != 320 { return None; } direct_q4_4::multiply(to, packed, now); }
+                2 => { if to.len() != 32 || now.len() != 160 { return None; } direct_q4_2::multiply(to, packed, now); }
+                _ => { if to.len() != 16 || now.len() != 80 { return None; } direct_q4_1::multiply(to, packed, now); }
+            }
+        }
+        sums = rest;
+        input = later;
+    }
+    Some(())
+}
+
+// The products of 16 rows from `row` on, written to rows `at..at+16` of an output of `height` rows:
+// [position][row], or [row][position] with `by_row`.
+fn panel(output: &mut [f32], height: usize, at: usize, columns: &Columns, weights: &Weights, row: usize, by_row: bool) -> Option<()> {
+    let positions = columns.positions;
+    let six = weights.kind == 14;
+    if positions == 0 || positions > MOST { return None; }
+    let (words, span) = if six { (columns.six.as_slice(), positions.checked_mul(88)?) }
+        else { (columns.four.as_slice(), positions.checked_mul(80)?) };
+    let mut buffer = [0u32; MOST * 16 + 15];
+    let start = line_start(&buffer);
+    let sums = buffer.get_mut(start..start.checked_add(positions.checked_mul(16)?)?)?;
+    let first = (row / 16).checked_mul(columns.sections)?;
+    for section in 0..columns.sections {
+        let packed = record(weights, first.checked_add(section)?)?;
+        let from = section.checked_mul(span)?;
+        multiply(sums, packed, words.get(from..from.checked_add(span)?)?, six)?;
+    }
+    for position in 0..positions {
+        let lanes = sums.get(position.checked_mul(16)?..)?.split_first_chunk::<16>()?.0;
+        if by_row {
+            for lane in 0..16usize {
+                *output.get_mut(at.checked_add(lane)?.checked_mul(positions)?.checked_add(position)?)? = f32::from_bits(lanes[lane]);
+            }
+        } else {
+            let to = output.get_mut(position.checked_mul(height)?.checked_add(at)?..)?.split_first_chunk_mut::<16>()?.0;
+            for lane in 0..16usize { to[lane] = f32::from_bits(lanes[lane]); }
+        }
+    }
+    Some(())
+}
+
+// Rows `row..row+height` of the product, for all columns.
+pub fn product(output: &mut [f32], columns: &Columns, weights: &Weights, row: usize, by_row: bool) -> Option<()> {
+    if columns.positions == 0 { return None; }
+    let height = output.len() / columns.positions;
+    if height % 16 != 0 || row % 16 != 0 || height.checked_mul(columns.positions)? != output.len() { return None; }
+    let mut at = 0usize;
+    while at < height {
+        panel(output, height, at, columns, weights, row.checked_add(at)?, by_row)?;
+        at = at.checked_add(16)?;
+    }
+    Some(())
+}
+
+// The same for the columns of several chunks, which follow each other in the output.
+pub fn product_window(output: &mut [f32], chunks: &[Columns], weights: &Weights, row: usize, height: usize) -> Option<()> {
+    if height % 16 != 0 || row % 16 != 0 { return None; }
+    let mut at = 0usize;
+    while at < height {
+        let mut rest = &mut *output;
+        for columns in chunks {
+            let (part, tail) = rest.split_at_mut_checked(columns.positions.checked_mul(height)?)?;
+            panel(part, height, at, columns, weights, row.checked_add(at)?, false)?;
+            rest = tail;
+        }
+        if !rest.is_empty() { return None; }
+        at = at.checked_add(16)?;
+    }
+    Some(())
+}
+
+pub fn apply(output: &mut [f32], input: &llama2_quantized_format::Matrix, weights: &Weights, row: usize, positions: usize, by_row: bool) -> Option<()> {
+    let columns = pack(&input.codes, &input.scales, positions, Need::none().with(weights))?;
+    product(output, &columns, weights, row, by_row)
+}
+
+// ---- One row of a matrix ----
+
+pub fn embedding(output: &mut [f32], weights: &Weights, token: usize) -> Option<()> {
+    if output.len() % 256 != 0 { return None; }
+    let six = weights.kind == 14;
+    let sections = output.len() / 256;
+    let first = (token / 16).checked_mul(sections)?;
+    let lane = token % 16;
+    let rates = if six { 768usize } else { 512usize };
+    for index in 0..output.len() {
+        let packed = record(weights, first.checked_add(index / 256)?)?;
+        let group = index % 256 / 32;
+        let quad = index % 32 / 4;
+        let place = index % 4;
+        let nibbles = (*packed.get(group * 64 + quad % 4 * 16 + lane)?).to_le_bytes()[place];
+        let mut code = (if quad < 4 { nibbles % 16 } else { nibbles / 16 }) as i32;
+        let first_rate = (*packed.get(rates + group / 4 * 16 + lane)?).to_le_bytes()[group % 4] as i32;
+        let second_rate = (*packed.get(rates + 32 + group / 4 * 16 + lane)?).to_le_bytes()[group % 4] as i32;
+        let scale = number(f32::from_bits(*packed.get(rates + 64 + lane)?));
+        let mut factor = first_rate;
+        let mut bias = number(0.0);
+        if six {
+            let pairs = (*packed.get(512 + group * 32 + quad % 2 * 16 + lane)?).to_le_bytes()[place];
+            let high = if quad < 2 { pairs } else if quad < 4 { pairs / 4 } else if quad < 6 { pairs / 16 } else { pairs / 64 };
+            code = code + (high % 4) as i32 * 16 - 32;
+            factor = (if quad < 4 { first_rate } else { second_rate }) - 128;
+        } else {
+            let minimum: MaybeNan<f32> = FloatCast::cast(second_rate);
+            bias = number(f32::from_bits(*packed.get(rates + 80 + lane)?)) * minimum;
+        }
+        let value: MaybeNan<f32> = FloatCast::cast(code);
+        let multiplier: MaybeNan<f32> = FloatCast::cast(factor);
+        output[index] = scalar(value * (scale * multiplier) + bias);
+    }
+    Some(())
+}

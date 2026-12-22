@@ -1,18 +1,53 @@
 #![never_panics]
 #![targets("x86_64-linux")]
 use std::net::TcpStream;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::ffi::RefOsStr;
 use std::os::unix::fs::FileExt;
 use batch_workers::Worker;
 use qwen_weights::Model;
 use llama2_bpe::Vocabulary;
-use protocol::{Call,Request,Output};
+use protocol::{Arrival,Call,Request,Output};
 mod sampling;
 mod chat;
 mod scheduler;
 use std::net::TcpListener;
+use std::sync::{Condvar,Mutex};
+use std::time::{Duration,Instant};
 use scheduler::{Job,Mailbox,Wake};
+
+// Requests wait here for a connection thread, so any number of generations
+// leaves reception() free to answer health checks.
+#[derive(Drop)]
+struct Queue { streams:Mutex<VecDeque<TcpStream>>, arrived:Condvar }
+
+const QUEUE_LIMIT:usize=256;
+
+impl Queue {
+    fn new()->Self { Self { streams:Mutex::new(VecDeque::new()),arrived:Condvar::new() } }
+
+    // A full queue gives the stream back.
+    fn put(&self,s:TcpStream)->Option<TcpStream> {
+        let mut streams=self.streams.lock();
+        if streams.len()>=QUEUE_LIMIT { return Some(s); }
+        streams.push_back(s);
+        self.arrived.notify_one();
+        None
+    }
+
+    #[unconfined]
+    fn take(&self)->TcpStream {
+        loop {
+            let listener={
+                let mut streams=self.streams.lock();
+                if let Some(s)=streams.pop_front() { return s; }
+                self.arrived.listen()
+            };
+            listener.wait();
+        }
+    }
+}
 
 #[derive(Drop)]
 struct Service<'a> {
@@ -23,6 +58,7 @@ struct Service<'a> {
     chat:Option<chat::Profile>,
     capacity:usize,
     listener:TcpListener,
+    queue:Queue,
     key:&'a [u8],
     wake:Wake,
 }
@@ -33,6 +69,7 @@ fn pause() { let _=std::thread::try_sleep(std::time::Duration::from_millis(1)); 
 #[unconfined]
 fn deliver(s:&mut TcpStream,service:&Service<'_>,mailbox:&Mailbox,request:&Request,output:&mut Output)->Option<()> {
     let mut polls=0usize;
+    let mut probed=false;
     loop {
         let mut pending=Vec::new();
         let (done,stop,failed,queued,listener)={
@@ -61,9 +98,17 @@ fn deliver(s:&mut TcpStream,service:&Service<'_>,mailbox:&Mailbox,request:&Reque
                 let probe=s.peek(&mut data);
                 s.set_nonblocking(false).ok()?;
                 // A client may finish sending its request and still read its
-                // response. Probe a streaming peer with an SSE comment on EOF.
+                // response. Only sending something tells whether it is gone:
+                // an SSE comment, or one interim response that clients skip.
                 match probe {
-                    Ok(0)=>{ if request.stream { output.heartbeat(s)?; } }
+                    Ok(0)=>{
+                        if request.stream { output.heartbeat(s)?; }
+                        else if probed { if s.take_error().ok()?.is_some() { return None; } }
+                        else if request.interim {
+                            protocol::send(s,b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                            probed=true;
+                        }
+                    }
                     Err(e)=>{ if e.kind()!=std::io::ErrorKind::WouldBlock { return None; } }
                     _=>{}
                 }
@@ -78,20 +123,28 @@ fn deliver(s:&mut TcpStream,service:&Service<'_>,mailbox:&Mailbox,request:&Reque
     }
 }
 
+// Answer everything but a generation, which is left to the caller.
+#[unconfined]
+fn greet(s:&mut TcpStream,service:&Service<'_>)->Option<Request> {
+    match protocol::receive(s,service.key) {
+        Err(code)=>protocol::fail(s,code),
+        Ok(Call::Health)=>{ let _=protocol::health(s); }
+        Ok(Call::Models)=>{ let _=protocol::models(s,service.name); }
+        Ok(Call::Refused(reason))=>protocol::refuse(s,400,&reason),
+        Ok(Call::Generate(request))=>return Some(request),
+    }
+    None
+}
+
 #[unconfined]
 fn serve(s:&mut TcpStream,service:&Service<'_>,mailbox:&Mailbox,ticket:u64) {
-    let request=match protocol::receive(s,service.key) {
-        Err(code)=>{protocol::fail(s,code);return;},
-        Ok(Call::Health)=>{let _=protocol::health(s);return;},
-        Ok(Call::Models)=>{let _=protocol::models(s,service.name);return;},
-        Ok(Call::Generate(req))=>req,
-    };
+    let Some(request)=greet(s,service) else { return; };
     if !request.model.is_empty() && request.model.as_slice()!=service.name { protocol::fail(s,404);return; }
-    if request.chat && service.chat.is_none() { protocol::fail(s,400);return; }
+    if request.chat && service.chat.is_none() { protocol::refuse(s,400,b"This model's chat template is not supported");return; }
     let decoder=if request.schema.is_empty() { None } else {
         if service.model.config.vocab>262144 { protocol::fail(s,400); return; }
         let Some(mut value)=json_grammar::Decoder::compile(&request.schema,if request.automatic { usize::MAX } else { request.limit },request.parallel) else {
-            protocol::fail(s,400); return;
+            protocol::refuse(s,400,b"The JSON Schema is ambiguous, takes too many grammar states or can't fit in max_tokens"); return;
         };
         value.automatic=request.automatic;
         Some(value)
@@ -99,13 +152,16 @@ fn serve(s:&mut TcpStream,service:&Service<'_>,mailbox:&Mailbox,ticket:u64) {
     let created=protocol::now();
     let Some(ids)=chat::prompt(service.table,&service.model.config,&request,created,service.chat) else { protocol::fail(s,400);return; };
     if ids.is_empty() || ids.len().saturating_add(request.limit)>service.capacity { protocol::fail(s,413);return; }
+    let mut seed=1u64;
+    if let Some(value)=request.seed { seed=value; }
+    else if request.temperature>0.0 { seed=protocol::entropy(); }
     let mut output=Output::new(&request,service.name,ticket,created,ids.len());
     {
         let mut c=mailbox.state.lock();
         c.ticket=ticket; c.done=false; c.stop=false; c.failed=false;
         c.output.clear(); c.cached=0; c.merged=0;
         c.job=Some(Job { decoder,tokens:ids, cache:request.cache, limit:request.limit,temperature:request.temperature,
-            top_p:request.top_p,seed:if request.seed==0 { 0x9e3779b97f4a7c15u64 } else { request.seed } });
+            top_p:request.top_p,seed:if seed==0 { 0x9e3779b97f4a7c15u64 } else { seed } });
     }
     service.wake.notify();
     let result=deliver(s,service,mailbox,&request,&mut output);
@@ -125,14 +181,51 @@ fn serve(s:&mut TcpStream,service:&Service<'_>,mailbox:&Mailbox,ticket:u64) {
 fn connections(service:&Service<'_>,c:&Mailbox,index:usize) {
     let mut ticket=(index as u64).wrapping_add(1);
     loop {
-        match service.listener.accept() {
-            Ok((mut s,_))=>{
-                serve(&mut s,service,c,ticket);
-                ticket=ticket.wrapping_add(32);
-                if ticket==0 { ticket=32; }
+        let mut s=service.queue.take();
+        serve(&mut s,service,c,ticket);
+        ticket=ticket.wrapping_add(32);
+        if ticket==0 { ticket=32; }
+    }
+}
+
+// The only thread that accepts. It never waits for one peer: a request is
+// parked until its header is whole, and then answered here or queued.
+#[unconfined]
+fn reception(service:&Service<'_>) {
+    let mut parked:Vec<(TcpStream,Instant)>=Vec::new();
+    loop {
+        // Sleep in accept while nothing is parked.
+        let _=service.listener.set_nonblocking(!parked.is_empty());
+        let mut accepted=false;
+        if parked.len()<QUEUE_LIMIT {
+            if let Ok((s,_))=service.listener.accept() {
+                accepted=true;
+                if s.set_nonblocking(true).is_ok() {
+                    if let Ok(start)=Instant::try_now() { parked.push((s,start)); }
+                }
             }
-            Err(_)=>pause(),
         }
+        if !accepted { pause(); }
+        let mut rest=Vec::new();
+        while let Some((mut s,start))=parked.pop() {
+            match protocol::arrival(&s) {
+                Arrival::Gone=>{}
+                Arrival::Partial=>{
+                    let mut late=true;
+                    if let Ok(now)=Instant::try_now() {
+                        if let Some(age)=now.checked_duration_since(start) { late=age>=Duration::from_secs(10); }
+                    }
+                    if late { protocol::fail(&mut s,400); } else { rest.push((s,start)); }
+                }
+                Arrival::Light=>{ if s.set_nonblocking(false).is_ok() { let _=greet(&mut s,service); } }
+                Arrival::Work=>{
+                    if s.set_nonblocking(false).is_ok() {
+                        if let Some(mut s)=service.queue.put(s) { protocol::refuse(&mut s,503,b"Too many requests are waiting"); }
+                    }
+                }
+            }
+        }
+        parked=rest;
     }
 }
 
@@ -187,10 +280,11 @@ fn run()->Option<()> {
     let model=qwen_weights::load(&source,&file,config,tied,threads)?;
     drop(source);
     let mut batch=causal_batch::create(config,capacity,slots)?;
-    let service=Service { model:&model,table:&table,vocab_index,chat,name,capacity,key,listener:protocol::listen(host,port)?,wake:Wake::new() };
+    let service=Service { model:&model,table:&table,vocab_index,chat,name,capacity,key,listener:protocol::listen(host,port)?,queue:Queue::new(),wake:Wake::new() };
     let mut channels=Vec::new();
     for _ in 0..slots.checked_add(2)? { channels.push(Mailbox::new()); }
-    start(&service,&channels,0,slots,threads,&mut batch)
+    let (_,value)=std::thread::join(|| reception(&service),|| start(&service,&channels,0,slots,threads,&mut batch));
+    value
 }
 
 #[unconfined]

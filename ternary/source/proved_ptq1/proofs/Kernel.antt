@@ -1,0 +1,499 @@
+-- The code of every valid plan gives the product.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.proved_ptq1.crate.proofs.Machine use
+    AreHeld, AreRows, Given, HoldsAt, Ready, all_steps, answer, call, cell, on_stack, skip
+from Rattle.proved_ptq1.crate.proofs.Running use AreWords, arguments, both, holds_below, is_less, is_same
+from Rattle.proved_ptq1.crate.proofs.Terms use Holds, output
+from Rattle.proved_ptq1.specs use
+    Fits, IsProduct, Tier, avx2, avx512, fma32, input_words, record_words, result_at, rows, sum_after
+from Rattle.proved_ptq1.specs.Generator use body, code, finish, records, to_finish, to_records
+use Rattle.proved_ptq1.specs.Schedule as S
+from Rattle.proved_ptq1.specs.Schedule use
+    Held, Kept, Plan, Step, Term, all_below, are_still, at_first, between, follow, have_totals, is_between, is_total, is_valid,
+    known, lanes, leads, vectors
+from RattleAssembly.Body use AreValid, Implements
+from RattleAssembly.Calls use Entry, found_in, registers_at, saved
+from RattleAssembly.Machine use Instruction, after_label
+from RattleAssembly.Operands use signed_less
+from RattleAssembly.Proofs.Filling use get_or-tabulated, is_tabulated, length-tabulated
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lt
+from RattleAssembly.Proofs.Running use Block, Contents, Finishes, From, Job, begin, job, run, within
+from RattleAssembly.State use
+    Flags, Register, Registers, joined, lane, r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp,
+    set_flags, size32, size64
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.List use get_or, get_or-eq_default, length
+from native.Nat use add-mul, mod-eq_of_lt, mod-lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Where the labels lead
+
+mod _ (plan : Plan) where
+  at_records : after_label records (code plan) ≡ to_records plan
+  at_records = skip plan.tier plan.start _ records
+
+  at_finish : after_label finish (code plan) ≡ to_finish plan
+  at_finish = skip plan.tier plan.start _ finish ∙ skip plan.tier plan.block _ finish
+
+-- ## What the tests of a plan say
+
+record Led (plan : Plan) (steps : List Step) (from : Held) (test : Held → Bool) : Type 0 where
+  final : Held
+  is_final : follow plan.tier plan.columns steps from ≡ some final
+  passes : test final ≡ true
+
+led : (plan : Plan) (steps : List Step) (from : Held) (test : Held → Bool)
+    → leads plan steps from test ≡ true → Led plan steps from test
+led plan steps from test holds = go (follow plan.tier plan.columns steps from) refl holds
+  where
+    go : (found : Option Held)
+        → follow plan.tier plan.columns steps from ≡ found
+        → elim found [ none ↦ false | some held ↦ test held ] ≡ true
+        → Led plan steps from test
+    go none _ holds = absurd grind_qf
+    go (some held) is_found holds = record { final = held; is_final = is_found; passes = holds }
+
+record Valid (plan : Plan) : Type 0 where
+  is_low : plan.columns ≤ 9
+  starts_outside : S.are_outside plan.start ≡ true
+  ends_outside : S.are_outside plan.finish ≡ true
+  starts : Led plan plan.start (at_first plan) (is_between plan 0)
+  goes_on : Led plan plan.block (between plan 0) (is_between plan 4)
+  ends : Led plan plan.finish (between plan 0) (have_totals plan 0)
+
+parts : (plan : Plan) → is_valid plan ≡ true → Valid plan
+parts plan valid =
+    let one = both (leb plan.columns 9) _ valid in
+    let two = both (S.are_outside plan.start) _ one.1 in
+    let three = both (S.are_outside plan.finish) _ two.1 in
+    let four = both (leads plan plan.start (at_first plan) (is_between plan 0)) _ three.1 in
+    let five = both (leads plan plan.block (between plan 0) (is_between plan 4)) _ four.1 in
+    record {
+      is_low = grind_qf only (one.0);
+      starts_outside = two.0;
+      ends_outside = three.0;
+      starts = led plan plan.start (at_first plan) (is_between plan 0) four.0;
+      goes_on = led plan plan.block (between plan 0) (is_between plan 4) five.0;
+      ends = led plan plan.finish (between plan 0) (have_totals plan 0) five.1;
+    }
+
+-- An index of `to`, as its column, its half and its lane.
+record Split (tier : Tier) (index : ℕ) : Type 0 where
+  is_half : index % rows tier / lanes tier < vectors tier
+  is_lane : index % rows tier % lanes tier < lanes tier
+  whole : index / rows tier * rows tier + lanes tier * (index % rows tier / lanes tier) + index % rows tier % lanes tier ≡ index
+  row : lanes tier * (index % rows tier / lanes tier) + index % rows tier % lanes tier ≡ index % rows tier
+  flat : index / rows tier * rows tier + (lanes tier * (index % rows tier / lanes tier) + index % rows tier % lanes tier) ≡ index
+
+split : (tier : Tier) (index : ℕ) → Split tier index
+split avx2 index = record { is_half = omega; is_lane = omega; whole = omega; row = omega; flat = omega }
+split avx512 index = record { is_half = omega; is_lane = omega; whole = omega; row = omega; flat = omega }
+
+past_columns : (tier : Tier) (columns index : ℕ) → columns ≤ index / rows tier → columns * rows tier ≤ index
+past_columns avx2 columns index is_past = omega
+past_columns avx512 columns index is_past = omega
+
+flat_place : (tier : Tier) (column half k : ℕ)
+    → column * rows tier + lanes tier * half + k ≡ column * rows tier + (lanes tier * half + k)
+flat_place tier column half k = omega
+
+-- The flags of a comparison.
+abbrev compared : (a b : ℕ) → Flags
+compared a b = record {
+  carry = some (ltb a (b % 2 ^ 64));
+  zero = some (eqb a (b % 2 ^ 64));
+  sign = none;
+  less = some (signed_less size64 a (b % 2 ^ 64));
+}
+
+mod _ (plan : Plan) (to packed input tables : List ℕ) (groups input_row : ℕ) (entry : Entry)
+    (valid : Valid plan)
+    (given : Given plan to packed input tables groups input_row (code plan) entry)
+    (is_groups : groups < 2 ^ 64) where
+  abbrev this : Job
+  this = job (code plan) (call plan to packed input tables groups input_row) none entry
+
+  abbrev on_stack_now : ℕ → ℕ
+  on_stack_now = on_stack plan to packed input tables groups input_row (code plan) entry
+
+  abbrev ReadyAt : (i : ℕ) → Registers → Contents → Type 0
+  ReadyAt = Ready plan to packed input tables groups input_row (code plan) entry
+
+  abbrev HeldAt : (i : ℕ) → Held → Registers → Contents → Type 0
+  HeldAt = AreHeld plan to packed input tables groups input_row
+
+  abbrev Meets : (i : ℕ) → Term → (vector : ℕ) → Type 0
+  Meets = Holds plan.tier to packed input input_row
+
+  -- What the function gives back is as it came.
+  abbrev AreSaved : Registers → Type 0
+  AreSaved s =
+      (s.general rsp ≡ entry.general rsp) × (s.general rbx ≡ entry.general rbx)
+      × (s.general rbp ≡ entry.general rbp) × (s.general r12 ≡ entry.general r12)
+      × (s.general r13 ≡ entry.general r13) × (s.general r14 ≡ entry.general r14)
+      × (s.general r15 ≡ entry.general r15)
+
+  saved_all : (s : Registers) → AreSaved s → saved s ≡ saved (registers_at entry)
+  saved_all s all = λ i. [ all.0 i, all.1 i, all.2 i, all.3 i, all.4 i, all.5 i, all.6 i ]
+
+  still_saved : (after s : Registers) → after.general ≡ s.general → AreSaved s → AreSaved after
+  still_saved after s same all = subst (λ (general : Register → ℕ).
+      (general rsp ≡ entry.general rsp) × (general rbx ≡ entry.general rbx)
+      × (general rbp ≡ entry.general rbp) × (general r12 ≡ entry.general r12)
+      × (general r13 ≡ entry.general r13) × (general r14 ≡ entry.general r14)
+      × (general r15 ≡ entry.general r15)) (sym same) all
+
+  -- ## From one record to the next
+
+  total_there : (i column half blocks : ℕ) (term : Term) (v : ℕ) → is_total column half blocks term ≡ true → Meets i term v
+      → Meets i (S.total column half blocks) v
+  total_there i column half blocks (S.total c h b) v is_it holds =
+      let one = both _ _ is_it in
+      let two = both _ _ one.1 in
+      λ k is_in. holds k is_in ∙ λ t.
+        output plan.tier to packed input input_row i (is_same c column one.0 t) (is_same h half two.0 t) k (is_same b blocks two.1 t)
+  total_there i column half blocks S.nothing v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.table _) v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.raw _) v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.bits _ _) v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.codes _ _) v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.scale _) v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.input _ _) v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.factor _ _ _) v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.pairs _ _ _) v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.sum _ _ _ _) v is_it holds = absurd grind_qf
+  total_there i column half blocks (S.average _ _ _) v is_it holds = absurd grind_qf
+
+  later_total : (i next column half blocks v : ℕ) → 4 * i + blocks ≡ 4 * next + 0
+      → Meets i (S.total column half blocks) v → Meets next (S.total column half 0) v
+  later_total i next column half blocks v same holds = λ k is_in.
+      holds k is_in ∙ ap (sum_after plan.tier packed input input_row column (lanes plan.tier * half + k)
+        (get_or to (column * rows plan.tier + (lanes plan.tier * half + k)) 0)) same
+
+  still_there : (i next blocks : ℕ) (kept : Kept) (term : Term) (v : ℕ) → 4 * i + blocks ≡ 4 * next + 0
+      → S.is_still blocks kept term ≡ true → Meets i term v → Meets next (S.term_of 0 kept) v
+  still_there i next blocks (S.a_total column half) term v same is_it holds =
+      later_total i next column half blocks v same (total_there i column half blocks term v is_it holds)
+  still_there i next blocks (S.a_table n) (S.table found) v same is_it holds =
+      subst (λ n. Meets next (S.table n) v) (is_same found n is_it) holds
+  still_there i next blocks (S.a_table n) S.nothing v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.raw _) v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.bits _ _) v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.codes _ _) v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.scale _) v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.input _ _) v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.factor _ _ _) v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.pairs _ _ _) v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.sum _ _ _ _) v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.average _ _ _) v same is_it holds = absurd grind_qf
+  still_there i next blocks (S.a_table n) (S.total _ _ _) v same is_it holds = absurd grind_qf
+
+  registers_there : (i next blocks : ℕ) → 4 * i + blocks ≡ 4 * next + 0
+      → (all : List (ℕ × Kept)) (held : Held) (s : Registers) (c : Contents)
+      → are_still plan blocks all held ≡ true → HeldAt i held s c
+      → (register : ℕ) → Meets next (known plan 0 all register) (s.vector register)
+  registers_there i next blocks same [] held s c is_so are_held register = tt
+  registers_there i next blocks same (first ∷ rest) held s c is_so are_held register =
+      let two = both _ _ is_so in
+      go (eqb register first.0) refl two.0 (registers_there i next blocks same rest held s c two.1 are_held register)
+    where
+      go : (is_it : Bool) → eqb register first.0 ≡ is_it
+          → S.is_still blocks first.1 (held.registers first.0) ≡ true
+          → Meets next (known plan 0 rest register) (s.vector register)
+          → Meets next (cond is_it (S.term_of 0 first.1) (known plan 0 rest register)) (s.vector register)
+      go true is_it is_still _ =
+          subst (λ r. Meets next (S.term_of 0 first.1) (s.vector r)) (sym (is_same register first.0 is_it))
+            (still_there i next blocks first.1 (held.registers first.0) (s.vector first.0) same is_still (are_held.registers first.0))
+      go false _ _ later = later
+
+  totals_there : (i blocks : ℕ) (held : Held) (s : Registers) (c : Contents)
+      → have_totals plan blocks held ≡ true → HeldAt i held s c
+      → (column half : ℕ) → column < plan.columns → half < vectors plan.tier
+      → Meets i (S.total column half blocks) (cell plan to packed input tables groups input_row c column half)
+  totals_there i blocks held s c is_so are_held column half is_column is_half =
+      total_there i column half blocks (held.cells column half) _
+        (holds_below (vectors plan.tier) (λ half. is_total column half blocks (held.cells column half))
+          (holds_below plan.columns (λ column. all_below (vectors plan.tier) λ half. is_total column half blocks (held.cells column half))
+            is_so column is_column) half is_half)
+        (are_held.cells column half is_column is_half)
+
+  next_held : (i next blocks : ℕ) → 4 * i + blocks ≡ 4 * next + 0
+      → (held : Held) (s : Registers) (c : Contents)
+      → is_between plan blocks held ≡ true → HeldAt i held s c → HeldAt next (between plan 0) s c
+  next_held i next blocks same held s c is_so are_held =
+      let two = both _ _ is_so in
+      record {
+        registers = registers_there i next blocks same plan.registers held s c two.0 are_held;
+        cells = λ column half is_column is_half. go plan.in_memory two.1 column half is_column is_half;
+      }
+    where
+      go : (in_memory : Bool) → cond in_memory (have_totals plan blocks held) true ≡ true
+          → (column half : ℕ) → column < plan.columns → half < vectors plan.tier
+          → Meets next (cond in_memory (S.total column half 0) S.nothing)
+              (cell plan to packed input tables groups input_row c column half)
+      go false _ column half is_column is_half = tt
+      go true totals column half is_column is_half =
+          later_total i next column half blocks _ same (totals_there i blocks held s c totals are_held column half is_column is_half)
+
+  -- ## The loop
+
+  -- After `i` records.
+  record Loop (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : AreSaved s
+    has_left : s.general rax ≡ groups - i
+    is_in : i ≤ groups
+    ready : ReadyAt i s c
+    held : HeldAt i (between plan 0) s c
+
+  to_label : (name : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+      → after_label name (code plan) ≡ rest
+      → Block this rest s c
+      → From this name s c
+  to_label name rest s c is_there met = subst (λ rest. Finishes this rest s c) (sym is_there) (run met)
+
+  -- A test changes only the flags.
+  tested : (i : ℕ) (flags : Flags) (s : Registers) (c : Contents) → Loop i s c → Loop i (set_flags flags s) c
+  tested i flags s c now = record {
+    kept = now.kept;
+    has_left = now.has_left;
+    is_in = now.is_in;
+    ready = record {
+      at_to = now.ready.at_to;
+      at_packed = now.ready.at_packed;
+      at_input = now.ready.at_input;
+      at_tables = now.ready.at_tables;
+      are_rows = record {
+        by_1 = now.ready.are_rows.by_1;
+        by_3 = now.ready.are_rows.by_3;
+        by_5 = now.ready.are_rows.by_5;
+        by_7 = now.ready.are_rows.by_7;
+      };
+      finds_packed = now.ready.finds_packed;
+      finds_input = now.ready.finds_input;
+      finds_tables = now.ready.finds_tables;
+      are_small = now.ready.are_small;
+      leaves = now.ready.leaves;
+    };
+    held = record { registers = now.held.registers; cells = now.held.cells };
+  }
+
+  moves : (tier : Tier) (start at i : ℕ)
+      → at ≡ (start + 4 * (i * record_words tier)) % 2 ^ 64
+      → (at + 4 * record_words tier % 2 ^ 64) % 2 ^ 64 ≡ (start + 4 * ((i + 1) * record_words tier)) % 2 ^ 64
+  moves avx2 start at i is_at = rw is_at omega
+  moves avx512 start at i is_at = rw is_at omega
+
+  -- ## The end
+
+  by_finish : (i : ℕ) (s : Registers) (c : Contents) → Loop i s c → groups - i < 1 → From this finish s c
+  by_finish i s c now is_done =
+      let at_end : i ≡ groups = omega (now.is_in) in
+      let ends = valid.ends in
+      to_label finish _ s c (at_finish plan)
+        (all_steps plan to packed input tables groups input_row (code plan) entry given i plan.finish s c _
+          (between plan 0) ends.final (inr valid.ends_outside) now.ready now.held ends.is_final
+          λ last there same ready are_held.
+            (saved_all last (still_saved last s same now.kept), tt,
+              (λ index is_in.
+                  at_index last there ready are_held at_end index
+                  ∙ sym (get_or-tabulated (length to) (result_at plan.tier plan.columns input_row to packed input groups) index is_in),
+                tt)))
+    where
+      at_index : (last : Registers) (there : Contents) → ReadyAt i last there → HeldAt i valid.ends.final last there → i ≡ groups
+          → (index : ℕ) → there 0 index ≡ result_at plan.tier plan.columns input_row to packed input groups index
+      at_index last there ready are_held at_end index = go (ltb (index / rows plan.tier) plan.columns) refl
+        where
+          it : Split plan.tier index
+          it = split plan.tier index
+          column : ℕ
+          column = index / rows plan.tier
+          half : ℕ
+          half = index % rows plan.tier / lanes plan.tier
+          k : ℕ
+          k = index % rows plan.tier % lanes plan.tier
+          go : (is_there : Bool) → ltb (index / rows plan.tier) plan.columns ≡ is_there
+              → there 0 index
+                ≡ cond is_there
+                    (sum_after plan.tier packed input input_row (index / rows plan.tier) (index % rows plan.tier) (get_or to index 0) (4 * groups))
+                    (get_or to index 0)
+          go true is_there =
+              let total = totals_there i 0 valid.ends.final last there valid.ends.passes are_held column half
+                (is_less _ _ is_there) it.is_half in
+              let last_count : 4 * i + 0 ≡ 4 * groups = omega in
+              ap (there 0) (sym it.whole)
+              ∙ sym (lane-joined size32 k (lanes plan.tier) _ it.is_lane ∙ mod-eq_of_lt (ready.are_small _))
+              ∙ total k it.is_lane
+              ∙ λ t. sum_after plan.tier packed input input_row column (it.row t) (get_or to (it.flat t) 0) (last_count t)
+          go false is_past = ready.leaves index (past_columns plan.tier plan.columns index (grind_qf only is_past))
+
+  turns : (fuel i : ℕ) (s : Registers) (c : Contents) → groups < i + fuel → Loop i s c → From this records s c
+  turns zero i s c is_enough now = absurd (omega (now.is_in))
+  turns (suc fuel) i s c is_enough now =
+      let has_left = now.has_left in
+      let goes_on = valid.goes_on in
+      to_label records _ s c (at_records plan)
+        (λ is_done. by_finish i _ c (tested i _ s c now) (grind_qf only (is_done, has_left)),
+          λ has_more.
+            let enough : 1 ≤ groups - i = grind_qf only (has_more, has_left) in
+            let inside : i < groups = omega in
+            let here = tested i (compared (s.general rax) 1) s c now in
+            all_steps plan to packed input tables groups input_row (code plan) entry given i plan.block _ c _
+              (between plan 0) goes_on.final (inl inside) here.ready here.held goes_on.is_final
+              λ last there same ready are_held.
+                let same_at = λ (r : Register). let at_r : last.general r ≡ s.general r = ap (λ (general : Register → ℕ). general r) same in at_r in
+                let held = next_held i (i + 1) 4 omega goes_on.final last there goes_on.passes are_held in
+                turns fuel (i + 1) _ there omega
+                  (record {
+                    kept = still_saved last s same now.kept;
+                    has_left = omega only (same_at rax, now.has_left, inside, is_groups);
+                    is_in = omega only inside;
+                    ready = record {
+                      at_to = ready.at_to;
+                      at_packed = moves plan.tier (entry.general rdx) (last.general rdx) i ready.at_packed;
+                      at_input = omega only (ready.at_input);
+                      at_tables = ready.at_tables;
+                      are_rows = record {
+                        by_1 = ready.are_rows.by_1;
+                        by_3 = ready.are_rows.by_3;
+                        by_5 = ready.are_rows.by_5;
+                        by_7 = ready.are_rows.by_7;
+                      };
+                      finds_packed = ready.finds_packed;
+                      finds_input = ready.finds_input;
+                      finds_tables = ready.finds_tables;
+                      are_small = ready.are_small;
+                      leaves = ready.leaves;
+                    };
+                    held = record { registers = held.registers; cells = held.cells };
+                  }))
+
+  -- ## The start
+
+  from_start : (s : Registers) (c : Contents)
+      → AreSaved s
+      → (s.general rdi ≡ entry.general rdi) × (s.general rdx ≡ entry.general rdx) × (s.general r8 ≡ entry.general r8)
+      → (entry.general rdx < 2 ^ 64) × (entry.general r8 < 2 ^ 64)
+      → ((j : ℕ) → c 0 j ≡ get_or to j 0) × ((j : ℕ) → c 1 j ≡ get_or packed j 0)
+        × ((j : ℕ) → c 2 j ≡ get_or input j 0) × ((j : ℕ) → c 3 j ≡ get_or tables j 0)
+      → (c 5 0 ≡ on_stack_now 0) × (c 5 2 ≡ groups) × (c 5 3 ≡ input_row)
+      → entry.general rsp + 48 < 2 ^ 64
+      → Block this (code plan) s c
+  from_start s c kept pointers are_low finds finds_stack is_below =
+      let starts = valid.starts in
+      let is_rsp = kept.0 in
+      within 5 3 ((rw is_rsp omega), omega, refl)
+        (within 5 0 ((rw is_rsp omega), omega, refl)
+          (within 5 2 ((rw is_rsp omega), omega, refl)
+            (all_steps plan to packed input tables groups input_row (code plan) entry given 0 plan.start _ c _
+              (at_first plan) starts.final (inr valid.starts_outside)
+              (record {
+                at_to = pointers.0;
+                at_packed = pointers.1 ∙ omega (are_low.0);
+                at_input = pointers.2 ∙ omega (are_low.1);
+                at_tables = finds_stack.0;
+                are_rows = record {
+                  by_1 = ap (λ n. n * 4 % 2 ^ 64) finds_stack.2;
+                  by_3 = ap (λ n. n * 12 % 2 ^ 64) finds_stack.2;
+                  by_5 = ap (λ n. n * 20 % 2 ^ 64) finds_stack.2;
+                  by_7 = ap (λ n. n * 28 % 2 ^ 64) finds_stack.2;
+                };
+                finds_packed = finds.1;
+                finds_input = finds.2;
+                finds_tables = finds.3;
+                are_small = small;
+                leaves = λ j _. finds.0 j;
+              })
+              (record {
+                registers = λ _. tt;
+                cells = λ column half is_column is_half k is_in.
+                  lane-joined size32 k (lanes plan.tier) _ is_in ∙ mod-eq_of_lt (small _)
+                  ∙ finds.0 _ ∙ ap (λ j. get_or to j 0) (flat_place plan.tier column half k);
+              })
+              starts.is_final
+              λ last there same ready are_held.
+                let first = subst (λ rest. Finishes this rest last there) (at_records plan)
+                  (turns (suc groups) 0 last there omega
+                    (record {
+                      kept = (ap (λ (general : Register → ℕ). general rsp) same ∙ kept.0, ap (λ (general : Register → ℕ). general rbx) same ∙ kept.1, ap (λ (general : Register → ℕ). general rbp) same ∙ kept.2, ap (λ (general : Register → ℕ). general r12) same ∙ kept.3, ap (λ (general : Register → ℕ). general r13) same ∙ kept.4, ap (λ (general : Register → ℕ). general r14) same ∙ kept.5, ap (λ (general : Register → ℕ). general r15) same ∙ kept.6);
+                      has_left = ap (λ (general : Register → ℕ). general rax) same ∙ finds_stack.1 ∙ omega;
+                      is_in = omega;
+                      ready = ready;
+                      held = next_held 0 0 0 refl starts.final last there starts.passes are_held;
+                    })) in first)))
+    where
+      small : (j : ℕ) → c 0 j < 2 ^ 32
+      small j = subst (λ n. n < 2 ^ 32) (sym (finds.0 j)) (given.are_words.0 j)
+
+words : (all : List ℕ)
+    → ((j : ℕ) → j < length all → get_or all j 0 < 2 ^ 32)
+    → AreWords all
+words all are_words j =
+    let ways : (j < length all) ⊎ (length all ≤ j) = omega in
+    elim ways [
+      | inl is_in ↦ are_words j is_in
+      | inr is_past ↦ rw (get_or-eq_default all 0 is_past) omega
+    ]
+
+result-lt : (tier : Tier) (columns input_row : ℕ) (to packed input : List ℕ) (groups index : ℕ)
+    → AreWords to
+    → result_at tier columns input_row to packed input groups index < 2 ^ 32
+unfolding fma32
+result-lt tier columns input_row to packed input groups index are_words =
+    go (ltb (index / rows tier) columns) (4 * groups)
+  where
+    after : (blocks : ℕ)
+        → sum_after tier packed input input_row (index / rows tier) (index % rows tier) (get_or to index 0) blocks < 2 ^ 32
+    after zero = are_words index
+    after (suc blocks) = mod-lt _ omega
+    go : (is_it : Bool) (blocks : ℕ)
+        → cond is_it
+            (sum_after tier packed input input_row (index / rows tier) (index % rows tier) (get_or to index 0) blocks)
+            (get_or to index 0)
+          < 2 ^ 32
+    go true blocks = after blocks
+    go false blocks = are_words index
+
+pub implements : (plan : Plan)
+    → is_valid plan ≡ true
+    → (to packed input tables : List ℕ) (groups input_row : ℕ)
+    → AreValid (arguments to packed input tables groups input_row)
+    → Fits plan.tier plan.columns input_row to packed input tables groups
+    → Implements (body plan) (arguments to packed input tables groups input_row) none
+        λ _ left_there. IsProduct plan.tier plan.columns input_row to packed input groups left_there.0
+implements plan is_so to packed input tables groups input_row valid fits =
+    let are_words : AreWords to × AreWords packed × AreWords input × AreWords tables =
+      (words to (valid.0.1), words packed (valid.1.0.1), words input (valid.1.1.0.1), words tables (valid.1.1.1.0.1)) in
+    let sound = parts plan is_so in
+    let result = result_at plan.tier plan.columns input_row to packed input groups in
+    record {
+  result = tt;
+  left = (answer plan to packed input tables groups input_row, tt);
+  is_valid = (tt,
+      ((length-tabulated (length to) result,
+          λ index is_in.
+            rw (get_or-tabulated (length to) result index is_in)
+              (result-lt plan.tier plan.columns input_row to packed input groups index are_words.0)),
+        tt));
+  is_allowed = λ index is_in. get_or-tabulated (length to) result index is_in;
+  is_only = λ other others is_valid is_product.
+      (refl, λ i. (is_tabulated (length to) result others.0 (is_valid.1.0.0) is_product i, tt));
+  computes = begin omega λ entry known.
+      let passes = known.passes in
+      let given : Given plan to packed input tables groups input_row (code plan) entry =
+        record {
+          fits = fits;
+          ends = (omega, omega, omega, omega);
+          are_words = are_words;
+          is_low = sound.is_low;
+        } in
+      from_start plan to packed input tables groups input_row entry sound given valid.1.1.1.1.0
+        (registers_at entry) (found_in entry (call plan to packed input tables groups input_row))
+        (refl, refl, refl, refl, refl, refl, refl) (refl, refl, refl)
+        (known.are_words rdx, known.are_words r8) (λ _. refl, λ _. refl, λ _. refl, λ _. refl)
+        (refl, passes.1.1.1.1.1.1.1.1.0, passes.1.1.1.1.1.1.1.1.1.0) omega;
+}

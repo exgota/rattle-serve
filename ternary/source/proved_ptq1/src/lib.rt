@@ -1,0 +1,900 @@
+//! Products of matrices in PrismML's `PTQ1_0`: weights are -1, 0 and 1, and each 128 of a row have a scale. Inputs are
+//! signed bytes with a scale for each 32. Each `asm fn` names a plan, one theorem covers them all, and the loops around
+//! them are proved too. Floats are their bits, so that a contract also fixes which NaN comes out.
+
+#![targets("x86_64-linux")]
+
+use std::num::{MaybeNan, casts::FloatCast};
+
+ghost { from Rattle.proved_ptq1.specs use AreTables, Fits, IsProduct, Tier, avx2, avx512, block_sum, bytes, code_in, cvt32, factor_at, fma32, input_words, is_nan_f32, moved_half, mul32, of_half, product_at, quad, quiet_bits, record_words, result_at, row_word, rows, scale_word, signed_byte, slot, slot_from, sum_after, sum_of, table_at, table_count, tier_of, word_in };
+ghost { from Rattle.proved_ptq1.specs.Generator use body };
+ghost { from Rattle.proved_ptq1.specs.Plans use by_digits };
+ghost { from Rattle.proved_ptq1.specs.Whole use AreMatrices, AreSums, IsAt, IsBlock, IsPacked, IsPromptBatch, IsPtq1Product, block_at, block_byte, block_scale, byte_sum, digit_of, input_there, trit };
+ghost { from native.List use drop, get_or, length };
+
+// ---- Floats
+
+#[total]
+fn quiet_nan(a: u32) -> u32
+    requires { is_nan_f32 a ≡ true }
+    ensures { result ≡ quiet_bits a }
+{
+    (a / 0x0080_0000) * 0x0080_0000 + 0x0040_0000 + (a % 0x0040_0000)
+}
+
+#[total]
+fn x86_cvt32(a: u32) -> u32
+    ensures { result ≡ cvt32 a }
+{
+    let signed: i32 = if a >= 2147483648 { -((4294967295 - a) as i32) - 1 } else { a as i32 };
+    let f: MaybeNan<f32> = FloatCast::cast(signed);
+    f.to_bits()
+}
+
+#[total]
+fn x86_mul32(a: u32, b: u32) -> u32
+    ensures { result ≡ mul32 a b }
+{
+    let r: MaybeNan<f32> = MaybeNan::<f32>::from(f32::from_bits(a)) * MaybeNan::<f32>::from(f32::from_bits(b));
+    let bits = r.to_bits();
+    if f32::from_bits(bits).is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else { 0xffc0_0000 }
+    } else {
+        bits
+    }
+}
+
+/// `a * b + old`, rounded once. Where IEEE 754 leaves the NaN open, it is the one that x86-64 gives.
+#[total]
+fn x86_fma32(old: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ fma32 old a b }
+{
+    let r = f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(old));
+    if r.is_nan() {
+        if f32::from_bits(a).is_nan() { quiet_nan(a) }
+        else if f32::from_bits(b).is_nan() { quiet_nan(b) }
+        else if f32::from_bits(old).is_nan() { quiet_nan(old) }
+        else { 0xffc0_0000 }
+    } else {
+        r.to_bits()
+    }
+}
+
+// ---- The reference of every kernel
+
+#[total]
+fn signed(byte: u32) -> u32
+    requires { byte < 256 }
+    ensures { result ≡ signed_byte byte }
+{
+    if byte < 128 { byte } else { byte + 0xffff_ff00 }
+}
+
+/// A finite half-precision float as an `f32`.
+#[total]
+fn half_to_f32(half: u32) -> u32
+    requires { half < 65536 }
+    ensures { result ≡ of_half half }
+{
+    x86_mul32(half % 32768 * 8192 + half / 32768 * 0x8000_0000, 0x7780_0000)
+}
+
+/// Where a code is in its row's words of 16 bits, as the numbers of `slot_from`.
+#[total]
+fn slot_at(step: usize, place: usize, is_wide: bool) -> (bool, usize, usize, usize, usize)
+    requires is_step { step < 32 }
+    requires is_place { place < 4 }
+    ensures is_slot { slot_from result.0 result.1 result.2 result.3 result.4 ≡ slot (tier_of is_wide) step place }
+    ensures is_near { (result.1 < scale_word (tier_of is_wide)) × (result.2 < 16) × (result.3 < scale_word (tier_of is_wide)) × (result.4 < 16) }
+{
+    if !is_wide {
+        let word = 2 * (step / 4) + place / 2;
+        let bit = 8 * (place % 2) + 2 * (step % 4);
+        return (false, word, bit, word, bit + 1);
+    }
+    let half = place / 2;
+    let is_first = place % 2 == 0;
+    let outer = 10 * (place % 2);
+    let middle = if is_first { 1 } else { 3 };
+    match step {
+        0 => if is_first { (true, half, 5, 9, 0) } else { (false, half, 15, 2 + half, 15) },
+        1 => (true, half, outer, 1, 0),
+        2 => (true, half, outer, 3, 0),
+        3 => (true, half, outer, 9, 0),
+        4 => (true, 2 + half, outer, 1, 0),
+        5 => (true, 2 + half, outer, 3, 0),
+        6 => (true, 2 + half, outer, 9, 0),
+        7 => (true, half, 5, middle, 0),
+        8 => if is_first { (true, 2 + half, 5, 9, 0) } else { (false, 4 + half, 15, 6 + half, 15) },
+        9 => (true, 4 + half, outer, 1, 0),
+        10 => (true, 4 + half, outer, 3, 0),
+        11 => (true, 4 + half, outer, 9, 0),
+        12 => (true, 6 + half, outer, 1, 0),
+        13 => (true, 6 + half, outer, 3, 0),
+        14 => (true, 6 + half, outer, 9, 0),
+        15 => (true, 2 + half, 5, middle, 0),
+        16 => (true, 8 + half, outer, 1, 0),
+        17 => (true, 8 + half, outer, 3, 0),
+        18 => (true, 8 + half, outer, 9, 0),
+        19 => (true, 10 + half, outer, 1, 0),
+        20 => (true, 10 + half, outer, 3, 0),
+        21 => (true, 10 + half, outer, 9, 0),
+        22 => (true, 4 + half, 5, middle, 0),
+        23 => if is_first { (true, 4 + half, 5, 9, 0) } else { (false, 12 + half, 5, 12 + half, 6) },
+        24 => (true, 12 + half, outer, 1, 0),
+        25 => (true, 12 + half, outer, 3, 0),
+        26 => (true, 12 + half, outer, 9, 0),
+        27 => (true, 6 + half, 5, middle, 0),
+        28 => (true, 8 + half, 5, middle, 0),
+        29 => if is_first { (true, 6 + half, 5, 9, 0) } else { (true, 8 + half, 5, 9, 0) },
+        30 => (true, 10 + half, 5, middle, 0),
+        _ => if is_first { (true, 10 + half, 5, 9, 0) } else { (false, 12 + half, 7, 12 + half, 8) },
+    }
+}
+
+/// A row's 16-bit word `j` in the record that starts at `start`.
+#[total]
+fn half_at(packed: &[u32], start: usize, row: usize, j: usize, is_wide: bool) -> u32
+    requires is_row { row < rows (tier_of is_wide) }
+    requires is_word { j ≤ scale_word (tier_of is_wide) }
+    requires is_in { start + record_words (tier_of is_wide) ≤ length packed.now }
+    ensures is_half { result ≡ row_word (tier_of is_wide) packed.now start row j }
+    ensures is_small { result < 65536 }
+{
+    let place = if is_wide {
+        32 * j + (8 * (row % 16 / 4) + 4 * (row / 16) + row % 4)
+    } else if j < 16 {
+        16 * (j / 2) + 2 * row + j % 2
+    } else {
+        128 + row
+    };
+    let word = packed[start + place / 2];
+    if place % 2 == 0 { word % 65536 } else { word / 65536 }
+}
+
+#[total]
+fn code_at(packed: &[u32], start: usize, row: usize, step: usize, place: usize, is_wide: bool) -> u32
+    requires is_step { step < 32 }
+    requires is_place { place < 4 }
+    requires is_row { row < rows (tier_of is_wide) }
+    requires is_in { start + record_words (tier_of is_wide) ≤ length packed.now }
+    ensures { result ≡ code_in (row_word (tier_of is_wide) packed.now start row) (slot (tier_of is_wide) step place) }
+{
+    let (is_third, a, b, c, d) = slot_at(step, place, is_wide);
+    let first = half_at(packed, start, row, a, is_wide);
+    if is_third {
+        (first >> b) % 32 / (if c == 1 { 1 } else if c == 3 { 3 } else { 9 }) % 3
+    } else {
+        (first >> b) % 2 + 2 * ((half_at(packed, start, row, c, is_wide) >> d) % 2)
+    }
+}
+
+/// Four codes times four signed bytes.
+#[total]
+fn four_products(packed: &[u32], start: usize, row: usize, step: usize, input: u32, is_wide: bool) -> u32
+    requires is_step { step < 32 }
+    requires is_row { row < rows (tier_of is_wide) }
+    requires is_in { start + record_words (tier_of is_wide) ≤ length packed.now }
+    ensures { result ≡ quad (λ place. code_in (row_word (tier_of is_wide) packed.now start row) (slot (tier_of is_wide) step place)) input % 2 ^ 32 }
+{
+    let first = code_at(packed, start, row, step, 0, is_wide).wrapping_mul(signed(input % 256));
+    let second = code_at(packed, start, row, step, 1, is_wide).wrapping_mul(signed(input / 256 % 256));
+    let third = code_at(packed, start, row, step, 2, is_wide).wrapping_mul(signed(input / 65536 % 256));
+    let fourth = code_at(packed, start, row, step, 3, is_wide).wrapping_mul(signed(input / 16777216 % 256));
+    first.wrapping_add(second).wrapping_add(third).wrapping_add(fourth)
+}
+
+/// The whole sum of a block of 32 products. `from` is where the input's words for this record start.
+#[total]
+fn sum_of_block(packed: &[u32], input: &[u32], input_row: usize, column: usize, row: usize, group: usize, block: usize, is_wide: bool) -> u32
+    requires is_block { block < 4 }
+    requires is_row { row < rows (tier_of is_wide) }
+    requires fits_packed { group * record_words (tier_of is_wide) + record_words (tier_of is_wide) ≤ length packed.now }
+    requires fits_input { column * input_row + (group * input_words + input_words) ≤ length input.now }
+    ensures { result ≡ block_sum (tier_of is_wide) packed.now input.now input_row column row group block }
+{
+    let start = group * (if is_wide { 240 } else { 68 });
+    let from = column * input_row + group * 40;
+    let mut sum = input[from + (32 + block)];
+    let mut step = 0;
+    while step < 8 {
+        let word = 8 * block + step;
+        sum = sum.wrapping_add(four_products(packed, start, row, word, input[from + word], is_wide));
+        step += 1;
+    }
+    sum
+}
+
+/// One output: one rounding for each block, from the first on.
+#[total]
+fn sum_of_row(first: u32, packed: &[u32], input: &[u32], groups: usize, input_row: usize, column: usize, row: usize, is_wide: bool) -> u32
+    requires is_row { row < rows (tier_of is_wide) }
+    requires fits_packed { groups * record_words (tier_of is_wide) ≤ length packed.now }
+    requires fits_input { column * input_row + groups * input_words ≤ length input.now }
+    ensures { result ≡ sum_after (tier_of is_wide) packed.now input.now input_row column row first (4 * groups) }
+{
+    let words = if is_wide { 240 } else { 68 };
+    let mut sum = first;
+    let mut index = 0;
+    while index / 4 < groups {
+        let group = index / 4;
+        let block = index % 4;
+        let scale = half_to_f32(half_at(packed, group * words, row, if is_wide { 14 } else { 16 }, is_wide));
+        let factor = x86_mul32(scale, input[column * input_row + (group * 40 + (36 + block))]);
+        let whole = x86_cvt32(sum_of_block(packed, input, input_row, column, row, group, block, is_wide));
+        sum = x86_fma32(sum, whole, factor);
+        index += 1;
+    }
+    sum
+}
+
+#[total]
+#[inline(never)]
+fn multiply(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize, columns: usize, is_wide: bool)
+    requires fits { Fits (tier_of is_wide) columns input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct (tier_of is_wide) columns input_row to.old packed.now input.now groups to.new }
+{
+    let height: usize = if is_wide { 32 } else { 8 };
+    let mut index = 0;
+    while index < to.len() {
+        if index / height < columns {
+            to[index] = sum_of_row(to[index], packed, input, groups, input_row, index / height, index % height, is_wide);
+        }
+        index += 1;
+    }
+}
+
+// ---- Written by schedules.py
+
+#[total]
+asm fn avx512_c1_s1(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 1 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 1 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 1 1 false 0) }
+{ multiply(to, packed, input, tables, groups, input_row, 1, true) }
+
+#[total]
+asm fn avx512_c1_s1_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 1 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 1 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 1 1 false 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 1, true) }
+
+#[total]
+asm fn avx512_c1_s1_f3840(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 1 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 1 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 1 1 false 3840) }
+{ multiply(to, packed, input, tables, groups, input_row, 1, true) }
+
+#[total]
+asm fn avx512_c1_s2_f960(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 1 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 1 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 1 2 false 960) }
+{ multiply(to, packed, input, tables, groups, input_row, 1, true) }
+
+#[total]
+asm fn avx512_c1_s2_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 1 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 1 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 1 2 false 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 1, true) }
+
+#[total]
+asm fn avx512_c1_s2_f3840(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 1 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 1 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 1 2 false 3840) }
+{ multiply(to, packed, input, tables, groups, input_row, 1, true) }
+
+#[total]
+asm fn avx512_c2_s1_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 2 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 2 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 2 1 false 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 2, true) }
+
+#[total]
+asm fn avx512_c2_s2_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 2 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 2 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 2 2 false 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 2, true) }
+
+#[total]
+asm fn avx512_c3_s1_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 3 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 3 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 3 1 false 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 3, true) }
+
+#[total]
+asm fn avx512_c4_s1_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 4 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 4 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 4 1 false 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 4, true) }
+
+#[total]
+asm fn avx512_c4_s1_f3840(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 4 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 4 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 4 1 false 3840) }
+{ multiply(to, packed, input, tables, groups, input_row, 4, true) }
+
+#[total]
+asm fn avx512_c4_s1_m_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 4 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 4 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 4 1 true 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 4, true) }
+
+#[total]
+asm fn avx512_c4_s2_m_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 4 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 4 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 4 2 true 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 4, true) }
+
+#[total]
+asm fn avx512_c5_s1_m_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 5 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 5 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 5 1 true 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 5, true) }
+
+#[total]
+asm fn avx512_c6_s1_m_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 6 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 6 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 6 1 true 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 6, true) }
+
+#[total]
+asm fn avx512_c7_s1_m_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 7 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 7 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 7 1 true 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 7, true) }
+
+#[total]
+asm fn avx512_c8_s1_m_f1920(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 8 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 8 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 8 1 true 1920) }
+{ multiply(to, packed, input, tables, groups, input_row, 8, true) }
+
+#[total]
+asm fn avx512_c8_s1_m_f3840(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize)
+    requires { Fits avx512 8 input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct avx512 8 input_row to.old packed.now input.now groups to.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { body (by_digits 8 1 true 3840) }
+{ multiply(to, packed, input, tables, groups, input_row, 8, true) }
+
+/// How many kernels there are. Any other number means the scalar reference.
+pub const KINDS: usize = 18;
+
+/// How many inputs a kernel takes at once.
+#[total]
+pub fn kernel_columns(kind: usize) -> usize {
+    match kind {
+        0 => 1,
+        1 => 1,
+        2 => 1,
+        3 => 1,
+        4 => 1,
+        5 => 1,
+        6 => 2,
+        7 => 2,
+        8 => 3,
+        9 => 4,
+        10 => 4,
+        11 => 4,
+        12 => 4,
+        13 => 5,
+        14 => 6,
+        15 => 7,
+        16 => 8,
+        17 => 8,
+        _ => 0,
+    }
+}
+
+pub fn kernel_name(kind: usize) -> &'static str {
+    match kind {
+        0 => "avx512_c1_s1",
+        1 => "avx512_c1_s1_f1920",
+        2 => "avx512_c1_s1_f3840",
+        3 => "avx512_c1_s2_f960",
+        4 => "avx512_c1_s2_f1920",
+        5 => "avx512_c1_s2_f3840",
+        6 => "avx512_c2_s1_f1920",
+        7 => "avx512_c2_s2_f1920",
+        8 => "avx512_c3_s1_f1920",
+        9 => "avx512_c4_s1_f1920",
+        10 => "avx512_c4_s1_f3840",
+        11 => "avx512_c4_s1_m_f1920",
+        12 => "avx512_c4_s2_m_f1920",
+        13 => "avx512_c5_s1_m_f1920",
+        14 => "avx512_c6_s1_m_f1920",
+        15 => "avx512_c7_s1_m_f1920",
+        16 => "avx512_c8_s1_m_f1920",
+        17 => "avx512_c8_s1_m_f3840",
+        _ => "scalar",
+    }
+}
+
+/// Runs kernel `kind` if it takes this many inputs, and the reference if not.
+#[total]
+fn run_kernel(kind: usize, to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], groups: usize, input_row: usize, columns: usize, is_wide: bool)
+    requires { Fits (tier_of is_wide) columns input_row to.old packed.now input.now tables.now groups }
+    ensures { IsProduct (tier_of is_wide) columns input_row to.old packed.now input.now groups to.new }
+{
+    match kind {
+        0 if columns == 1 && is_wide => avx512_c1_s1(to, packed, input, tables, groups, input_row),
+        1 if columns == 1 && is_wide => avx512_c1_s1_f1920(to, packed, input, tables, groups, input_row),
+        2 if columns == 1 && is_wide => avx512_c1_s1_f3840(to, packed, input, tables, groups, input_row),
+        3 if columns == 1 && is_wide => avx512_c1_s2_f960(to, packed, input, tables, groups, input_row),
+        4 if columns == 1 && is_wide => avx512_c1_s2_f1920(to, packed, input, tables, groups, input_row),
+        5 if columns == 1 && is_wide => avx512_c1_s2_f3840(to, packed, input, tables, groups, input_row),
+        6 if columns == 2 && is_wide => avx512_c2_s1_f1920(to, packed, input, tables, groups, input_row),
+        7 if columns == 2 && is_wide => avx512_c2_s2_f1920(to, packed, input, tables, groups, input_row),
+        8 if columns == 3 && is_wide => avx512_c3_s1_f1920(to, packed, input, tables, groups, input_row),
+        9 if columns == 4 && is_wide => avx512_c4_s1_f1920(to, packed, input, tables, groups, input_row),
+        10 if columns == 4 && is_wide => avx512_c4_s1_f3840(to, packed, input, tables, groups, input_row),
+        11 if columns == 4 && is_wide => avx512_c4_s1_m_f1920(to, packed, input, tables, groups, input_row),
+        12 if columns == 4 && is_wide => avx512_c4_s2_m_f1920(to, packed, input, tables, groups, input_row),
+        13 if columns == 5 && is_wide => avx512_c5_s1_m_f1920(to, packed, input, tables, groups, input_row),
+        14 if columns == 6 && is_wide => avx512_c6_s1_m_f1920(to, packed, input, tables, groups, input_row),
+        15 if columns == 7 && is_wide => avx512_c7_s1_m_f1920(to, packed, input, tables, groups, input_row),
+        16 if columns == 8 && is_wide => avx512_c8_s1_m_f1920(to, packed, input, tables, groups, input_row),
+        17 if columns == 8 && is_wide => avx512_c8_s1_m_f3840(to, packed, input, tables, groups, input_row),
+        _ => multiply(to, packed, input, tables, groups, input_row, columns, is_wide),
+    }
+}
+
+// ---- End
+
+// ---- Tables
+
+#[total]
+fn table_word(table: usize, k: usize) -> u32
+    requires is_table { table < table_count }
+    requires is_word { k < 16 }
+    ensures { result ≡ word_in (table_at table) k }
+{
+    let n = k as u32;
+    match table {
+        0 => 0x00ff_00ff,
+        1 => 0x0100_0100,
+        2 => 0x0300_0300,
+        3 => 0x8fff_e000,
+        4 => 0x7780_0000,
+        5 => 0,
+        6 => 0x0001_0001,
+        7 => 0x0303_0303,
+        8 => bytes_of(n, 1),
+        9 => bytes_of(n, 3),
+        10 => bytes_of(n, 9),
+        11 => 2 * n % 3 + 256 * (2 * n / 3 % 3) + 65536 * ((2 * n + 1) % 3 + 256 * ((2 * n + 1) / 3 % 3)),
+        12 => 2 * n / 9 % 3 + 65536 * ((2 * n + 1) / 9 % 3),
+        _ => 256 * (2 * n / 9 % 3) + 65536 * (256 * ((2 * n + 1) / 9 % 3)),
+    }
+}
+
+/// Four digits in base 3, of the numbers 4 * k to 4 * k + 3 modulo 32.
+#[total]
+fn bytes_of(k: u32, divisor: u32) -> u32
+    requires is_word { k < 16 }
+    requires is_divisor { 0 < divisor }
+    ensures { result ≡ word_in (bytes divisor) k }
+{
+    let first = 4 * k % 32;
+    first / divisor % 3 + 256 * ((first + 1) / divisor % 3) + 65536 * ((first + 2) / divisor % 3) + 16777216 * ((first + 3) / divisor % 3)
+}
+
+/// The constants of every kernel, for the first 224 words of `to`.
+#[total]
+fn fill_tables(to: &mut [u32])
+    requires { length to.old ≡ 224 }
+    ensures { AreTables to.new }
+{
+    let mut index = 0;
+    while index < 224 {
+        to[index] = table_word(index / 16, index % 16);
+        index += 1;
+    }
+}
+
+// ---- PTQ1_0
+
+#[total]
+fn block_byte_at(blocks: &[u32], start: usize, i: usize) -> u32
+    requires is_in { start + i / 4 < length blocks.now }
+    ensures is_byte { result ≡ block_byte blocks.now start i }
+    ensures is_small { result < 256 }
+{
+    let word = blocks[start + i / 4];
+    match i % 4 {
+        0 => word % 256,
+        1 => word / 256 % 256,
+        2 => word / 65536 % 256,
+        _ => word / 16777216,
+    }
+}
+
+/// The digit of weight `i` of a block: 0, 1 or 2 for -1, 0 or 1.
+#[total]
+fn digit_at(blocks: &[u32], start: usize, i: usize) -> u32
+    requires is_weight { i < 128 }
+    requires is_in { start + 7 ≤ length blocks.now }
+    ensures { result ≡ digit_of blocks.now start i }
+{
+    let (place, turn) = if i < 80 { (i % 16, i / 16) } else if i < 120 { (16 + i % 8, i / 8 - 10) } else { (24 + i % 2, i / 2 - 60) };
+    let byte = block_byte_at(blocks, start, place);
+    let power = match turn {
+        0 => 1,
+        1 => 3,
+        2 => 9,
+        3 => 27,
+        _ => 81,
+    };
+    byte * power % 256 * 3 / 256
+}
+
+/// Whether a row's packed record has the weights and the scale of a PTQ1_0 block, and the scale is finite.
+#[total]
+fn is_block(blocks: &[u32], from: usize, packed: &[u32], start: usize, row: usize, is_wide: bool) -> bool
+    requires is_row { row < rows (tier_of is_wide) }
+    requires is_in { start + record_words (tier_of is_wide) ≤ length packed.now }
+    requires is_from { from + 7 ≤ length blocks.now }
+    ensures { result ≡ true → IsBlock (tier_of is_wide) blocks.now from packed.now start row }
+{
+    if half_at(packed, start, row, if is_wide { 14 } else { 16 }, is_wide) != blocks[from + 6] / 65536 {
+        return false;
+    }
+    // Infinite, or no number
+    if blocks[from + 6] / 65536 % 32768 >= 0x7c00 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 128 {
+        if code_at(packed, start, row, i / 4, i % 4, is_wide) != digit_at(blocks, from, i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The sum of a block's 32 inputs.
+#[total]
+fn sum_of_input(input: &[u32], from: usize) -> u32
+    requires { from + 8 ≤ length input.now }
+    ensures { result ≡ (sum_of 8 λ step. byte_sum (get_or input.now (from + step) 0)) % 2 ^ 32 }
+{
+    let mut sum: u32 = 0;
+    let mut step = 0;
+    while step < 8 {
+        let word = input[from + step];
+        let first = signed(word % 256).wrapping_add(signed(word / 256 % 256));
+        let second = signed(word / 65536 % 256).wrapping_add(signed(word / 16777216));
+        sum = sum.wrapping_add(first.wrapping_add(second));
+        step += 1;
+    }
+    sum
+}
+
+/// Whether a column's blocks start from their inputs' sums, negated.
+#[total]
+fn are_sums(input: &[u32], input_row: usize, column: usize, groups: usize) -> bool
+    requires { column * input_row + groups * input_words ≤ length input.now }
+    ensures { result ≡ true → AreSums input.now input_row column groups }
+{
+    let mut index = 0;
+    while index / 4 < groups {
+        let from = column * input_row + index / 4 * 40;
+        if input[from + (32 + index % 4)].wrapping_add(sum_of_input(input, from + 8 * (index % 4))) != 0 {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// How to go through a matrix. The product is the same for all choices.
+#[derive(Clone, Copy)]
+pub struct Choice {
+    /// The kernel for most columns, and the one for those that it leaves.
+    pub main: usize,
+    pub narrow: usize,
+    /// How many records a panel gets before the next one's turn, and how many panels take turns.
+    pub run: usize,
+    pub together: usize,
+}
+
+// ---- Whole matrices, written by schedules.py
+
+/// Whether the packed matrix has the weights and the scales of the PTQ1_0 blocks, for every row.
+#[total]
+fn are_packed_avx512(blocks: &[u32], packed: &[u32], panels: usize, groups: usize) -> bool
+    requires is_packed { length packed.now ≡ panels * (groups * 240) }
+    requires is_blocks { length blocks.now ≡ panels * (32 * (groups * 7)) }
+    ensures { result ≡ true → IsPacked avx512 panels groups blocks.now packed.now }
+{
+    let mut panel = 0;
+    while panel < panels {
+        let mut row = 0;
+        while row < 32 {
+            let mut group = 0;
+            while group < groups {
+                if !is_block(blocks, ((panel * 32 + row) * groups + group) * 7, packed, panel * (groups * 240) + group * 240, row, true) {
+                    return false;
+                }
+                group += 1;
+            }
+            row += 1;
+        }
+        panel += 1;
+    }
+    true
+}
+
+/// Adds the products of all panels and columns to `to`, by a kernel for most columns and one for those that it leaves.
+/// `together` panels take turns, each with `run` records at a time.
+#[total]
+fn add_panels_avx512(to: &mut [u32], packed: &[u32], input: &[u32], tables: &[u32], panels: usize, columns: usize, groups: usize, input_row: usize, choice: Choice)
+    requires are_matrices { AreMatrices avx512 panels columns groups input_row to.old packed.now input.now tables.now }
+    ensures { IsAt avx512 panels columns groups input_row packed.now input.now to.old to.new (λ _ _. groups) }
+{
+    let main = kernel_columns(choice.main);
+    let narrow = kernel_columns(choice.narrow);
+    let mut first = 0;
+    while first < panels {
+        let last = if choice.together > 0 && choice.together < panels - first { first + choice.together } else { panels };
+        let mut group = 0;
+        while group < groups {
+            let count = if choice.run > 0 && choice.run < groups - group { choice.run } else { groups - group };
+            let mut panel = first;
+            while panel < last {
+                let (_, weights) = packed.split_at(panel * (groups * 240) + group * 240);
+                let mut column = 0;
+                while column < columns {
+                    let rest = columns - column;
+                    let (kind, wanted) = if main <= rest { (choice.main, main) } else { (choice.narrow, narrow) };
+                    let width = if wanted == 0 || wanted > rest { 1 } else { wanted };
+                    let (_, target) = to.split_at_mut(panel * (columns * 32) + column * 32);
+                    let (_, source) = input.split_at(column * input_row + group * 40);
+                    run_kernel(kind, target, weights, source, tables, count, input_row, width, true);
+                    column += width;
+                }
+                panel += 1;
+            }
+            group += count;
+        }
+        first = last;
+    }
+}
+
+/// Adds the product of PTQ1_0 weights to `to`, or returns false if a block of the inputs doesn't start from its negated
+/// sum. The packed matrix stands for `blocks`, which nothing reads.
+#[total]
+fn multiply_ptq1_avx512(to: &mut [u32], blocks: &[u32], packed: &[u32], input: &[u32], tables: &[u32], panels: usize, columns: usize, groups: usize, input_row: usize, choice: Choice) -> bool
+    requires are_matrices { AreMatrices avx512 panels columns groups input_row to.old packed.now input.now tables.now }
+    requires are_packed { IsPacked avx512 panels groups blocks.now packed.now }
+    ensures { result ≡ true → IsPtq1Product avx512 panels columns groups input_row blocks.now input.now to.old to.new }
+{
+    let mut column = 0;
+    while column < columns {
+        if !are_sums(input, input_row, column, groups) {
+            return false;
+        }
+        column += 1;
+    }
+    add_panels_avx512(to, packed, input, tables, panels, columns, groups, input_row, choice);
+    true
+}
+
+// ---- End of whole matrices
+
+// ---- What other crates use. Their code isn't proved, so these check every length when they run.
+
+/// The rows of a panel, the weights of a record's row, and the words of a record, of a row's PTQ1_0 block and of an input
+/// for 128 weights.
+pub const PANEL_ROWS: usize = 32;
+pub const BLOCK_WEIGHTS: usize = 128;
+pub const RECORD_WORDS: usize = 240;
+pub const BLOCK_WORDS: usize = 7;
+pub const INPUT_WORDS: usize = 40;
+
+/// The constants that every kernel reads.
+#[derive(Drop)]
+pub struct Tables {
+    words: Vec<u32>,
+    ghost are_tables: { AreTables words },
+}
+
+impl Tables {
+    #[partial]
+    pub fn new() -> Tables {
+        let mut words = vec![0u32; 224];
+        fill_tables(&mut words);
+        Tables { words }
+    }
+}
+
+/// Whether the lengths are those of `panels` panels, `columns` inputs and `groups` records for each panel.
+#[total]
+fn are_lengths(to: usize, packed: usize, input: usize, panels: usize, columns: usize, groups: usize) -> bool
+    ensures { result ≡ true → (to ≡ panels * (columns * 32)) × (packed ≡ panels * (groups * 240)) × (input ≡ columns * (groups * 40)) × (groups * 40 < 2 ^ 64) }
+{
+    let (Some(of_panel), Some(of_weights), Some(input_row)) = (columns.checked_mul(32), groups.checked_mul(240), groups.checked_mul(40)) else { return false };
+    panels.checked_mul(of_panel) == Some(to) && panels.checked_mul(of_weights) == Some(packed) && columns.checked_mul(input_row) == Some(input)
+}
+
+/// Adds the products of packed weights and inputs to `to`, or returns false if a length is wrong. What each output is
+/// depends on its row and its input only, by `IsAt`. `are_packed` says what the weights are, and `are_right_sums` that the
+/// inputs start from their sums.
+#[total]
+pub fn add_product(to: &mut [u32], packed: &[u32], input: &[u32], tables: &Tables, panels: usize, columns: usize, groups: usize, choice: Choice) -> bool
+    ensures { result ≡ true → IsAt avx512 panels columns groups (groups * 40) packed.now input.now to.old to.new (λ _ _. groups) }
+{
+    if !are_lengths(to.len(), packed.len(), input.len(), panels, columns, groups) {
+        return false;
+    }
+    add_panels_avx512(to, packed, input, &tables.words, panels, columns, groups, groups * 40, choice);
+    true
+}
+
+/// The kernels that take 6 and 8 inputs at once from memory, by number.
+const OF_SIX: usize = 14;
+const OF_EIGHT: usize = 16;
+
+/// The same for a batch that reads a prompt: 24 inputs by four runs of the kernel for 6, or 16 by two of the one for 8. Four
+/// records of a panel at a time go to all inputs, so that they stay in the first cache. Any other number is refused.
+#[total]
+pub fn add_prompt_product(to: &mut [u32], packed: &[u32], input: &[u32], tables: &Tables, panels: usize, columns: usize, groups: usize) -> bool
+    ensures { result ≡ true → IsPromptBatch columns × IsAt avx512 panels columns groups (groups * 40) packed.now input.now to.old to.new (λ _ _. groups) }
+{
+    if columns != 16 && columns != 24 {
+        return false;
+    }
+    let kernel = if columns == 24 { OF_SIX } else { OF_EIGHT };
+    if !are_lengths(to.len(), packed.len(), input.len(), panels, columns, groups) {
+        return false;
+    }
+    add_panels_avx512(to, packed, input, &tables.words, panels, columns, groups, groups * 40, Choice { main: kernel, narrow: kernel, run: 4, together: 1 });
+    true
+}
+
+/// Whether packed weights are those of PTQ1_0 blocks, for every row.
+#[total]
+pub fn are_packed(blocks: &[u32], packed: &[u32], panels: usize, groups: usize) -> bool
+    ensures { result ≡ true → IsPacked avx512 panels groups blocks.now packed.now }
+{
+    let (Some(of_weights), Some(of_row)) = (groups.checked_mul(240), groups.checked_mul(7)) else { return false };
+    let Some(of_blocks) = of_row.checked_mul(32) else { return false };
+    if panels.checked_mul(of_weights) != Some(packed.len()) || panels.checked_mul(of_blocks) != Some(blocks.len()) {
+        return false;
+    }
+    are_packed_avx512(blocks, packed, panels, groups)
+}
+
+/// Whether every block of `columns` inputs starts from its inputs' sum, negated.
+#[total]
+pub fn are_right_sums(input: &[u32], columns: usize, groups: usize) -> bool
+    ensures { result ≡ true → (column : ℕ) → column < columns → AreSums input.now (groups * 40) column groups }
+{
+    let Some(input_row) = groups.checked_mul(40) else { return false };
+    if columns.checked_mul(input_row) != Some(input.len()) {
+        return false;
+    }
+    let mut column = 0;
+    while column < columns {
+        if !are_sums(input, input_row, column, groups) {
+            return false;
+        }
+        column += 1;
+    }
+    true
+}
+
+/// The product of PTQ1_0 weights and inputs with everything checked: the packed weights are those of the blocks, and the
+/// inputs start from their sums. Its contract is the format's definition.
+#[total]
+pub fn multiply_checked(to: &mut [u32], blocks: &[u32], packed: &[u32], input: &[u32], tables: &Tables, panels: usize, columns: usize, groups: usize, choice: Choice) -> bool
+    ensures { result ≡ true → IsPtq1Product avx512 panels columns groups (groups * 40) blocks.now input.now to.old to.new }
+{
+    if !are_lengths(to.len(), packed.len(), input.len(), panels, columns, groups) || !are_packed(blocks, packed, panels, groups) {
+        return false;
+    }
+    multiply_ptq1_avx512(to, blocks, packed, input, &tables.words, panels, columns, groups, groups * 40, choice)
+}
+
+/// The kernel of this name, or the scalar reference.
+pub fn kernel_named(name: &str) -> usize {
+    let mut kind = 0;
+    while kind < KINDS {
+        if kernel_name(kind) == name {
+            return kind;
+        }
+        kind = kind.saturating_add(1);
+    }
+    KINDS
+}
+
+/// Writes the weights 0, 1 and 2 of a packed row, for -1, 0 and 1, and returns whether the lengths are right.
+pub fn read_digits(packed: &[u32], groups: usize, row: usize, to: &mut [u32]) -> bool {
+    let (Some(length), Some(weights)) = (groups.checked_mul(240), groups.checked_mul(128)) else { return false };
+    if packed.len() != length || to.len() != weights || row >= 32 {
+        return false;
+    }
+    for (record, digits) in packed.chunks_exact(240).zip(to.chunks_exact_mut(128)) {
+        for (index, digit) in digits.iter_mut().enumerate() {
+            if record.len() == 240 && index < 128 {
+                *digit = code_at(record, 0, row, index / 4, index % 4, true);
+            }
+        }
+    }
+    true
+}
+
+/// The bits of the scale of each 128 weights of a packed row, as an `f32`.
+pub fn read_scales(packed: &[u32], groups: usize, row: usize, to: &mut [u32]) -> bool {
+    if groups.checked_mul(240) != Some(packed.len()) || to.len() != groups || row >= 32 {
+        return false;
+    }
+    for (record, scale) in packed.chunks_exact(240).zip(to.iter_mut()) {
+        if record.len() == 240 {
+            *scale = half_to_f32(half_at(record, 0, row, 14, true));
+        }
+    }
+    true
+}
+
+/// Packs `panels` of 32 rows of PTQ1_0 blocks for the kernels, into words that are zero. No theorem rests on it, since
+/// `are_packed` looks at what it makes.
+pub fn pack(blocks: &[u32], to: &mut [u32], groups: usize) {
+    let stride = groups.saturating_mul(7);
+    for (index, record) in to.chunks_exact_mut(240).enumerate() {
+        let panel = index / groups.max(1);
+        let group = index % groups.max(1);
+        for row in 0..32usize {
+            let from = panel.saturating_mul(32).saturating_add(row).saturating_mul(stride).saturating_add(group.saturating_mul(7));
+            let Some(block) = blocks.get(from..from.saturating_add(7)) else { continue };
+            let mut halves = [0u32; 17];
+            for step in 0..32usize {
+                for place in 0..4usize {
+                    let digit = digit_at(block_of(block), 0, 4 * step + place);
+                    let (is_third, a, b, c, d) = slot_at(step, place, true);
+                    if is_third {
+                        halves[a] = halves[a].wrapping_add(digit.wrapping_mul(c as u32) << b);
+                    } else {
+                        halves[a] |= (digit & 1) << b;
+                        halves[c] |= (digit >> 1) << d;
+                    }
+                }
+            }
+            halves[14] = block.get(6).copied().unwrap_or(0) >> 16;
+            for (j, half) in halves.iter().enumerate() {
+                if j <= 14 {
+                    let place = 32 * j + (8 * (row % 16 / 4) + 4 * (row / 16) + row % 4);
+                    if let Some(word) = record.get_mut(place / 2) {
+                        *word |= half << (place % 2 * 16);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Itself if it has a block's length, so that this is known, and an empty block if not.
+#[total]
+fn block_of(block: &[u32]) -> &[u32]
+    ensures { 7 ≤ length result.now }
+{
+    if block.len() >= 7 { block } else { &[0, 0, 0, 0, 0, 0, 0] }
+}

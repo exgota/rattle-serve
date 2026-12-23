@@ -1,0 +1,140 @@
+-- The contract of whole matrices, and of PrismML's PTQ1_0 format.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.proved_ptq1.specs use
+    AreTables, Tier, byte_of, code_in, cvt32, fma32, half_of, input_words, mul32, of_half, record_words, row_word, rows,
+    scale_word, signed_byte, slot, sum_after, sum_of
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## Packed matrices: panels of 8 or 32 rows, one after the other, with a record for each 128 weights of a row
+--     packed [panel * (groups * record_words) + group * record_words + place]
+--     input  [column * input_row + group * 40 + word]
+--     to     [panel * (columns * rows) + column * rows + row]
+
+abbrev pub place : Tier → (columns panel column row : ℕ) → ℕ
+place tier columns panel column row = panel * (columns * rows tier) + (column * rows tier + row)
+
+abbrev pub AreMatrices : Tier → (panels columns groups input_row : ℕ) (to packed input tables : List ℕ) → Type 0
+AreMatrices tier panels columns groups input_row to packed input tables =
+    (length to ≡ panels * (columns * rows tier))
+    × (length packed ≡ panels * (groups * record_words tier))
+    × (length input ≡ columns * input_row)
+    × (groups * input_words ≤ input_row)
+    × AreTables tables
+
+-- Where a product stands: column `column` of panel `panel` has the sums of its first `done panel column` records. A sum
+-- starts from what was there, and it depends on its row and its input only: not on `columns`, on the kernels, or on the
+-- order in which panels, columns and records take turns.
+abbrev pub IsAt : Tier → (panels columns groups input_row : ℕ) (packed input old new : List ℕ) (done : ℕ → ℕ → ℕ) → Type 0
+IsAt tier panels columns groups input_row packed input old new done =
+    (length new ≡ length old)
+    × ((panel column row : ℕ) → panel < panels → column < columns → row < rows tier
+        → get_or new (place tier columns panel column row) 0
+          ≡ sum_after tier (drop (panel * (groups * record_words tier)) packed) input input_row column row
+            (get_or old (place tier columns panel column row) 0) (4 * done panel column))
+
+-- How many inputs a batch has that reads a prompt.
+abbrev pub IsPromptBatch : (columns : ℕ) → Type 0
+IsPromptBatch columns = (columns ≡ 16) ⊎ (columns ≡ 24)
+
+-- Panels before `first` have all their records. Those from `first` to `last` take turns: they have `lower` records, but
+-- `upper` before `panel`, and in the columns of `panel` before `column`.
+abbrev pub turns : (groups first last lower upper panel column : ℕ) → ℕ → ℕ → ℕ
+turns groups first last lower upper panel column p c =
+    cond (ltb p first) groups
+      (cond (ltb p panel) upper (cond (ltb p last) (cond (eqb p panel && ltb c column) upper lower) 0))
+
+-- ## PTQ1_0, as in ggml's `block_ptq1_0`. A block has 128 weights of a row in 28 bytes: 24 bytes of five digits in base
+-- 3, 2 bytes of four digits, and the scale, a half-precision float. The digits 0, 1 and 2 are the weights -1, 0 and 1.
+
+abbrev pub block_words : ℕ
+block_words = 7
+
+mod _ (blocks : List ℕ) (start : ℕ) where
+  abbrev pub block_byte : (i : ℕ) → ℕ
+  block_byte i = byte_of (get_or blocks (start + i / 4) 0) (i % 4)
+
+  -- The most significant digit of a byte, after `turn` of them are shifted out.
+  abbrev pub trit : (byte turn : ℕ) → ℕ
+  trit byte turn = byte * 3 ^ turn % 256 * 3 / 256
+
+  -- The digit of weight `i`: 80 weights are in bytes 0 to 15, 40 in bytes 16 to 23, and 8 in bytes 24 and 25.
+  abbrev pub digit_of : (i : ℕ) → ℕ
+  digit_of i =
+      cond (ltb i 80) (trit (block_byte (i % 16)) (i / 16))
+        (cond (ltb i 120) (trit (block_byte (16 + i % 8)) (i / 8 - 10)) (trit (block_byte (24 + i % 2)) (i / 2 - 60)))
+
+  abbrev pub block_scale : ℕ
+  block_scale = half_of (get_or blocks (start + 6) 0) 1
+
+-- One row's packed record has the digits and the scale of its block, and the scale is finite.
+abbrev pub IsBlock : Tier → (blocks : List ℕ) (from : ℕ) (packed : List ℕ) (start row : ℕ) → Type 0
+IsBlock tier blocks from packed start row =
+    ((i : ℕ) → i < 128 → code_in (row_word tier packed start row) (slot tier (i / 4) (i % 4)) ≡ digit_of blocks from i)
+    × (row_word tier packed start row (scale_word tier) ≡ block_scale blocks from)
+    × (block_scale blocks from % 2 ^ 15 < 0x7c00)
+
+-- Where the block of a row's weights 128 * group to 128 * group + 127 is.
+abbrev pub block_at : (groups row group : ℕ) → ℕ
+block_at groups row group = (row * groups + group) * block_words
+
+abbrev pub IsPacked : Tier → (panels groups : ℕ) (blocks packed : List ℕ) → Type 0
+IsPacked tier panels groups blocks packed =
+    (panel row group : ℕ) → panel < panels → row < rows tier → group < groups
+    → IsBlock tier blocks (block_at groups (panel * rows tier + row) group) packed
+        (panel * (groups * record_words tier) + group * record_words tier) row
+
+-- ## The product of PTQ1_0 weights and quantized inputs
+
+-- A weight, modulo 2 ^ 32
+abbrev pub weight_of : (digit : ℕ) → ℕ
+weight_of digit = digit + (2 ^ 32 - 1)
+
+abbrev pub byte_sum : (input : ℕ) → ℕ
+byte_sum input =
+    signed_byte (byte_of input 0) + signed_byte (byte_of input 1)
+    + signed_byte (byte_of input 2) + signed_byte (byte_of input 3)
+
+mod _ (input : List ℕ) (input_row column : ℕ) where
+  abbrev pub input_there : (group word : ℕ) → ℕ
+  input_there group word = get_or input (column * input_row + (group * input_words + word)) 0
+
+  -- The words that say from where a block's sum starts are its inputs' sum, negated.
+  abbrev pub AreSums : (groups : ℕ) → Type 0
+  AreSums groups =
+      (index : ℕ) → index < 4 * groups
+      → (input_there (index / 4) (32 + index % 4) + sum_of 8 λ step. byte_sum (input_there (index / 4) (8 * (index % 4) + step))) % 2 ^ 32
+        ≡ 0
+
+  mod _ (blocks : List ℕ) (groups row : ℕ) where
+    -- Four weights times four inputs.
+    abbrev pub four_exactly : (group step : ℕ) → ℕ
+    four_exactly group step =
+        let weight = λ (place : ℕ). weight_of (digit_of blocks (block_at groups row group) (4 * step + place)) in
+        let bytes = input_there group step in
+        weight 0 * signed_byte (byte_of bytes 0) + weight 1 * signed_byte (byte_of bytes 1)
+        + weight 2 * signed_byte (byte_of bytes 2) + weight 3 * signed_byte (byte_of bytes 3)
+
+    -- The exact sum of 32 weights times their inputs, modulo 2 ^ 32.
+    abbrev pub exact_sum : (group block : ℕ) → ℕ
+    exact_sum group block = (sum_of 8 λ step. four_exactly group (8 * block + step)) % 2 ^ 32
+
+    -- One rounding for each 32 weights, from the first on, as ggml-cpu and openset-llm add them.
+    abbrev pub product_after : (first blocks : ℕ) → ℕ
+    product_after first zero = first
+    product_after first (suc index) =
+        fma32 (product_after first index) (cvt32 (exact_sum (index / 4) (index % 4)))
+          (mul32 (of_half (block_scale blocks (block_at groups row (index / 4)))) (input_there (index / 4) (36 + index % 4)))
+
+-- Every output is the product of its row of PTQ1_0 weights and its input, and nothing else has a part in it.
+abbrev pub IsPtq1Product : Tier → (panels columns groups input_row : ℕ) (blocks input old new : List ℕ) → Type 0
+IsPtq1Product tier panels columns groups input_row blocks input old new =
+    (panel column row : ℕ) → panel < panels → column < columns → row < rows tier
+    → get_or new (place tier columns panel column row) 0
+      ≡ product_after input input_row column blocks groups (panel * rows tier + row)
+        (get_or old (place tier columns panel column row) 0) (4 * groups)

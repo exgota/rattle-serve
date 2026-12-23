@@ -1,0 +1,23 @@
+number,outcome,what_was_broken,first_error_cut_at_160_characters
+00,accepted,nothing (this one has to pass),
+01,refused,add_product: no length is checked,`add_product` has goals that its tactic doesn't prove
+02,refused,add_product: true though nothing is added,`add_product` has goals that its tactic doesn't prove
+03,refused,are_lengths: the length of the inputs isn't compared,`are_lengths` has goals that its tactic doesn't prove
+04,refused,are_packed: the length of the blocks isn't compared,`are_packed` has goals that its tactic doesn't prove
+05,refused,are_packed: true without a look,`are_packed` has goals that its tactic doesn't prove
+06,refused,are_right_sums: the first column isn't looked at,`are_right_sums` has goals that its tactic doesn't prove
+07,refused,are_right_sums: every look is at the first column,`are_right_sums` has goals that its tactic doesn't prove
+08,refused,multiply_checked: the packed weights aren't compared,`multiply_checked` has goals that its tactic doesn't prove
+09,refused,Tables::new: the tables aren't filled,`impl-Tables-new` has goals that its tactic doesn't prove
+10,refused,add_prompt_product: true though nothing is added,`add_prompt_product` has goals that its tactic doesn't prove
+11,refused,add_prompt_product: only 16 of a batch's tokens are read,`add_prompt_product` has goals that its tactic doesn't prove
+12,refused,add_prompt_product: a batch of 20 counts as one of 24,`add_prompt_product` has goals that its tactic doesn't prove
+13,refused,add_prompt_product: no length is checked,`add_prompt_product` has goals that its tactic doesn't prove
+14,refused,add_prompt_product: some records of the last panels are left out,`add_prompt_product` has goals that its tactic doesn't prove
+15,refused,reading a prompt is decoding: also for another row,"as printed, the two types differ only where one has `0` (expected), right after `… place avx512 columns panel column row) 0 ≡ get_or new' (place avx5"
+16,refused,dispatch: a kernel for four columns runs where three are wanted,`run_kernel` has goals that its tactic doesn't prove
+17,refused,dispatch: the new kernel for five columns runs where six are wanted,`run_kernel` has goals that its tactic doesn't prove
+18,refused,the new kernel for seven columns has the code of the one for six,"as printed, the two types first differ where one has `cons (unique_slice (unsigned size32) to.old) (cons (shared_slice (unsigned size32) packed.now) (con"
+19,refused,schedule: every column takes the first column's input,"expected type `is_valid (by_digits 2 1 false 1920) ≡ true`, but this has type `is_valid (by_digits 2 1 false 1920) ≡ is_valid (by_digits 2 1 false 19"
+20,refused,decode is verify: also if the inputs' scales differ,"computed as far as they go, the two types differ only where one has `40` (expected) and the other has `36` (found)"
+21,refused,decode is verify: also for another row,"as printed, the two types differ only where one has `0` (expected), right after `… column row) 0) (4 * groups) ≡ get_or new' (place tier columns' pan"

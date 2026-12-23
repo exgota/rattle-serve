@@ -13,3 +13,37 @@ Modified application, proof adaptations, CPU dispatch and verification scripts.
 The full upstream Rattle notice is included in NOTICE.rattle.
 https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56
 Model weights are excluded. Chat profiles use length and FNV-1a identifiers. No GGUF chat templates are included.
+
+rattle-serve v0.8, ternary engine (ternary/ and bin/)
+New application and proofs for PrismML's PTQ1_0 format. Its arithmetic follows, in the order of its roundings, the work below, so that
+its results have the same bits. The code is written anew in Rattle. None of these projects' files are included.
+
+  ggml / llama.cpp, https://github.com/ggml-org/llama.cpp, and PrismML's fork of it, https://github.com/PrismML-Eng/llama.cpp
+  Copyright (c) 2023-2026 The ggml authors. MIT License.
+  The GGUF and PTQ1_0 formats, and the order of vector sums and the polynomial of exp in ternary/source/bonsai/src/math.rs.
+
+  openset-llm, https://github.com/opensetlabs/openset-llm
+  Copyright (c) 2026 Open Set Labs. MIT License.
+  The order of sums in attention. The engine that the benchmarks compare with. reproduce.sh downloads it, with its 24 prompts and its
+  list of draft tokens. The prompts quote Spec-Bench and CPython's standard library, which have their own terms.
+
+  Arm Optimized Routines, https://github.com/ARM-software/optimized-routines
+  Copyright (c) 1999-2022, Arm Limited. MIT License (or Apache-2.0 WITH LLVM-exception).
+  The tables and steps of expf, logf, sinf and cosf in ternary/source/bonsai/src/elementary.rs.
+
+The MIT License, for these three:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to
+  the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR
+  ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH
+  THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Weights are not included. Ternary-Bonsai-2-9B and Ternary-Bonsai-2-27B (PrismML) and the draft layer for the 27B (unsloth, from Qwen3.8-27B)
+are under the Apache License 2.0.

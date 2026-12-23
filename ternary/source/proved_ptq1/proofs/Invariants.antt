@@ -1,0 +1,160 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.proved_ptq1.crate.given use
+    add_panels_avx512-given, are_packed_avx512-given, are_right_sums-given, are_sums-given, fill_tables-given,
+    is_block-given, multiply-given, multiply_ptq1_avx512-given, sum_of_block-given, sum_of_input-given, sum_of_row-given
+from Rattle.proved_ptq1.specs use
+    avx2, avx512, code_in, input_words, product_at, record_words, result_at, row_word, rows, slot, sum_after, sum_of, table_at,
+    tier_of, word_in
+from Rattle.proved_ptq1.specs.Whole use AreSums, IsAt, IsBlock, block_at, byte_sum, digit_of, input_there, turns
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub sum_of_block {𝓁} : sum_of_block-given {𝓁, _}
+sum_of_block = record {
+  loop-step = λ now.
+      let args = now.args in
+      (now.step ≤ 8)
+      × (now.sum ≡ (get_or args.input.now (args.column * args.input_row + (args.group * input_words + (32 + args.block))) 0
+          + sum_of now.step λ step. product_at (tier_of args.is_wide) args.packed.now args.input.now args.input_row args.column args.row args.group (8 * args.block + step)) % 2 ^ 32);
+  loop-step-measure = λ now. 8 - now.step;
+}
+
+abbrev pub sum_of_row {𝓁} : sum_of_row-given {𝓁, _}
+sum_of_row = record {
+  loop-index = λ now.
+      let args = now.args in
+      (now.index ≤ 4 * args.groups)
+      × (now.sum ≡ sum_after (tier_of args.is_wide) args.packed.now args.input.now args.input_row args.column args.row args.first now.index);
+  loop-index-measure = λ now. 4 * now.groups - now.index;
+}
+
+abbrev pub multiply {𝓁} : multiply-given {𝓁, _}
+multiply = record {
+  loop-index = λ now.
+      let args = now.args in
+      let to = args.to.old in
+      let wanted = result_at (tier_of args.is_wide) args.columns args.input_row to args.packed.now args.input.now args.groups in
+      (now.to.new ≡ args.to.new)
+      × (length now.to.old ≡ length to)
+      × ((i : ℕ) → i < now.index → i < length to → get_or now.to.old i 0 ≡ wanted i)
+      × ((i : ℕ) → now.index ≤ i → get_or now.to.old i 0 ≡ get_or to i 0);
+  loop-index-measure = λ now. length now.to - now.index;
+}
+
+abbrev pub fill_tables {𝓁} : fill_tables-given {𝓁, _}
+fill_tables = record {
+  loop-index = λ now.
+      (now.to.new ≡ now.args.to.new)
+      × (length now.to.old ≡ 224)
+      × ((j : ℕ) → j < now.index → j < 224 → get_or now.to.old j 0 ≡ word_in (table_at (j / 16)) (j % 16));
+  loop-index-measure = λ now. 224 - now.index;
+}
+
+abbrev pub is_block {𝓁} : is_block-given {𝓁, _}
+is_block = record {
+  loop-i = λ now.
+      let args = now.args in
+      let tier = tier_of args.is_wide in
+      (now.i ≤ 128)
+      × ((i : ℕ) → i < now.i → i < 128
+        → code_in (row_word tier args.packed.now args.start args.row) (slot tier (i / 4) (i % 4)) ≡ digit_of args.blocks.now args.from i);
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+abbrev pub sum_of_input {𝓁} : sum_of_input-given {𝓁, _}
+sum_of_input = record {
+  loop-step = λ now.
+      let args = now.args in
+      (now.step ≤ 8)
+      × (now.sum ≡ (sum_of now.step λ step. byte_sum (get_or args.input.now (args.from + step) 0)) % 2 ^ 32);
+  loop-step-measure = λ now. 8 - now.step;
+}
+
+abbrev pub are_sums {𝓁} : are_sums-given {𝓁, _}
+are_sums = record {
+  loop-index = λ now.
+      let args = now.args in
+      (now.index ≤ 4 * args.groups)
+      × ((index : ℕ) → index < now.index → index < 4 * args.groups
+        → (input_there args.input.now args.input_row args.column (index / 4) (32 + index % 4)
+            + sum_of 8 λ step. byte_sum (input_there args.input.now args.input_row args.column (index / 4) (8 * (index % 4) + step))) % 2 ^ 32 ≡ 0);
+  loop-index-measure = λ now. 4 * now.groups - now.index;
+}
+
+abbrev pub are_right_sums {𝓁} : are_right_sums-given {𝓁, _}
+are_right_sums = record {
+  loop-column = λ now.
+      let args = now.args in
+      (now.column ≤ args.columns)
+      × ((column : ℕ) → column < now.column → column < args.columns → AreSums args.input.now (args.groups * 40) column args.groups);
+  loop-column-measure = λ now. now.columns - now.column;
+}
+
+-- Written by schedules.py
+
+abbrev pub are_packed_avx512 {𝓁} : are_packed_avx512-given {𝓁, _}
+are_packed_avx512 = record {
+  loop-panel = λ now.
+      let args = now.args in
+      (now.panel ≤ args.panels)
+      × ((panel row group : ℕ) → panel < now.panel → row < 32 → group < args.groups
+        → IsBlock avx512 args.blocks.now (block_at args.groups (panel * 32 + row) group) args.packed.now (panel * (args.groups * 240) + group * 240) row);
+  loop-panel-measure = λ now. now.panels - now.panel;
+  loop-row = λ now.
+      let args = now.args in
+      (now.row ≤ 32)
+      × ((row group : ℕ) → row < now.row → group < args.groups
+        → IsBlock avx512 args.blocks.now (block_at args.groups (now.panel * 32 + row) group) args.packed.now (now.panel * (args.groups * 240) + group * 240) row);
+  loop-row-measure = λ now. 32 - now.row;
+  loop-group = λ now.
+      let args = now.args in
+      (now.group ≤ args.groups)
+      × ((group : ℕ) → group < now.group
+        → IsBlock avx512 args.blocks.now (block_at args.groups (now.panel * 32 + now.row) group) args.packed.now (now.panel * (args.groups * 240) + group * 240) now.row);
+  loop-group-measure = λ now. now.groups - now.group;
+}
+
+abbrev pub add_panels_avx512 {𝓁} : add_panels_avx512-given {𝓁, _}
+add_panels_avx512 = record {
+  loop-first = λ now.
+      let args = now.args in
+      (now.to.new ≡ args.to.new)
+      × (now.first ≤ args.panels)
+      × IsAt avx512 args.panels args.columns args.groups args.input_row args.packed.now args.input.now args.to.old now.to.old
+          (turns args.groups now.first now.first 0 0 now.first 0);
+  loop-first-measure = λ now. now.panels - now.first;
+  loop-group = λ now.
+      let args = now.args in
+      (now.to.new ≡ args.to.new)
+      × (now.group ≤ args.groups)
+      × IsAt avx512 args.panels args.columns args.groups args.input_row args.packed.now args.input.now args.to.old now.to.old
+          (turns args.groups now.first now.last now.group now.group now.first 0);
+  loop-group-measure = λ now. now.groups - now.group;
+  loop-panel = λ now.
+      let args = now.args in
+      (now.to.new ≡ args.to.new)
+      × (now.first ≤ now.panel)
+      × (now.panel ≤ now.last)
+      × IsAt avx512 args.panels args.columns args.groups args.input_row args.packed.now args.input.now args.to.old now.to.old
+          (turns args.groups now.first now.last now.group (now.group + now.count) now.panel 0);
+  loop-panel-measure = λ now. now.last - now.panel;
+  loop-column = λ now.
+      let args = now.args in
+      (now.to.new ≡ args.to.new)
+      × (now.column ≤ args.columns)
+      × IsAt avx512 args.panels args.columns args.groups args.input_row args.packed.now args.input.now args.to.old now.to.old
+          (turns args.groups now.first now.last now.group (now.group + now.count) now.panel now.column);
+  loop-column-measure = λ now. now.columns - now.column;
+}
+
+abbrev pub multiply_ptq1_avx512 {𝓁} : multiply_ptq1_avx512-given {𝓁, _}
+multiply_ptq1_avx512 = record {
+  loop-column = λ now.
+      let args = now.args in
+      (now.column ≤ args.columns)
+      × ((column : ℕ) → column < now.column → column < args.columns → AreSums args.input.now args.input_row column args.groups);
+  loop-column-measure = λ now. now.columns - now.column;
+}
+-- End

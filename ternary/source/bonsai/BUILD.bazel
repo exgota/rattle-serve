@@ -1,0 +1,12 @@
+load("//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "bonsai",
+    o3 = True,
+    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
+    whole_program = True,
+    deps = [
+        "//library/std",
+        "//rattle_bonsai_wave3/proved_ptq1",
+    ],
+)

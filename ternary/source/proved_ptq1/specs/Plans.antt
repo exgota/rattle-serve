@@ -1,0 +1,296 @@
+-- Schedules: families that take how many inputs at once, how many sums take turns for the same output, whether the
+-- outputs stay in memory, and how many bytes ahead weights are fetched, or 0 to fetch none.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.proved_ptq1.specs use Tier, avx2, avx512
+from Rattle.proved_ptq1.specs.Schedule use
+    Constant, Kept, Plan, Step, a_table, a_total, accumulate, add, add_pairs, add_product, convert, either, fetch,
+    held_in, in_tables, keep, keep_or, left, left_in_halves, look_up_bytes, look_up_halves, make_factor, make_scale,
+    multiply_pairs, name_codes, pick, read_input, read_scales, read_table, read_total, read_weights, right,
+    right_in_halves, right_signed, shift, unpack, widen, write_total
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub each : (count : ℕ) → (ℕ → List Step) → List Step
+each zero _ = []
+each (suc count) steps = each count steps ++ steps count
+
+abbrev registers_for : (count : ℕ) → (ℕ → List (ℕ × Kept)) → List (ℕ × Kept)
+registers_for zero _ = []
+registers_for (suc count) some_of = registers_for count some_of ++ some_of count
+
+-- The tables' numbers
+abbrev low_bytes : ℕ
+low_bytes = 0
+
+abbrev bit_8 : ℕ
+bit_8 = 1
+
+abbrev bits_8_9 : ℕ
+bits_8_9 = 2
+
+abbrev of_float : ℕ
+of_float = 3
+
+abbrev magic : ℕ
+magic = 4
+
+abbrev zeros : ℕ
+zeros = 5
+
+abbrev ones : ℕ
+ones = 6
+
+abbrev low_codes : ℕ
+low_codes = 7
+
+abbrev first_digits : ℕ
+first_digits = 8
+
+abbrev two_digits : ℕ
+two_digits = 11
+
+abbrev last_digit_low : ℕ
+last_digit_low = 12
+
+abbrev last_digit_high : ℕ
+last_digit_high = 13
+
+-- ## AVX-512
+
+-- The registers: sums, outputs unless they are in memory, 15 for other things, and tables in those that are left.
+mod _ (columns sets : ℕ) (in_memory : Bool) (ahead : ℕ) where
+  abbrev sums : ℕ
+  sums = 2 * columns * sets
+
+  abbrev outputs : ℕ
+  outputs = cond in_memory 0 (2 * columns)
+
+  abbrev free : ℕ
+  free = sums + outputs
+
+  abbrev tables_held : ℕ
+  tables_held = 17 - free
+
+  -- The tables that are used most, and the place that each has in this order.
+  abbrev by_use : List ℕ
+  by_use = [ 8, 9, 10, 0, 11, 12, 1, 2, 13 ]
+
+  abbrev order : List ℕ
+  order = [ 3, 6, 7, 100, 100, 100, 100, 100, 0, 1, 2, 4, 5, 8 ]
+
+  abbrev at_table : ℕ → Constant
+  at_table n = let place = get_or order n 100 in cond (ltb place tables_held) (held_in (31 - place)) (in_tables n)
+
+  abbrev held_count : ℕ
+  held_count = cond (ltb tables_held 9) tables_held 9
+
+  abbrev sum_at : (column half set : ℕ) → ℕ
+  sum_at column half set = (2 * column + half) * sets + set
+
+  abbrev output_at : (column half : ℕ) → ℕ
+  output_at column half = sums + (2 * column + half)
+
+  abbrev scale_at : (half : ℕ) → ℕ
+  scale_at half = free + half
+
+  abbrev input_at : ℕ
+  input_at = free + 2
+
+  abbrev codes_at : (half : ℕ) → ℕ
+  codes_at half = free + 3 + half
+
+  abbrev index_at : (half : ℕ) → ℕ
+  index_at half = free + 5 + half
+
+  -- Four pairs of words can wait for their turn.
+  abbrev words_at : (place half : ℕ) → ℕ
+  words_at place half = free + 7 + 2 * place + half
+
+  abbrev ask : (vector : ℕ) → List Step
+  ask vector = cond (eqb ahead 0) [] [ fetch (64 * vector + ahead) ]
+
+  abbrev read_pair : (pair place : ℕ) → List Step
+  read_pair pair place =
+      read_weights (codes_at 0) (2 * pair)
+      ∷ read_weights (codes_at 1) (2 * pair + 1)
+      ∷ unpack (words_at place 0) (codes_at 0) (codes_at 1) false
+      ∷ unpack (words_at place 1) (codes_at 0) (codes_at 1) true
+      ∷ ask (2 * pair) ++ ask (2 * pair + 1)
+
+  abbrev use_codes : (step : ℕ) → List Step
+  use_codes step =
+      each 2 (λ half. [ name_codes (codes_at half) half step ])
+      ++ each columns λ column.
+        read_input input_at column step
+        ∷ each 2 λ half. [ accumulate (sum_at column half (step % sets)) (codes_at half) input_at ]
+
+  -- Three steps, with the first and the last of the three fields of five bits, and then the words go
+  -- right to the one between.
+  abbrev outer_steps : (place step : ℕ) (is_last : Bool) → List Step
+  outer_steps place step is_last =
+      each 2 (λ half. [
+          shift right_in_halves (index_at half) (words_at place half) 2,
+          pick (index_at half) (words_at place half) (at_table low_bytes) ])
+      ++ cond is_last [] (each 2 λ half. [ shift right_in_halves (words_at place half) (words_at place half) 5 ])
+      ++ each 3 λ digit.
+        each 2 (λ half. [ look_up_bytes (codes_at half) (index_at half) (at_table (first_digits + digit)) ])
+        ++ use_codes (step + digit)
+
+  abbrev middle_step : (place step : ℕ) → List Step
+  middle_step place step =
+      each 2 (λ half. [ look_up_halves (codes_at half) (words_at place half) (at_table two_digits) ]) ++ use_codes step
+
+  -- The last digit of the fields in `place`, and codes that are bit 15 of the words in two more places.
+  abbrev spare_step : (place one other step : ℕ) (is_moved : Bool) → List Step
+  spare_step place one other step is_moved =
+      each 2 (λ half.
+          shift right_in_halves (codes_at half) (words_at other half) 6
+          ∷ shift right_in_halves (index_at half) (words_at one half) 7
+          ∷ pick (codes_at half) (index_at half) (at_table bit_8)
+          ∷ cond is_moved
+            [ look_up_halves (index_at half) (words_at place half) (at_table last_digit_low) ]
+            [ shift right_in_halves (index_at half) (words_at place half) 5,
+              look_up_halves (index_at half) (index_at half) (at_table last_digit_low) ]
+          ++ [ keep_or (codes_at half) (index_at half) (at_table bits_8_9) ])
+      ++ use_codes step
+
+  abbrev begin : (block : ℕ) → List Step
+  begin block =
+      each columns λ column. each 2 λ half.
+        read_input (sum_at column half 0) column (32 + block)
+        ∷ each (sets - 1) λ set. [ read_table (sum_at column half (suc set)) zeros ]
+
+  abbrev end : (block : ℕ) → List Step
+  end block =
+      each columns λ column.
+        read_input input_at column (36 + block)
+        ∷ each 2 λ half.
+          let total = sum_at column half 0 in
+          let factor = codes_at 0 in
+          let output = cond in_memory (codes_at 1) (output_at column half) in
+          each (sets - 1) (λ set. [ add total total (sum_at column half (suc set)) ])
+          ++ convert total total block
+          ∷ make_factor factor (scale_at half) input_at
+          ∷ cond in_memory [ read_total output column half ] []
+          ++ add_product output total factor
+          ∷ cond in_memory [ write_total output column half ] []
+
+  abbrev scales : List Step
+  scales =
+      read_weights (codes_at 0) 14
+      ∷ ask 14
+      ++ each 2 λ half. [
+        unpack (scale_at half) (codes_at 0) (codes_at 0) (eqb half 1),
+        shift right_signed (scale_at half) (scale_at half) 3,
+        keep (scale_at half) (scale_at half) (in_tables of_float),
+        make_scale (scale_at half) (scale_at half) (in_tables magic) ]
+
+  abbrev record_steps : List Step
+  record_steps =
+      scales
+      ++ begin 0 ++ read_pair 0 0 ++ read_pair 1 1 ++ spare_step 0 0 1 0 false
+      ++ outer_steps 0 1 false ++ outer_steps 1 4 false ++ middle_step 0 7 ++ end 0
+      ++ begin 1 ++ read_pair 2 2 ++ read_pair 3 3 ++ spare_step 1 2 3 8 true
+      ++ outer_steps 2 9 false ++ outer_steps 3 12 false ++ middle_step 1 15 ++ end 1
+      ++ begin 2 ++ read_pair 4 0 ++ outer_steps 0 16 false ++ read_pair 5 1 ++ outer_steps 1 19 false
+      ++ each 2 (λ half. [ look_up_halves (index_at half) (words_at 2 half) (at_table last_digit_low) ])
+      ++ middle_step 2 22 ++ read_pair 6 2
+      ++ each 2 (λ half. [
+          shift left_in_halves (codes_at half) (words_at 2 half) 3,
+          keep_or (codes_at half) (index_at half) (at_table bits_8_9) ])
+      ++ use_codes 23 ++ end 2
+      ++ begin 3 ++ outer_steps 2 24 true ++ middle_step 3 27 ++ middle_step 0 28
+      ++ each 2 (λ half. [
+          look_up_halves (codes_at half) (words_at 3 half) (at_table last_digit_low),
+          look_up_halves (index_at half) (words_at 0 half) (at_table last_digit_high),
+          either (codes_at half) (codes_at half) (index_at half) ])
+      ++ use_codes 29 ++ middle_step 1 30
+      ++ each 2 (λ half. [
+          look_up_halves (index_at half) (words_at 1 half) (at_table last_digit_low),
+          shift left_in_halves (codes_at half) (words_at 2 half) 1,
+          keep_or (codes_at half) (index_at half) (at_table bits_8_9) ])
+      ++ use_codes 31 ++ end 3
+
+  abbrev moving_outputs : (ℕ → ℕ → ℕ → Step) → List Step
+  moving_outputs move =
+      cond in_memory [] (each columns λ column. each 2 λ half. [ move (output_at column half) column half ])
+
+  abbrev pub by_digits : Plan
+  by_digits = record {
+    tier = avx512;
+    columns = columns;
+    start = each held_count (λ place. [ read_table (31 - place) (get_or by_use place 0) ]) ++ moving_outputs read_total;
+    block = record_steps;
+    finish = moving_outputs write_total;
+    registers =
+        registers_for held_count (λ place. [ (31 - place, a_table (get_or by_use place 0)) ])
+        ++ cond in_memory []
+          (registers_for columns λ column. registers_for 2 λ half. [ (output_at column half, a_total column half) ]);
+    in_memory = in_memory;
+  }
+
+-- ## AVX2. The registers: sums, outputs unless they are in memory, the scales, the weights, their codes, an input, and
+-- two tables if there is room.
+mod _ (columns : ℕ) (in_memory : Bool) (ahead : ℕ) where
+  abbrev count : ℕ
+  count = cond in_memory 1 2 * columns
+
+  abbrev output : (column : ℕ) → ℕ
+  output column = cond in_memory (count + 2) (columns + column)
+
+  abbrev holds_tables : Bool
+  holds_tables = ltb count 11
+
+  abbrev mask : Constant
+  mask = cond holds_tables (held_in 15) (in_tables low_codes)
+
+  abbrev one_each : Constant
+  one_each = cond holds_tables (held_in 14) (in_tables ones)
+
+  abbrev on_step : (step : ℕ) → List Step
+  on_step step =
+      cond (eqb (step % 4) 0)
+        (read_weights (count + 1) (step / 4)
+          ∷ cond (eqb ahead 0 || eqb (step / 4 % 2) 1) [] [ fetch (32 * (step / 4) + ahead) ]
+          ++ [ keep (count + 2) (count + 1) mask ])
+        [ shift right (count + 2) (count + 1) (2 * (step % 4)), keep (count + 2) (count + 2) mask ]
+      ++ name_codes (count + 2) 0 step
+      ∷ each columns λ column.
+        cond (eqb (step % 8) 0)
+          [ read_input column column step, multiply_pairs column (count + 2) column ]
+          [ read_input (count + 3) column step, multiply_pairs (count + 3) (count + 2) (count + 3),
+            add_pairs column column (count + 3) ]
+
+  abbrev end_block : (block : ℕ) → List Step
+  end_block block =
+      each columns λ column.
+        [ widen column column one_each, read_input (count + 3) column (32 + block), add column column (count + 3),
+          convert column column block, read_input (count + 3) column (36 + block),
+          make_factor (count + 3) count (count + 3) ]
+        ++ cond in_memory [ read_total (output column) column 0 ] []
+        ++ add_product (output column) column (count + 3)
+        ∷ cond in_memory [ write_total (output column) column 0 ] []
+
+  abbrev outputs_moved : (ℕ → ℕ → ℕ → Step) → List Step
+  outputs_moved move = cond in_memory [] (each columns λ column. [ move (output column) column 0 ])
+
+  abbrev pub by_pairs : Plan
+  by_pairs = record {
+    tier = avx2;
+    columns = columns;
+    start = cond holds_tables [ read_table 15 low_codes, read_table 14 ones ] [] ++ outputs_moved read_total;
+    block =
+        read_scales count
+        ∷ shift left count count 13
+        ∷ keep count count (in_tables of_float)
+        ∷ make_scale count count (in_tables magic)
+        ∷ each 4 λ block. each 8 (λ step. on_step (8 * block + step)) ++ end_block block;
+    finish = outputs_moved write_total;
+    registers =
+        cond holds_tables [ (15, a_table low_codes), (14, a_table ones) ] []
+        ++ cond in_memory [] (registers_for columns λ column. [ (output column, a_total column 0) ]);
+    in_memory = in_memory;
+  }

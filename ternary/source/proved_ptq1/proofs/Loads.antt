@@ -1,0 +1,196 @@
+-- What vectors have that come straight from memory, and what unpacking makes of them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.proved_ptq1.crate.proofs.Bits use bit-mod, bit-right, in_halves
+from Rattle.proved_ptq1.crate.proofs.Dot use is_half_of
+from Rattle.proved_ptq1.crate.proofs.Running use chosen_truth, given_by, holds_below, is_less
+from Rattle.proved_ptq1.crate.proofs.Terms use Holds, row_of
+from Rattle.proved_ptq1.specs use Tier, avx2, avx512, half_of, place_of_word, record_words, row_word
+use Rattle.proved_ptq1.specs.Schedule as S
+from Rattle.proved_ptq1.specs.Schedule use Term, has_bit, is_wide, lanes, truth
+from RattleAssembly.Operands use sign_extended
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use joined, lane, size16, size32
+use RattleAssembly.Vector as V
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A bit of a word is in one of its halves.
+half_bit : (word p : ℕ) → p < 32 → has_bit word p ≡ has_bit (half_of word (p / 16)) (p % 16)
+half_bit word p is_bit =
+    let low : p % 16 < 16 = omega in
+    let split : p ≡ p % 16 + 16 * (p / 16) = omega in
+    ap (has_bit word) split ∙ sym (bit-right (16 * (p / 16)) word (p % 16)) ∙ sym (bit-mod 16 _ (p % 16) low)
+
+row_word_at : (tier : Tier) (packed : List ℕ) (start row j place : ℕ) → place_of_word tier row j ≡ place
+    → row_word tier packed start row j ≡ half_of (get_or packed (start + place / 2) 0) (place % 2)
+row_word_at tier packed start row j place same =
+    ap (λ place. half_of (get_or packed (start + place / 2) 0) (place % 2)) same
+
+-- A sign goes to all bits above.
+signed_bits : (h p : ℕ) → h < 2 ^ 16 → p < 32
+    → has_bit (sign_extended size16 size32 h % 2 ^ 32) p ≡ has_bit h (cond (ltb p 16) p 15)
+signed_bits h p is_half is_bit = bit-mod 32 _ p is_bit ∙ go (leb (2 ^ 15) h) refl (ltb p 16) refl
+  where
+    go : (is_set : Bool) → leb (2 ^ 15) h ≡ is_set → (is_low : Bool) → ltb p 16 ≡ is_low
+        → has_bit (cond is_set (h + (2 ^ 32 - 2 ^ 16)) h) p ≡ has_bit h (cond is_low p 15)
+    go false _ true _ = refl
+    go true _ true is_low =
+        let less : p < 16 = is_less _ _ is_low in
+        let same : (h + (2 ^ 32 - 2 ^ 16)) % 2 ^ 16 ≡ h % 2 ^ 16 = omega in
+        sym (bit-mod 16 _ p less) ∙ ap (λ n. has_bit n p) same ∙ bit-mod 16 h p less
+    go true is_set false is_high =
+        let more : 16 ≤ p = grind_qf only is_high in
+        let large : 2 ^ 15 ≤ h = grind_qf only is_set in
+        let high : (h + (2 ^ 32 - 2 ^ 16)) / 2 ^ 16 ≡ 2 ^ 16 - 1 = omega in
+        let split : p ≡ p - 16 + 16 = omega in
+        let last : h / 2 ^ 15 % 2 ≡ 1 = omega in
+        ap (has_bit (h + (2 ^ 32 - 2 ^ 16))) split
+        ∙ sym (bit-right 16 _ (p - 16))
+        ∙ ap (λ n. has_bit n (p - 16)) high
+        ∙ holds_below 16 (has_bit (2 ^ 16 - 1)) refl (p - 16) omega
+        ∙ sym (ap (λ n. eqb n 1) last)
+    go false is_set false is_high =
+        let more : 16 ≤ p = grind_qf only is_high in
+        let small : h < 2 ^ 15 = grind_qf only is_set in
+        let last : h / 2 ^ 15 % 2 ≡ 0 = omega in
+        past h p small more ∙ sym (ap (λ n. eqb n 1) last)
+      where
+        past : (h p : ℕ) → h < 2 ^ 15 → 16 ≤ p → has_bit h p ≡ false
+        past h p small more = Rattle.proved_ptq1.crate.proofs.Bits.bit-past 16 h p omega more
+
+mod _ (to packed input : List ℕ) (input_row i : ℕ) where
+  abbrev HoldsFor : Tier → Term → ℕ → Type 0
+  HoldsFor tier = Holds tier to packed input input_row i
+
+  pub weights_holds : (tier : Tier) (vector v : ℕ) → vector < cond (is_wide tier) 15 8
+      → ((k : ℕ) → k < lanes tier
+          → lane size32 k v ≡ get_or packed (i * record_words tier + (lanes tier * vector + k)) 0)
+      → HoldsFor tier (S.from_weights tier 0 vector) v
+  weights_holds avx512 vector v is_vector are = (refl, are)
+  weights_holds avx2 vector v is_vector are = λ k p is_in is_bit.
+      let is_low : ltb (2 * vector + p / 16) 16 ≡ true = grind in
+      let place : cond (ltb (2 * vector + p / 16) 16)
+          (16 * ((2 * vector + p / 16) / 2) + 2 * (8 * 0 + k) + (2 * vector + p / 16) % 2) (128 + (8 * 0 + k))
+          ≡ 2 * (8 * vector + k) + p / 16 = rw is_low omega in
+      let one : (2 * (8 * vector + k) + p / 16) / 2 ≡ 8 * vector + k = omega in
+      let other : (2 * (8 * vector + k) + p / 16) % 2 ≡ p / 16 = omega in
+      ap (λ n. has_bit n p) (are k is_in)
+      ∙ half_bit _ p is_bit
+      ∙ ap (λ n. has_bit n (p % 16))
+          (sym (row_word_at avx2 packed (i * 68) (8 * 0 + k) (2 * vector + p / 16) _ place
+            ∙ λ t. half_of (get_or packed (i * 68 + one t) 0) (other t)))
+
+  -- AVX2's scales, from the four words that have them.
+  pub scales_holds : (n : ℕ)
+      → ((j : ℕ) → j < 4 → lane size32 j n ≡ get_or packed (i * 68 + (64 + j)) 0)
+      → HoldsFor avx2 (S.bits 0 λ i. S.from_word 16 (cond (ltb i 16) i 15))
+          (joined size32 8 λ k. sign_extended size16 size32 (lane size16 k n))
+  scales_holds n are = λ k p is_in is_bit.
+      let split : k ≡ 2 * (k / 2) + k % 2 = omega in
+      let one : (128 + (8 * 0 + k)) / 2 ≡ 64 + k / 2 = omega in
+      let other : (128 + (8 * 0 + k)) % 2 ≡ k % 2 = omega in
+      let there : lane size16 k n ≡ row_word avx2 packed (i * 68) (8 * 0 + k) 16 =
+        ap (λ k. lane size16 k n) split
+        ∙ sym (lane-lane size16 size32 2 (k % 2) (k / 2) n refl (mod-lt k omega))
+        ∙ is_half_of _ (k % 2)
+        ∙ ap (λ word. half_of word (k % 2)) (are (k / 2) omega)
+        ∙ (λ t. half_of (get_or packed (i * 68 + sym one t) 0) (sym other t)) in
+      ap (λ n. has_bit n p) (lane-joined size32 k 8 _ is_in)
+      ∙ signed_bits _ p (lane-lt size16 k n) is_bit
+      ∙ ap (λ n. has_bit n (cond (ltb p 16) p 15)) there
+
+  pub scales_there : (tier : Tier) (n : ℕ) → is_wide tier ≡ false
+      → ((j : ℕ) → j < 4 → lane size32 j n ≡ get_or packed (i * record_words tier + (64 + j)) 0)
+      → HoldsFor tier (S.bits 0 λ i. S.from_word 16 (cond (ltb i 16) i 15))
+          (joined size32 8 λ k. sign_extended size16 size32 (lane size16 k n))
+  scales_there avx2 n _ are = scales_holds n are
+  scales_there avx512 n never are = absurd grind_qf
+
+  -- The rows of an AVX-512 record are where unpacking puts them.
+  pub unpacked_holds : (tier : Tier) (is_high : Bool) (a b : ℕ) (one other next : Term)
+      → S.unpacked tier 0 is_high one other ≡ some next → HoldsFor tier one a → HoldsFor tier other b
+      → (tier ≡ avx512) × HoldsFor tier next (joined size16 32 (V.in_blocks (V.interleave is_high size16) a b))
+  unpacked_holds avx2 is_high a b (S.raw n) other next is_it is_one is_other =
+      let wrong : 8 ≡ 16 = ap lanes (is_one.0) in absurd omega
+  unpacked_holds avx512 is_high a b (S.raw n) (S.raw m) next is_it is_one is_other =
+      (refl, subst (λ term. HoldsFor avx512 term (joined size16 32 (V.in_blocks (V.interleave is_high size16) a b)))
+        (given_by _ next is_it) λ k p is_in is_bit.
+          in_halves k p _ is_bit
+          ∙ ap (λ n. has_bit n (p % 16)) (lane-joined size16 (2 * k + p / 16) 32 _ omega)
+          ∙ bit-mod 16 _ (p % 16) omega
+          ∙ go is_high k p is_in is_bit (ltb p 16) refl)
+    where
+      from_vector : (n v half k : ℕ) → half < 2 → k < 16
+          → ((k : ℕ) → k < 16 → lane size32 k v ≡ get_or packed (i * 240 + (16 * n + k)) 0)
+          → lane size16 (8 * (k / 4) + (4 * half + k % 4)) v ≡ row_word avx512 packed (i * 240) (16 * half + k) n
+      from_vector n v half k is_half is_in are =
+          let m : ℕ = 8 * (k / 4) + (4 * half + k % 4) in
+          let split : m ≡ 2 * (m / 2) + m % 2 = omega in
+          let is_m : m / 2 < 16 = omega in
+          let place : 32 * n + (8 * ((16 * half + k) % 16 / 4) + 4 * ((16 * half + k) / 16) + (16 * half + k) % 4) ≡ 32 * n + m = omega in
+          let one : (32 * n + m) / 2 ≡ 16 * n + m / 2 = omega in
+          let two : (32 * n + m) % 2 ≡ m % 2 = omega in
+          ap (λ m. lane size16 m v) split
+          ∙ sym (lane-lane size16 size32 2 (m % 2) (m / 2) v refl (mod-lt m omega))
+          ∙ is_half_of _ (m % 2)
+          ∙ ap (λ word. half_of word (m % 2)) (are (m / 2) is_m)
+          ∙ sym (row_word_at avx512 packed (i * 240) (16 * half + k) n _ place
+            ∙ λ t. half_of (get_or packed (i * 240 + one t) 0) (two t))
+      at : (is_high : Bool) (k : ℕ)
+          → k / 4 * 8 + (cond is_high 4 0 + k % 4) ≡ 8 * (k / 4) + (4 * cond is_high 1 0 + k % 4)
+      at true k = omega
+      at false k = omega
+      one : (is_high : Bool) → cond is_high 1 0 < 2
+      one true = omega
+      one false = omega
+      go : (is_high : Bool) (k p : ℕ) → k < 16 → p < 32 → (is_low : Bool) → ltb p 16 ≡ is_low
+          → has_bit (V.in_blocks (V.interleave is_high size16) a b (2 * k + p / 16)) (p % 16)
+            ≡ truth (λ j. row_word avx512 packed (i * 240) (16 * cond is_high 1 0 + k) j)
+                (cond is_low (S.from_word n p) (S.from_word m (p - 16)))
+      go is_high k p is_in is_bit true is_low =
+          let less : p < 16 = is_less _ _ is_low in
+          let first : (2 * k + p / 16) / 8 ≡ k / 4 = omega in
+          let half : (2 * k + p / 16) % 8 / 2 ≡ k % 4 = omega in
+          let even : (2 * k + p / 16) % 8 % 2 ≡ 0 = omega in
+          let same : p % 16 ≡ p = omega in
+          rw (first, half, even)
+            (ap (λ m. has_bit (lane size16 m a) (p % 16)) (at is_high k)
+            ∙ λ t. has_bit (from_vector n a (cond is_high 1 0) k (one is_high) is_in (is_one.1) t) (same t))
+      go is_high k p is_in is_bit false is_low =
+          let more : 16 ≤ p = grind_qf only is_low in
+          let first : (2 * k + p / 16) / 8 ≡ k / 4 = omega in
+          let half : (2 * k + p / 16) % 8 / 2 ≡ k % 4 = omega in
+          let odd : (2 * k + p / 16) % 8 % 2 ≡ 1 = omega in
+          let same : p % 16 ≡ p - 16 = omega in
+          rw (first, half, odd)
+            (ap (λ n. has_bit (lane size16 n b) (p % 16)) (at is_high k)
+            ∙ λ t. has_bit (from_vector m b (cond is_high 1 0) k (one is_high) is_in (is_other.1) t) (same t))
+  unpacked_holds avx512 is_high a b (S.raw _) S.nothing next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.table _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.bits _ _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.codes _ _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.scale _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.input _ _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.factor _ _ _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.pairs _ _ _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.sum _ _ _ _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.average _ _ _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds avx512 is_high a b (S.raw _) (S.total _ _ _) next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b S.nothing other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.table _) other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.bits _ _) other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.codes _ _) other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.scale _) other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.input _ _) other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.factor _ _ _) other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.pairs _ _ _) other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.sum _ _ _ _) other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.average _ _ _) other next is_it is_one is_other = absurd grind_qf
+  unpacked_holds tier is_high a b (S.total _ _ _) other next is_it is_one is_other = absurd grind_qf

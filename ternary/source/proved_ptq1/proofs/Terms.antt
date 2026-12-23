@@ -1,0 +1,1084 @@
+-- What the terms of a schedule stand for, and what each operation makes of them.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.proved_ptq1.crate.proofs.Bits use
+    bit-and, bit-mod, bit-or, bit-past, bit-right, equal_bits, five_from, in_bytes, in_halves, merged_bit, number-cong, part, picked_bit
+from Rattle.proved_ptq1.crate.proofs.Dot use
+    IsSmall, code-lt, extended, is_byte_of, is_half_of, kept_pair, pair_of, quad-cong, same_products, signed_same,
+    small_pair, small_sum
+from Rattle.proved_ptq1.crate.proofs.Running use
+    both, code_truth, half_in, half_truth, halves, holds_below, is_less, is_same, moved_same, moved_there, moved_truth, moved_vector,
+    or_truth, chosen_truth, given_by, when_found, when_some, worth, worth-append
+from Rattle.proved_ptq1.specs use
+    Slot, Table, Tier, avx2, avx512, block_sum, byte_of, code_in, cvt32, factor_at, fma32, half_of, input_words, magic,
+    moved_half, mul32, of_half, quad, record_words, row_word, rows, scale_word, signed_byte, slot, sum_after, sum_of,
+    table_at, word_in
+use Rattle.proved_ptq1.specs as C
+from Rattle.proved_ptq1.specs.Generator use merging, picking
+use Rattle.proved_ptq1.specs.Schedule as S
+from Rattle.proved_ptq1.specs.Schedule use
+    Bit, Held, Move, Term, all_below, as_sum, has_bit, hold, is_permuted, is_wide, lanes, number, or_bit, steps_of,
+    truth, value_of, vectors, without
+from RattleAssembly.Floats use from_integer, fused, of_float, on_floats, product, roles231
+from RattleAssembly.Operands use sign_extended, width32, wrap
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use bits, joined, lane, size16, size32, size8
+from RattleAssembly.Vector use byte_products, nearest, on_integers, signed_products
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt, mod-lt, mod-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (tier : Tier) (to packed input : List ℕ) (input_row : ℕ) where
+  abbrev pub row_of : (half k : ℕ) → ℕ
+  row_of half k = lanes tier * half + k
+
+  mod _ (i : ℕ) where
+    abbrev pub words : (half k j : ℕ) → ℕ
+    words half k = row_word tier packed (i * record_words tier) (row_of half k)
+
+    abbrev pub inputs : (column word : ℕ) → ℕ
+    inputs column word = get_or input (column * input_row + (i * input_words + word)) 0
+
+    abbrev pub code : (half k step place : ℕ) → ℕ
+    code half k step place = code_in (words half k) (slot tier step place)
+
+    abbrev pub products : (column half k step : ℕ) → ℕ
+    products column half k step = quad (code half k step) (inputs column step)
+
+    abbrev pub pair : (column half k j step : ℕ) → ℕ
+    pair column half k j step = pair_of (code half k step) (inputs column step) j
+
+    abbrev pub sums : (column half k : ℕ) (starts steps : List ℕ) → ℕ
+    sums column half k starts steps = (worth (inputs column) starts + worth (products column half k) steps) % 2 ^ 32
+
+    abbrev pub output : (column half k blocks : ℕ) → ℕ
+    output column half k blocks =
+        sum_after tier packed input input_row column (row_of half k)
+          (get_or to (column * rows tier + row_of half k) 0) (4 * i + blocks)
+
+    abbrev pub Holds : Term → (vector : ℕ) → Type 0
+    Holds S.nothing _ = Unit
+    Holds (S.table n) v = (k : ℕ) → k < lanes tier → lane size32 k v ≡ word_in (table_at n) k
+    Holds (S.raw n) v =
+        (tier ≡ avx512) × ((k : ℕ) → k < 16 → lane size32 k v ≡ get_or packed (i * 240 + (16 * n + k)) 0)
+    Holds (S.bits half at) v =
+        (k p : ℕ) → k < lanes tier → p < 32 → has_bit (lane size32 k v) p ≡ truth (words half k) (at p)
+    Holds (S.codes half step) v =
+        (k place : ℕ) → k < lanes tier → place < 4 → byte_of (lane size32 k v) place ≡ code half k step place
+    Holds (S.scale half) v = (k : ℕ) → k < lanes tier → lane size32 k v ≡ of_half (words half k (scale_word tier))
+    Holds (S.input column word) v = (k : ℕ) → k < lanes tier → lane size32 k v ≡ inputs column word
+    Holds (S.factor column half block) v =
+        (k : ℕ) → k < lanes tier
+        → lane size32 k v ≡ factor_at tier packed input input_row column (row_of half k) i block
+    Holds (S.pairs column half steps) v =
+        (k j : ℕ) → k < lanes tier → j < 2
+        → lane size16 (2 * k + j) v ≡ worth (pair column half k j) steps % 2 ^ 16
+    Holds (S.sum column half starts steps) v =
+        (k : ℕ) → k < lanes tier → lane size32 k v ≡ sums column half k starts steps
+    Holds (S.average column half block) v =
+        (k : ℕ) → k < lanes tier
+        → lane size32 k v ≡ cvt32 (block_sum tier packed input input_row column (row_of half k) i block)
+    Holds (S.total column half blocks) v = (k : ℕ) → k < lanes tier → lane size32 k v ≡ output column half k blocks
+
+    -- ## Bits
+
+    pub shifted_holds : (move : Move) (count v : ℕ) (term next : Term)
+        → S.shifted tier 0 move count term ≡ some next → Holds term v → Holds next (moved_vector tier move count v)
+    shifted_holds move count v (S.bits half at) next is_it holds =
+        subst (λ term. Holds term (moved_vector tier move count v)) (given_by (S.bits half (S.moved move count at)) next is_it) λ k p is_in is_bit.
+          moved_there tier move count v k p is_in is_bit
+          ∙ moved_same move count (has_bit (lane size32 k v)) (λ i. truth (words half k) (at i)) p
+            (λ p is_bit. holds k p is_in is_bit) is_bit
+          ∙ sym (moved_truth (words half k) move count at p)
+    shifted_holds move count v S.nothing next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.table _) next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.raw _) next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.codes _ _) next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.scale _) next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.input _ _) next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.factor _ _ _) next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.pairs _ _ _) next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.sum _ _ _ _) next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.average _ _ _) next is_it holds = absurd grind_qf
+    shifted_holds move count v (S.total _ _ _) next is_it holds = absurd grind_qf
+
+    pub kept_holds : (mask : Option ℕ) (v masks : ℕ) (term next : Term)
+        → S.kept tier 0 mask term ≡ some next
+        → ((value : ℕ) → mask ≡ some value → (k : ℕ) → k < lanes tier → lane size32 k masks ≡ value)
+        → Holds term v
+        → Holds next (joined size32 (lanes tier) λ k. bit_and (lane size32 k v) (lane size32 k masks))
+    kept_holds none v masks term next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.bits half at) next is_it is_mask holds =
+        subst (λ term. Holds term (joined size32 (lanes tier) λ k. bit_and (lane size32 k v) (lane size32 k masks)))
+          (given_by (S.bits half λ i. cond (has_bit mask i) (at i) S.clear) next is_it) λ k p is_in is_bit.
+            ap (λ n. has_bit n p) (lane-joined size32 k (lanes tier) _ is_in)
+            ∙ bit-mod 32 _ p is_bit
+            ∙ bit-and (lane size32 k v) (lane size32 k masks) p
+            ∙ (λ t. (holds k p is_in is_bit t && has_bit (is_mask mask refl k is_in t) p))
+            ∙ go (truth (words half k) (at p)) (has_bit mask p)
+            ∙ sym (chosen_truth (words half k) (has_bit mask p) (at p) S.clear)
+      where
+        go : (a b : Bool) → (a && b) ≡ cond b a false
+        go true true = refl
+        go true false = refl
+        go false true = refl
+        go false false = refl
+    kept_holds (some mask) v masks S.nothing next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.table _) next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.raw _) next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.codes _ _) next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.scale _) next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.input _ _) next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.factor _ _ _) next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.pairs _ _ _) next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.sum _ _ _ _) next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.average _ _ _) next is_it is_mask holds = absurd grind_qf
+    kept_holds (some mask) v masks (S.total _ _ _) next is_it is_mask holds = absurd grind_qf
+
+    same_half : (h half : ℕ) (at : ℕ → Bit) (v : ℕ) → eqb h half ≡ true → Holds (S.bits h at) v → Holds (S.bits half at) v
+    same_half h half at v is_it holds = subst (λ h. Holds (S.bits h at) v) (is_same h half is_it) holds
+
+    -- One lane of `vpternlogd`.
+    abbrev three_lanes : (table a b c : ℕ) → ℕ
+    three_lanes table a b c =
+        joined size32 (lanes tier) λ k. W.by_table size32 table 8 (lane size32 k a) (lane size32 k b) (lane size32 k c)
+
+    pub picked_holds : (mask : Option ℕ) (old from masks : ℕ) (one other next : Term)
+        → S.picked tier 0 mask one other ≡ some next
+        → ((value : ℕ) → mask ≡ some value → (k : ℕ) → k < lanes tier → lane size32 k masks ≡ value)
+        → Holds one old → Holds other from
+        → Holds next (three_lanes picking old from masks)
+    picked_holds none old from masks one other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.bits h other) next is_it is_mask holds more =
+        let two = when_some (eqb h half) _ _ is_it in
+        let there = same_half h half other from two.0 more in
+        subst (λ term. Holds term (three_lanes picking old from masks)) two.1 λ k p is_in is_bit.
+          ap (λ n. has_bit n p) (lane-joined size32 k (lanes tier) _ is_in)
+          ∙ bit-mod 32 _ p is_bit
+          ∙ picked_bit (lane size32 k old) (lane size32 k from) (lane size32 k masks) p (lane-lt size32 k old)
+            (lane-lt size32 k from) (lane-lt size32 k masks) is_bit
+          ∙ (λ t. cond (has_bit (is_mask mask refl k is_in t) p) (there k p is_in is_bit t) (holds k p is_in is_bit t))
+          ∙ sym (chosen_truth (words half k) (has_bit mask p) (other p) (one p))
+    picked_holds (some mask) old from masks S.nothing other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.table _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.raw _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.codes _ _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.scale _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.input _ _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.factor _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.pairs _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.sum _ _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.average _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.total _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) S.nothing next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.table _) next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.raw _) next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.codes _ _) next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.scale _) next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.input _ _) next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.factor _ _ _) next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.pairs _ _ _) next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.sum _ _ _ _) next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.average _ _ _) next is_it is_mask holds more = absurd grind_qf
+    picked_holds (some mask) old from masks (S.bits half one) (S.total _ _ _) next is_it is_mask holds more = absurd grind_qf
+
+    pub merged_holds : (mask : Option ℕ) (old from masks : ℕ) (one other next : Term)
+        → S.kept_or tier 0 mask one other ≡ some next
+        → ((value : ℕ) → mask ≡ some value → (k : ℕ) → k < lanes tier → lane size32 k masks ≡ value)
+        → Holds one old → Holds other from
+        → Holds next (three_lanes merging old from masks)
+    merged_holds none old from masks one other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.bits h other) next is_it is_mask holds more =
+        let two = when_some (eqb h half) _ _ is_it in
+        let there = same_half h half other from two.0 more in
+        subst (λ term. Holds term (three_lanes merging old from masks)) two.1 λ k p is_in is_bit.
+          ap (λ n. has_bit n p) (lane-joined size32 k (lanes tier) _ is_in)
+          ∙ bit-mod 32 _ p is_bit
+          ∙ merged_bit (lane size32 k old) (lane size32 k from) (lane size32 k masks) p (lane-lt size32 k old)
+            (lane-lt size32 k from) (lane-lt size32 k masks) is_bit
+          ∙ (λ t. cond (has_bit (is_mask mask refl k is_in t) p) (holds k p is_in is_bit t || there k p is_in is_bit t)
+              (there k p is_in is_bit t))
+          ∙ (λ t. cond (has_bit mask p) (sym (or_truth (words half k) (one p) (other p)) t) (truth (words half k) (other p)))
+          ∙ sym (chosen_truth (words half k) (has_bit mask p) (or_bit (one p) (other p)) (other p))
+    merged_holds (some mask) old from masks S.nothing other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.table _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.raw _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.codes _ _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.scale _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.input _ _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.factor _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.pairs _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.sum _ _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.average _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.total _ _ _) other next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) S.nothing next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.table _) next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.raw _) next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.codes _ _) next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.scale _) next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.input _ _) next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.factor _ _ _) next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.pairs _ _ _) next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.sum _ _ _ _) next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.average _ _ _) next is_it is_mask holds more = absurd grind_qf
+    merged_holds (some mask) old from masks (S.bits half one) (S.total _ _ _) next is_it is_mask holds more = absurd grind_qf
+
+    pub joined_holds : (a b : ℕ) (one other next : Term)
+        → S.joined_bits tier 0 one other ≡ some next
+        → Holds one a → Holds other b
+        → Holds next (joined size32 (lanes tier) λ k. bit_or (lane size32 k a) (lane size32 k b))
+    joined_holds a b (S.bits half one) (S.bits h other) next is_it holds more =
+        let two = when_some (eqb h half) _ _ is_it in
+        let there = same_half h half other b two.0 more in
+        subst (λ term. Holds term (joined size32 (lanes tier) λ k. bit_or (lane size32 k a) (lane size32 k b))) two.1
+          λ k p is_in is_bit.
+            ap (λ n. has_bit n p) (lane-joined size32 k (lanes tier) _ is_in)
+            ∙ bit-mod 32 _ p is_bit
+            ∙ bit-or (lane size32 k a) (lane size32 k b) p
+            ∙ (λ t. (holds k p is_in is_bit t || there k p is_in is_bit t))
+            ∙ sym (or_truth (words half k) (one p) (other p))
+    joined_holds a b S.nothing other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.table _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.raw _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.codes _ _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.scale _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.input _ _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.factor _ _ _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.pairs _ _ _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.sum _ _ _ _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.average _ _ _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.total _ _ _) other next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) S.nothing next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.table _) next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.raw _) next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.codes _ _) next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.scale _) next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.input _ _) next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.factor _ _ _) next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.pairs _ _ _) next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.sum _ _ _ _) next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.average _ _ _) next is_it holds more = absurd grind_qf
+    joined_holds a b (S.bits half one) (S.total _ _ _) next is_it holds more = absurd grind_qf
+
+    -- ## Tables
+
+    -- Five bits of an index give a digit.
+    five_there : (n : ℕ) (index : ℕ → Bool) → ((j : ℕ) → j < 5 → has_bit n j ≡ index j) → number 5 index ≡ n % 32
+    five_there n index are =
+        number-cong 5 index (λ j. has_bit n (0 + j))
+          (λ j is_in. let same : j ≡ 0 + j = omega in sym (are j is_in) ∙ ap (has_bit n) same)
+        ∙ five_from 0 n ∙ omega
+
+    byte_in_table : (divisor q : ℕ) → q < 64
+        → byte_of (word_in (C.bytes divisor) (q / 4)) (q % 4) ≡ q % 32 / divisor % 3
+    byte_in_table divisor q is_in = go (q % 4) (mod-lt q omega) refl
+      where
+        at : ℕ → ℕ
+        at place = (4 * (q / 4) + place) % 32 / divisor % 3
+        whole : ℕ
+        whole = at 0 + 2 ^ 8 * at 1 + 2 ^ 16 * at 2 + 2 ^ 24 * at 3
+        cut : (a b c d : ℕ) → a < 3 → b < 3 → c < 3 → d < 3 → (place : ℕ) → place < 4
+            → (a + 2 ^ 8 * b + 2 ^ 16 * c + 2 ^ 24 * d) / 2 ^ (8 * place) % 2 ^ 8
+              ≡ cond (eqb place 0) a (cond (eqb place 1) b (cond (eqb place 2) c d))
+        cut a b c d is_a is_b is_c is_d zero _ = omega
+        cut a b c d is_a is_b is_c is_d (suc zero) _ = omega
+        cut a b c d is_a is_b is_c is_d (suc (suc zero)) _ = omega
+        cut a b c d is_a is_b is_c is_d (suc (suc (suc zero))) _ = omega
+        cut a b c d is_a is_b is_c is_d (suc (suc (suc (suc _)))) is_place = absurd omega
+        go : (place : ℕ) → place < 4 → q % 4 ≡ place → byte_of whole (q % 4) ≡ q % 32 / divisor % 3
+        go place is_place is_it =
+            ap (byte_of whole) is_it
+            ∙ cut (at 0) (at 1) (at 2) (at 3) (mod-lt _ omega) (mod-lt _ omega) (mod-lt _ omega) (mod-lt _ omega) place is_place
+            ∙ by place is_place is_it
+          where
+            by : (place : ℕ) → place < 4 → q % 4 ≡ place
+                → cond (eqb place 0) (at 0) (cond (eqb place 1) (at 1) (cond (eqb place 2) (at 2) (at 3)))
+                  ≡ q % 32 / divisor % 3
+            by zero _ is_it = let there : 4 * (q / 4) + 0 ≡ q = omega in ap (λ n. n % 32 / divisor % 3) there
+            by (suc zero) _ is_it = let there : 4 * (q / 4) + 1 ≡ q = omega in ap (λ n. n % 32 / divisor % 3) there
+            by (suc (suc zero)) _ is_it = let there : 4 * (q / 4) + 2 ≡ q = omega in ap (λ n. n % 32 / divisor % 3) there
+            by (suc (suc (suc zero))) _ is_it =
+                let there : 4 * (q / 4) + 3 ≡ q = omega in ap (λ n. n % 32 / divisor % 3) there
+            by (suc (suc (suc (suc _)))) is_place _ = absurd omega
+
+    half_in_table : (low high : Option ℕ) (q : ℕ) → q < 32
+        → half_of (word_in (C.halves low high) (q / 2)) (q % 2) ≡ C.digit low q + 2 ^ 8 * C.digit high q
+    half_in_table low high q is_in = go (q % 2) (mod-lt q omega) refl
+      where
+        digit-lt : (divisor : Option ℕ) (n : ℕ) → C.digit divisor n < 3
+        digit-lt none n = omega
+        digit-lt (some divisor) n = mod-lt _ omega
+        at : ℕ → ℕ
+        at place = C.digit low (2 * (q / 2) + place) + 2 ^ 8 * C.digit high (2 * (q / 2) + place)
+        small : (place : ℕ) → at place < 2 ^ 16
+        small place = omega (digit-lt low (2 * (q / 2) + place), digit-lt high (2 * (q / 2) + place))
+        cut : (a b : ℕ) → a < 2 ^ 16 → b < 2 ^ 16 → (place : ℕ) → place < 2
+            → (a + 2 ^ 16 * b) / 2 ^ (16 * place) % 2 ^ 16 ≡ cond (eqb place 0) a b
+        cut a b is_a is_b zero _ = omega
+        cut a b is_a is_b (suc zero) _ = omega
+        cut a b is_a is_b (suc (suc _)) is_place = absurd omega
+        go : (place : ℕ) → place < 2 → q % 2 ≡ place
+            → half_of (at 0 + 2 ^ 16 * at 1) (q % 2) ≡ C.digit low q + 2 ^ 8 * C.digit high q
+        go place is_place is_it =
+            ap (half_of (at 0 + 2 ^ 16 * at 1)) is_it ∙ cut (at 0) (at 1) (small 0) (small 1) place is_place
+            ∙ by place is_place is_it
+          where
+            by : (place : ℕ) → place < 2 → q % 2 ≡ place
+                → cond (eqb place 0) (at 0) (at 1) ≡ C.digit low q + 2 ^ 8 * C.digit high q
+            by zero _ is_it =
+                let there : 2 * (q / 2) + 0 ≡ q = omega in ap (λ n. C.digit low n + 2 ^ 8 * C.digit high n) there
+            by (suc zero) _ is_it =
+                let there : 2 * (q / 2) + 1 ≡ q = omega in ap (λ n. C.digit low n + 2 ^ 8 * C.digit high n) there
+            by (suc (suc _)) is_place _ = absurd omega
+
+    abbrev bytes_looked : (v tables : ℕ) → ℕ
+    bytes_looked v tables = joined size8 64 λ k. lane size8 (lane size8 k v % 64) tables
+
+    abbrev halves_looked : (v tables : ℕ) → ℕ
+    halves_looked v tables = joined size16 32 λ k. lane size16 (lane size16 k v % 32) tables
+
+    pub byte_found : (v tables : ℕ) (n half : ℕ) (at : ℕ → Bit) (divisor : ℕ)
+        → lanes tier ≡ 16
+        → table_at n ≡ C.bytes divisor
+        → Holds (S.bits half at) v → Holds (S.table n) tables
+        → Holds (S.bits half λ p. S.of_third divisor (λ j. at (8 * (p / 8) + j)) (p % 8)) (bytes_looked v tables)
+    byte_found v tables n half at divisor is_wide is_table holds are k p is_in is_bit =
+        let place : ℕ = 4 * k + p / 8 in
+        let q : ℕ = lane size8 place v % 64 in
+        let is_place : place < 64 = omega in
+        let is_q : q < 64 = mod-lt _ omega in
+        let there : lane size8 q tables ≡ q % 32 / divisor % 3 =
+          (let split : q ≡ 4 * (q / 4) + q % 4 = omega in ap (λ q. lane size8 q tables) split)
+          ∙ sym (lane-lane size8 size32 4 (q % 4) (q / 4) tables refl (mod-lt q omega))
+          ∙ is_byte_of _ (q % 4)
+          ∙ ap (λ word. byte_of word (q % 4)) (are (q / 4) omega ∙ ap (λ t. word_in t (q / 4)) is_table)
+          ∙ byte_in_table divisor q is_q in
+        let index = five_there (lane size8 place v) (λ j. truth (words half k) (at (8 * (p / 8) + j))) λ j is_j.
+          (let is_at : 8 * (p / 8) + j < 32 = omega in
+            let one : (8 * (p / 8) + j) / 8 ≡ p / 8 = omega in
+            let other : (8 * (p / 8) + j) % 8 ≡ j = omega in
+            (λ t. has_bit (lane size8 (4 * k + sym one t) v) (sym other t))
+            ∙ sym (in_bytes k (8 * (p / 8) + j) v is_at) ∙ holds k (8 * (p / 8) + j) is_in is_at) in
+        let less : lane size8 place v < 2 ^ 8 = lane-lt size8 place v in
+        let low : q % 32 ≡ lane size8 place v % 32 = omega in
+        in_bytes k p _ is_bit
+        ∙ ap (λ n. has_bit n (p % 8)) (lane-joined size8 place 64 _ is_place)
+        ∙ bit-mod 8 _ (p % 8) omega
+        ∙ ap (λ n. has_bit n (p % 8)) (there ∙ ap (λ m. m / divisor % 3) (low ∙ sym index))
+
+    pub half_found : (v tables : ℕ) (n half : ℕ) (at : ℕ → Bit) (low high : Option ℕ)
+        → lanes tier ≡ 16
+        → table_at n ≡ C.halves low high
+        → Holds (S.bits half at) v → Holds (S.table n) tables
+        → Holds
+            (S.bits half λ p. S.looked_up (cond (ltb (p % 16) 8) low high) (λ j. at (16 * (p / 16) + j)) (p % 8))
+            (halves_looked v tables)
+    half_found v tables n half at low high is_wide is_table holds are k p is_in is_bit =
+        let place : ℕ = 2 * k + p / 16 in
+        let q : ℕ = lane size16 place v % 32 in
+        let is_place : place < 32 = omega in
+        let is_q : q < 32 = mod-lt _ omega in
+        let there : lane size16 q tables ≡ C.digit low q + 2 ^ 8 * C.digit high q =
+          (let split : q ≡ 2 * (q / 2) + q % 2 = omega in ap (λ q. lane size16 q tables) split)
+          ∙ sym (lane-lane size16 size32 2 (q % 2) (q / 2) tables refl (mod-lt q omega))
+          ∙ is_half_of _ (q % 2)
+          ∙ ap (λ word. half_of word (q % 2)) (are (q / 2) omega ∙ ap (λ t. word_in t (q / 2)) is_table)
+          ∙ half_in_table low high q is_q in
+        let index = five_there (lane size16 place v) (λ j. truth (words half k) (at (16 * (p / 16) + j))) λ j is_j.
+          (let is_at : 16 * (p / 16) + j < 32 = omega in
+            let one : (16 * (p / 16) + j) / 16 ≡ p / 16 = omega in
+            let other : (16 * (p / 16) + j) % 16 ≡ j = omega in
+            (λ t. has_bit (lane size16 (2 * k + sym one t) v) (sym other t))
+            ∙ sym (in_halves k (16 * (p / 16) + j) v is_at) ∙ holds k (16 * (p / 16) + j) is_in is_at) in
+        in_halves k p _ is_bit
+        ∙ ap (λ n. has_bit n (p % 16)) (lane-joined size16 place 32 _ is_place)
+        ∙ bit-mod 16 _ (p % 16) omega
+        ∙ ap (λ n. has_bit n (p % 16)) there
+        ∙ digits (ltb (p % 16) 8) refl low high q (λ j. at (16 * (p / 16) + j)) index
+      where
+        digit-lt : (divisor : Option ℕ) (n : ℕ) → C.digit divisor n < 4
+        digit-lt none n = omega
+        digit-lt (some divisor) n = let it : n / divisor % 3 < 3 = mod-lt _ omega in omega
+        looked : (divisor : Option ℕ) (index : ℕ → Bit) (m place : ℕ)
+            → number 5 (λ j. truth (words half k) (index j)) ≡ m
+            → truth (words half k) (S.looked_up divisor index place) ≡ has_bit (C.digit divisor m) place
+        looked none index m place _ = sym (bit-past 0 0 place omega omega)
+        looked (some divisor) index m place is_m = ap (λ m. has_bit (m / divisor % 3) place) is_m
+        digits : (is_low : Bool) → ltb (p % 16) 8 ≡ is_low
+            → (low high : Option ℕ) (q : ℕ) (index : ℕ → Bit) → number 5 (λ j. truth (words half k) (index j)) ≡ q
+            → has_bit (C.digit low q + 2 ^ 8 * C.digit high q) (p % 16)
+              ≡ truth (words half k) (S.looked_up (cond is_low low high) index (p % 8))
+        digits true is_low low high q index is_q =
+            let less : p % 16 < 8 = is_less _ _ is_low in
+            let same : p % 16 ≡ p % 8 = omega in
+            let fits : C.digit low q < 2 ^ 8 = omega (digit-lt low q) in
+            sym (bit-mod 8 _ (p % 16) less)
+            ∙ (λ t. has_bit (cut (C.digit low q) (C.digit high q) fits t) (same t))
+            ∙ sym (looked low index q (p % 8) is_q)
+          where
+            cut : (a b : ℕ) → a < 2 ^ 8 → (a + 2 ^ 8 * b) % 2 ^ 8 ≡ a
+            cut a b is_a = omega
+        digits false is_high low high q index is_q =
+            let more : 8 ≤ p % 16 = grind_qf only is_high in
+            let same : p % 16 ≡ p % 8 + 8 = omega in
+            let fits : C.digit low q < 2 ^ 8 = omega (digit-lt low q) in
+            ap (has_bit _) same
+            ∙ sym (bit-right 8 _ (p % 8))
+            ∙ ap (λ n. has_bit n (p % 8)) (cut (C.digit low q) (C.digit high q) fits)
+            ∙ sym (looked high index q (p % 8) is_q)
+          where
+            cut : (a b : ℕ) → a < 2 ^ 8 → (a + 2 ^ 8 * b) / 2 ^ 8 ≡ b
+            cut a b is_a = omega
+
+    -- ## Names
+
+    pub named_holds : (half step v : ℕ) (term next : Term)
+        → S.named tier 0 half step term ≡ some next → Holds term v → Holds next v
+    named_holds half step v (S.bits h at) next is_it holds =
+        let two = when_some (eqb h half && all_below 32 λ i. S.is_code_bit (slot tier step (i / 8)) (i % 8) (at i))
+          (S.codes half step) next is_it in
+        let tests = both _ _ two.0 in
+        let there = same_half h half at v tests.0 holds in
+        subst (λ term. Holds term v) two.1 λ k place is_in is_place.
+          equal_bits 8 _ _ (mod-lt _ omega) (small (code-lt (words half k) (slot tier step place))) λ i is_i.
+            (let is_at : 8 * place + i < 32 = omega in
+              let one : (8 * place + i) / 8 ≡ place = omega in
+              let other : (8 * place + i) % 8 ≡ i = omega in
+              let same : i + 8 * place ≡ 8 * place + i = omega in
+              ap (λ n. has_bit n i) (sym (is_byte_of _ place))
+              ∙ part size8 place (lane size32 k v) i is_i
+              ∙ ap (has_bit (lane size32 k v)) same
+              ∙ there k (8 * place + i) is_in is_at
+              ∙ code_truth (words half k) (slot tier step ((8 * place + i) / 8)) ((8 * place + i) % 8) (at (8 * place + i))
+                (holds_below 32 (λ i. S.is_code_bit (slot tier step (i / 8)) (i % 8) (at i)) tests.1 (8 * place + i) is_at)
+              ∙ λ t. has_bit (code_in (words half k) (slot tier step (one t))) (other t))
+      where
+        small : {n : ℕ} → n < 4 → n < 2 ^ 8
+        small is_small = omega
+    named_holds half step v S.nothing next is_it holds = absurd grind_qf
+    named_holds half step v (S.table _) next is_it holds = absurd grind_qf
+    named_holds half step v (S.raw _) next is_it holds = absurd grind_qf
+    named_holds half step v (S.codes _ _) next is_it holds = absurd grind_qf
+    named_holds half step v (S.scale _) next is_it holds = absurd grind_qf
+    named_holds half step v (S.input _ _) next is_it holds = absurd grind_qf
+    named_holds half step v (S.factor _ _ _) next is_it holds = absurd grind_qf
+    named_holds half step v (S.pairs _ _ _) next is_it holds = absurd grind_qf
+    named_holds half step v (S.sum _ _ _ _) next is_it holds = absurd grind_qf
+    named_holds half step v (S.average _ _ _) next is_it holds = absurd grind_qf
+    named_holds half step v (S.total _ _ _) next is_it holds = absurd grind_qf
+
+    word-lt : (half k j : ℕ) → words half k j < 2 ^ 16
+    word-lt half k j = mod-lt _ omega
+
+    pub scaled_holds : (value : Option ℕ) (v factors : ℕ) (term next : Term)
+        → S.scaled tier 0 value term ≡ some next
+        → ((n : ℕ) → value ≡ some n → (k : ℕ) → k < lanes tier → lane size32 k factors ≡ n)
+        → Holds term v
+        → Holds next (joined size32 (lanes tier) λ k. on_floats product width32 0 (lane size32 k v) (lane size32 k factors))
+    unfolding mul32
+    scaled_holds none v factors term next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.bits half at) next is_it are holds =
+        let two = when_some (eqb value C.magic && all_below 32 λ i. S.is_half_bit (scale_word tier) i (at i))
+          (S.scale half) next is_it in
+        let tests = both _ _ two.0 in
+        subst (λ term. Holds term
+            (joined size32 (lanes tier) λ k. on_floats product width32 0 (lane size32 k v) (lane size32 k factors))) two.1
+          λ k is_in.
+            let fits = word-lt half k (scale_word tier) in
+            let moved : lane size32 k v ≡ moved_half (words half k (scale_word tier)) =
+              equal_bits 32 _ _ (lane-lt size32 k v) (small _ fits) λ i is_i.
+                holds k i is_in is_i
+                ∙ half_truth (words half k) (scale_word tier) i (at i) fits is_i
+                  (holds_below 32 (λ i. S.is_half_bit (scale_word tier) i (at i)) tests.1 i is_i) in
+            lane-joined size32 k (lanes tier) _ is_in
+            ∙ λ t. on_floats product width32 0 (moved t) ((are value refl k is_in ∙ is_same value C.magic tests.0) t) % 2 ^ 32
+      where
+        small : (n : ℕ) → n < 2 ^ 16 → moved_half n < 2 ^ 32
+        small n is_n = omega
+    scaled_holds (some value) v factors S.nothing next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.table _) next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.raw _) next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.codes _ _) next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.scale _) next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.input _ _) next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.factor _ _ _) next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.pairs _ _ _) next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.sum _ _ _ _) next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.average _ _ _) next is_it are holds = absurd grind_qf
+    scaled_holds (some value) v factors (S.total _ _ _) next is_it are holds = absurd grind_qf
+
+    -- ## Sums
+
+    pub record IsSum (column half v : ℕ) (lists : List ℕ × List ℕ) : Type 0 where
+      pub are : (k : ℕ) → k < lanes tier → lane size32 k v ≡ sums column half k lists.0 lists.1
+
+    zero_words : (t : Table) (value k : ℕ) → value_of t ≡ some value → eqb value 0 ≡ true → word_in t k ≡ 0
+    zero_words (C.same n) value k is_it is_zero = given_by n value is_it ∙ is_same value 0 is_zero
+    zero_words (C.bytes _) value k is_it is_zero = absurd grind_qf
+    zero_words (C.halves _ _) value k is_it is_zero = absurd grind_qf
+
+    pub as_sum_holds : (column half v : ℕ) (term : Term) (lists : List ℕ × List ℕ)
+        → as_sum column half term ≡ some lists → Holds term v → IsSum column half v lists
+    as_sum_holds column half v (S.sum c h starts steps) lists is_it holds =
+        let two = when_some (eqb c column && eqb h half) (starts, steps) lists is_it in
+        let tests = both _ _ two.0 in
+        subst (IsSum column half v) two.1
+          (record { are = λ k is_in. holds k is_in ∙ λ t. sums (is_same c column tests.0 t) (is_same h half tests.1 t) k starts steps })
+    as_sum_holds column half v (S.input c word) lists is_it holds =
+        let two = when_some (eqb c column) ([ word ], []) lists is_it in
+        subst (IsSum column half v) two.1
+          (record { are = λ k is_in.
+            let there : lane size32 k v ≡ inputs column word =
+              holds k is_in ∙ ap (λ c. inputs c word) (is_same c column two.0) in
+            let small : inputs column word < 2 ^ 32 = subst (λ n. n < 2 ^ 32) there (lane-lt size32 k v) in
+            there ∙ plain (inputs column word) small })
+      where
+        plain : (n : ℕ) → n < 2 ^ 32 → n ≡ (n + 0 + 0) % 2 ^ 32
+        plain n is_n = omega
+    as_sum_holds column half v (S.table n) lists is_it holds = go (value_of (table_at n)) refl is_it
+      where
+        go : (found : Option ℕ) → value_of (table_at n) ≡ found
+            → elim found [ none ↦ none | some value ↦ cond (eqb value 0) (some ([], [])) none ] ≡ some lists
+            → IsSum column half v lists
+        go none _ is_it = absurd grind_qf
+        go (some value) is_found is_it =
+            let two = when_some (eqb value 0) ([], []) lists is_it in
+            subst (IsSum column half v) two.1
+              (record { are = λ k is_in. holds k is_in ∙ zero_words (table_at n) value k is_found two.0 })
+    as_sum_holds column half v S.nothing lists is_it holds = absurd grind_qf
+    as_sum_holds column half v (S.raw _) lists is_it holds = absurd grind_qf
+    as_sum_holds column half v (S.bits _ _) lists is_it holds = absurd grind_qf
+    as_sum_holds column half v (S.codes _ _) lists is_it holds = absurd grind_qf
+    as_sum_holds column half v (S.scale _) lists is_it holds = absurd grind_qf
+    as_sum_holds column half v (S.factor _ _ _) lists is_it holds = absurd grind_qf
+    as_sum_holds column half v (S.pairs _ _ _) lists is_it holds = absurd grind_qf
+    as_sum_holds column half v (S.average _ _ _) lists is_it holds = absurd grind_qf
+    as_sum_holds column half v (S.total _ _ _) lists is_it holds = absurd grind_qf
+
+    mod _ (column half k : ℕ) where
+      append_sums : (a b c d : List ℕ)
+          → (sums column half k a b + sums column half k c d) % 2 ^ 32 ≡ sums column half k (a ++ c) (b ++ d)
+      append_sums a b c d =
+          rw (worth-append (inputs column) a c, worth-append (products column half k) b d)
+            (go (worth (inputs column) a) (worth (products column half k) b) (worth (inputs column) c)
+              (worth (products column half k) d))
+        where
+          go : (a b c d : ℕ) → ((a + b) % 2 ^ 32 + (c + d) % 2 ^ 32) % 2 ^ 32 ≡ (a + c + (b + d)) % 2 ^ 32
+          go a b c d = omega
+
+    pub summed_holds : (a b : ℕ) (one other next : Term)
+        → S.summed tier 0 one other ≡ some next → Holds one a → Holds other b
+        → Holds next (joined size32 (lanes tier) λ k. lane size32 k a + lane size32 k b)
+    summed_holds a b (S.sum column half starts steps) other next is_it holds more =
+        go (as_sum column half other) refl is_it
+      where
+        go : (found : Option (List ℕ × List ℕ)) → as_sum column half other ≡ found
+            → elim found [ none ↦ none | some lists ↦ some (S.sum column half (starts ++ lists.0) (steps ++ lists.1)) ] ≡ some next
+            → Holds next (joined size32 (lanes tier) λ k. lane size32 k a + lane size32 k b)
+        go none _ is_it = absurd grind_qf
+        go (some lists) is_found is_it =
+            let there = as_sum_holds column half b other lists is_found more in
+            subst (λ term. Holds term (joined size32 (lanes tier) λ k. lane size32 k a + lane size32 k b))
+              (given_by (S.sum column half (starts ++ lists.0) (steps ++ lists.1)) next is_it) λ k is_in.
+                lane-joined size32 k (lanes tier) _ is_in
+                ∙ (λ t. (holds k is_in t + there.are k is_in t) % 2 ^ 32)
+                ∙ append_sums column half k starts steps lists.0 lists.1
+    summed_holds a b S.nothing other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.table _) other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.raw _) other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.bits _ _) other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.codes _ _) other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.scale _) other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.input _ _) other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.factor _ _ _) other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.pairs _ _ _) other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.average _ _ _) other next is_it holds more = absurd grind_qf
+    summed_holds a b (S.total _ _ _) other next is_it holds more = absurd grind_qf
+
+    pub added_holds : (a b c : ℕ) (old factors other next : Term)
+        → S.added tier 0 old factors other ≡ some next → Holds old a → Holds factors b → Holds other c
+        → Holds next (joined size32 (lanes tier) λ k. lane size32 k a + W.byte_products (lane size32 k b) (lane size32 k c))
+    added_holds a b c old (S.codes half step) (S.input column word) next is_it was are is_input =
+        let two = when_found (eqb word step) _ next is_it in
+        go (as_sum column half old) refl (is_same word step two.0) two.1
+      where
+        go : (found : Option (List ℕ × List ℕ)) → as_sum column half old ≡ found → word ≡ step
+            → elim found [ none ↦ none | some lists ↦ some (S.sum column half lists.0 (step ∷ lists.1)) ] ≡ some next
+            → Holds next (joined size32 (lanes tier) λ k. lane size32 k a + W.byte_products (lane size32 k b) (lane size32 k c))
+        go none _ _ is_it = absurd grind_qf
+        go (some lists) is_found same_step is_it =
+            let there = as_sum_holds column half a old lists is_found was in
+            subst (λ term. Holds term
+                (joined size32 (lanes tier) λ k. lane size32 k a + W.byte_products (lane size32 k b) (lane size32 k c)))
+              (given_by (S.sum column half lists.0 (step ∷ lists.1)) next is_it) λ k is_in.
+                lane-joined size32 k (lanes tier) _ is_in
+                ∙ (λ t. (there.are k is_in t
+                    + (same_products (lane size32 k b) (lane size32 k c)
+                      ∙ quad-cong (byte_of (lane size32 k b)) (code half k step) (lane size32 k c) (λ place is_place. are k place is_in is_place)
+                      ∙ ap (quad (code half k step)) (is_input k is_in ∙ ap (inputs column) same_step)) t) % 2 ^ 32)
+                ∙ plain (worth (inputs column) lists.0) (worth (products column half k) lists.1) (products column half k step)
+          where
+            plain : (a b c : ℕ) → ((a + b) % 2 ^ 32 + c) % 2 ^ 32 ≡ (a + (c + b)) % 2 ^ 32
+            plain a b c = omega
+    added_holds a b c old S.nothing other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.table _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.raw _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.bits _ _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.scale _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.input _ _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.factor _ _ _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.pairs _ _ _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.sum _ _ _ _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.average _ _ _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.total _ _ _) other next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) S.nothing next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.table _) next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.raw _) next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.bits _ _) next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.codes _ _) next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.scale _) next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.factor _ _ _) next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.pairs _ _ _) next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.sum _ _ _ _) next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.average _ _ _) next is_it was are is_input = absurd grind_qf
+    added_holds a b c old (S.codes _ _) (S.total _ _ _) next is_it was are is_input = absurd grind_qf
+
+    -- ## AVX2's sums in 16 bits
+
+    abbrev pairs_added : (a b : ℕ) → ℕ
+    pairs_added a b = joined size16 (halves tier) λ k. lane size16 k a + lane size16 k b
+
+    abbrev pairs_made : (a b : ℕ) → ℕ
+    pairs_made a b = joined size16 16 λ k. on_integers byte_products size16 (lane size16 k a) (lane size16 k b)
+
+    abbrev pairs_widened : (a b : ℕ) → ℕ
+    pairs_widened a b = joined size32 8 λ k. on_integers signed_products size32 (lane size32 k a) (lane size32 k b)
+
+    -- The byte that both ways of cutting give.
+    byte_there : (k j q vector : ℕ) → j < 2 → q < 2
+        → lane size8 q (lane size16 (2 * k + j) vector) ≡ byte_of (lane size32 k vector) (2 * j + q)
+    byte_there k j q vector is_j is_q =
+        lane-lane size8 size16 2 q (2 * k + j) vector refl is_q
+        ∙ ap (λ n. lane size8 n vector) place
+        ∙ sym (lane-lane size8 size32 4 (2 * j + q) k vector refl omega)
+        ∙ is_byte_of _ _
+      where
+        place : 2 * (2 * k + j) + q ≡ 4 * k + (2 * j + q)
+        place = omega
+
+    nothing_more : (n : ℕ) → 0 + n ≡ n
+    nothing_more n = omega
+
+    pub paired_holds : (a b : ℕ) (factors other next : Term)
+        → lanes tier ≡ 8
+        → S.paired tier 0 factors other ≡ some next → Holds factors a → Holds other b → Holds next (pairs_made a b)
+    paired_holds a b (S.codes half step) (S.input column word) next is_narrow is_it are is_input =
+        let two = when_some (eqb word step) (S.pairs column half [ step ]) next is_it in
+        subst (λ term. Holds term (pairs_made a b)) two.1 λ k j is_in is_j.
+          let at_step = is_input k is_in ∙ ap (inputs column) (is_same word step two.0) in
+          let one = λ (q : ℕ) (is_q : q < 2).
+            (let made : lane size8 q (lane size16 (2 * k + j) a) * sign_extended size8 size32 (lane size8 q (lane size16 (2 * k + j) b))
+                ≡ code half k step (2 * j + q) * signed_byte (byte_of (inputs column step) (2 * j + q)) =
+              λ t. (byte_there k j q a is_j is_q ∙ are k (2 * j + q) is_in omega) t
+                * (ap (sign_extended size8 size32) (byte_there k j q b is_j is_q) ∙ signed_same _ (mod-lt _ omega)
+                  ∙ ap (λ word. signed_byte (byte_of word (2 * j + q))) at_step) t in made) in
+          let start : 2 * j + 0 ≡ 2 * j = omega in
+          lane-joined size16 (2 * k + j) 16 _ omega
+          ∙ ap (λ n. nearest true size16 (wrap size32 n) % 2 ^ 16)
+              ((λ t. 0 + one 0 omega t + one 1 omega t)
+              ∙ ap (λ p. 0 + code half k step p * signed_byte (byte_of (inputs column step) p)
+                  + code half k step (2 * j + 1) * signed_byte (byte_of (inputs column step) (2 * j + 1))) start
+              ∙ ap (λ n. n + code half k step (2 * j + 1) * signed_byte (byte_of (inputs column step) (2 * j + 1)))
+                  (nothing_more (code half k step (2 * j) * signed_byte (byte_of (inputs column step) (2 * j)))))
+          ∙ kept_pair (pair column half k j step)
+              (small_pair (code half k step) (inputs column step) j λ place. code-lt (words half k) (slot tier step place))
+          ∙ ap (λ n. n % 2 ^ 16) omega
+    paired_holds a b S.nothing other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.table _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.raw _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.bits _ _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.scale _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.input _ _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.factor _ _ _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.pairs _ _ _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.sum _ _ _ _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.average _ _ _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.total _ _ _) other next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) S.nothing next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.table _) next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.raw _) next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.bits _ _) next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.codes _ _) next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.scale _) next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.factor _ _ _) next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.pairs _ _ _) next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.sum _ _ _ _) next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.average _ _ _) next is_narrow is_it are is_input = absurd grind_qf
+    paired_holds a b (S.codes _ _) (S.total _ _ _) next is_narrow is_it are is_input = absurd grind_qf
+
+    pub more_pairs_holds : (a b : ℕ) (one other next : Term)
+        → S.more_pairs tier 0 one other ≡ some next → Holds one a → Holds other b → Holds next (pairs_added a b)
+    more_pairs_holds a b (S.pairs column half steps) (S.pairs c h more) next is_it holds are =
+        let two = when_some (eqb c column && (eqb h half && leb (length (steps ++ more)) 8))
+          (S.pairs column half (steps ++ more)) next is_it in
+        let tests = both _ _ two.0 in
+        let is_c = is_same c column tests.0 in
+        let is_h = is_same h half (both _ _ tests.1).0 in
+        subst (λ term. Holds term (pairs_added a b)) two.1 λ k j is_in is_j.
+          lane-joined size16 (2 * k + j) (halves tier) _ (half_in tier k j is_in is_j)
+          ∙ (λ t. (holds k j is_in is_j t + (are k j is_in is_j ∙ λ t. worth (pair (is_c t) (is_h t) k j) more % 2 ^ 16) t) % 2 ^ 16)
+          ∙ plain (worth (pair column half k j) steps) (worth (pair column half k j) more)
+          ∙ ap (λ n. n % 2 ^ 16) (sym (worth-append (pair column half k j) steps more))
+      where
+        plain : (a b : ℕ) → (a % 2 ^ 16 + b % 2 ^ 16) % 2 ^ 16 ≡ (a + b) % 2 ^ 16
+        plain a b = omega
+    more_pairs_holds a b S.nothing other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.table _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.raw _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.bits _ _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.codes _ _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.scale _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.input _ _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.factor _ _ _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.sum _ _ _ _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.average _ _ _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.total _ _ _) other next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) S.nothing next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.table _) next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.raw _) next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.bits _ _) next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.codes _ _) next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.scale _) next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.input _ _) next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.factor _ _ _) next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.sum _ _ _ _) next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.average _ _ _) next is_it holds are = absurd grind_qf
+    more_pairs_holds a b (S.pairs _ _ _) (S.total _ _ _) next is_it holds are = absurd grind_qf
+
+    all_small : (column half k j : ℕ) (steps : List ℕ) → length steps ≤ 8
+        → IsSmall (length steps) (worth (pair column half k j) steps)
+    all_small column half k j [] fits = inl omega
+    all_small column half k j (step ∷ steps) fits =
+        let more = small_sum 1 (length steps) (pair column half k j step) (worth (pair column half k j) steps) omega
+          (small_pair (code half k step) (inputs column step) j λ place. code-lt (words half k) (slot tier step place))
+          (all_small column half k j steps omega) in
+        let count : 1 + length steps ≡ suc (length steps) = omega in
+        subst (λ n. IsSmall n (pair column half k j step + worth (pair column half k j) steps)) count more
+
+    pub widened_holds : (value : Option ℕ) (a ones : ℕ) (term next : Term)
+        → lanes tier ≡ 8
+        → S.widened tier 0 value term ≡ some next
+        → ((n : ℕ) → value ≡ some n → (k : ℕ) → k < lanes tier → lane size32 k ones ≡ n)
+        → Holds term a → Holds next (pairs_widened a ones)
+    widened_holds none a ones term next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.pairs column half steps) next is_narrow is_it are holds =
+        let two = when_some (eqb value 0x00010001 && leb (length steps) 8) (S.sum column half [] steps) next is_it in
+        let tests = both _ _ two.0 in
+        let fits : length steps ≤ 8 = grind_qf only (tests.1) in
+        subst (λ term. Holds term (pairs_widened a ones)) two.1 λ k is_in.
+          let one = λ (j : ℕ) (is_j : j < 2).
+            (let made : lane size16 j (lane size32 k ones) ≡ 1 =
+              ap (lane size16 j) (are value refl k is_in ∙ is_same value 0x00010001 tests.0) ∙ is_half_of 0x00010001 j ∙ is_one j is_j in
+              made) in
+          let part = λ (j : ℕ) (is_j : j < 2).
+            (let made : sign_extended size16 size32 (lane size16 j (lane size32 k a)) % 2 ^ 32
+                ≡ worth (pair column half k j) steps % 2 ^ 32 =
+              extended (worth (pair column half k j) steps) _ (length steps) fits (all_small column half k j steps fits)
+                (lane-lane size16 size32 2 j k a refl is_j ∙ holds k j is_in is_j) in made) in
+          let there : lane size32 k (pairs_widened a ones)
+              ≡ (0 + sign_extended size16 size32 (lane size16 0 (lane size32 k a)) * sign_extended size16 size32 1
+                + sign_extended size16 size32 (lane size16 1 (lane size32 k a)) * sign_extended size16 size32 1) % 2 ^ 32 =
+            lane-joined size32 k 8 _ omega
+            ∙ λ t. (0 + sign_extended size16 size32 (lane size16 0 (lane size32 k a)) * sign_extended size16 size32 (one 0 omega t)
+              + sign_extended size16 size32 (lane size16 1 (lane size32 k a)) * sign_extended size16 size32 (one 1 omega t)) % 2 ^ 32 in
+          there
+          ∙ plain _ _ _ _ (part 0 omega) (part 1 omega)
+          ∙ ap (λ n. (0 + n) % 2 ^ 32) (in_order column half k steps)
+      where
+        is_one : (j : ℕ) → j < 2 → half_of 0x00010001 j ≡ 1
+        is_one zero _ = refl
+        is_one (suc zero) _ = refl
+        is_one (suc (suc _)) is_j = absurd omega
+        plain : (a b c d : ℕ) → a % 2 ^ 32 ≡ c % 2 ^ 32 → b % 2 ^ 32 ≡ d % 2 ^ 32
+            → (0 + a * 1 + b * 1) % 2 ^ 32 ≡ (0 + (c + d)) % 2 ^ 32
+        plain a b c d one other = omega
+        in_order : (column half k : ℕ) (steps : List ℕ)
+            → worth (pair column half k 0) steps + worth (pair column half k 1) steps ≡ worth (products column half k) steps
+        in_order column half k [] = refl
+        in_order column half k (step ∷ steps) = omega (in_order column half k steps)
+    widened_holds (some value) a ones S.nothing next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.table _) next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.raw _) next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.bits _ _) next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.codes _ _) next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.scale _) next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.input _ _) next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.factor _ _ _) next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.sum _ _ _ _) next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.average _ _ _) next is_narrow is_it are holds = absurd grind_qf
+    widened_holds (some value) a ones (S.total _ _ _) next is_narrow is_it are holds = absurd grind_qf
+
+    -- ## Whole blocks
+
+    without-worth : (f : ℕ → ℕ) (n : ℕ) (all rest : List ℕ) → without n all ≡ some rest → worth f all ≡ f n + worth f rest
+    without-worth f n [] rest found = absurd grind_qf
+    without-worth f n (first ∷ all) rest found = go (eqb first n) refl (without n all) (without-worth f n all) found
+      where
+        go : (test : Bool) → eqb first n ≡ test
+            → (less : Option (List ℕ)) → ((left : List ℕ) → less ≡ some left → worth f all ≡ f n + worth f left)
+            → cond test (some all) (elim less [ none ↦ none | some less ↦ some (first ∷ less) ]) ≡ some rest
+            → f first + worth f all ≡ f n + worth f rest
+        go true is_it _ _ gives = λ t. f (is_same first n is_it t) + worth f (given_by all rest gives t)
+        go false _ none _ gives = absurd grind_qf
+        go false _ (some less) later gives =
+            let left = given_by (first ∷ less) rest gives in
+            subst (λ rest. f first + worth f all ≡ f n + worth f rest) left (omega (later less refl))
+
+    permuted-worth : (f : ℕ → ℕ) (wanted all : List ℕ) → is_permuted wanted all ≡ true → worth f all ≡ worth f wanted
+    permuted-worth f [] [] _ = refl
+    permuted-worth f [] (_ ∷ _) is_so = absurd grind_qf
+    permuted-worth f (n ∷ wanted) all is_so = go (without n all) refl (permuted-worth f wanted) is_so
+      where
+        go : (less : Option (List ℕ)) → without n all ≡ less
+            → ((rest : List ℕ) → is_permuted wanted rest ≡ true → worth f rest ≡ worth f wanted)
+            → elim less [ none ↦ false | some rest ↦ is_permuted wanted rest ] ≡ true
+            → worth f all ≡ f n + worth f wanted
+        go none _ _ is_so = absurd grind_qf
+        go (some rest) is_rest later is_so = omega (without-worth f n all rest is_rest, later rest is_so)
+
+    pub converted_holds : (block v : ℕ) (term next : Term)
+        → S.converted tier 0 block term ≡ some next → Holds term v
+        → Holds next (joined size32 (lanes tier) λ k. of_float from_integer width32 (lane size32 k v))
+    unfolding cvt32
+    converted_holds block v (S.sum column half starts steps) next is_it holds =
+        let two = when_some (is_permuted [ 32 + block ] starts && is_permuted (steps_of block 8) steps)
+          (S.average column half block) next is_it in
+        let tests = both _ _ two.0 in
+        subst (λ term. Holds term (joined size32 (lanes tier) λ k. of_float from_integer width32 (lane size32 k v))) two.1
+          λ k is_in.
+            lane-joined size32 k (lanes tier) _ is_in
+            ∙ ap (λ n. of_float from_integer width32 n % 2 ^ 32)
+                (holds k is_in
+                ∙ (λ t. (permuted-worth (inputs column) [ 32 + block ] starts tests.0 t
+                    + permuted-worth (products column half k) (steps_of block 8) steps tests.1 t) % 2 ^ 32)
+                ∙ plain (inputs column (32 + block)) (λ step. products column half k (8 * block + step)))
+      where
+        plain : (a : ℕ) (f : ℕ → ℕ)
+            → (a + 0 + (f 7 + (f 6 + (f 5 + (f 4 + (f 3 + (f 2 + (f 1 + (f 0 + 0))))))))) % 2 ^ 32
+              ≡ (a + (0 + f 0 + f 1 + f 2 + f 3 + f 4 + f 5 + f 6 + f 7)) % 2 ^ 32
+        plain a f = omega
+    converted_holds block v S.nothing next is_it holds = absurd grind_qf
+    converted_holds block v (S.table _) next is_it holds = absurd grind_qf
+    converted_holds block v (S.raw _) next is_it holds = absurd grind_qf
+    converted_holds block v (S.bits _ _) next is_it holds = absurd grind_qf
+    converted_holds block v (S.codes _ _) next is_it holds = absurd grind_qf
+    converted_holds block v (S.scale _) next is_it holds = absurd grind_qf
+    converted_holds block v (S.input _ _) next is_it holds = absurd grind_qf
+    converted_holds block v (S.factor _ _ _) next is_it holds = absurd grind_qf
+    converted_holds block v (S.pairs _ _ _) next is_it holds = absurd grind_qf
+    converted_holds block v (S.average _ _ _) next is_it holds = absurd grind_qf
+    converted_holds block v (S.total _ _ _) next is_it holds = absurd grind_qf
+
+    pub multiplied_holds : (a b : ℕ) (one other next : Term)
+        → S.multiplied tier 0 one other ≡ some next → Holds one a → Holds other b
+        → Holds next (joined size32 (lanes tier) λ k. on_floats product width32 0 (lane size32 k a) (lane size32 k b))
+    unfolding mul32
+    multiplied_holds a b (S.scale half) (S.input column word) next is_it holds are =
+        let two = when_some (leb 36 word) (S.factor column half (word - 36)) next is_it in
+        let past : 36 ≤ word = grind_qf only (two.0) in
+        let place : word ≡ 36 + (word - 36) = omega in
+        subst (λ term. Holds term
+            (joined size32 (lanes tier) λ k. on_floats product width32 0 (lane size32 k a) (lane size32 k b))) two.1
+          λ k is_in.
+            lane-joined size32 k (lanes tier) _ is_in
+            ∙ λ t. on_floats product width32 0 (holds k is_in t) ((are k is_in ∙ ap (inputs column) place) t) % 2 ^ 32
+    multiplied_holds a b S.nothing other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.table _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.raw _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.bits _ _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.codes _ _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.input _ _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.factor _ _ _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.pairs _ _ _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.sum _ _ _ _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.average _ _ _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.total _ _ _) other next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) S.nothing next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.table _) next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.raw _) next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.bits _ _) next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.codes _ _) next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.scale _) next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.factor _ _ _) next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.pairs _ _ _) next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.sum _ _ _ _) next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.average _ _ _) next is_it holds are = absurd grind_qf
+    multiplied_holds a b (S.scale _) (S.total _ _ _) next is_it holds are = absurd grind_qf
+
+    pub finished_holds : (a b c : ℕ) (old one other next : Term)
+        → S.finished tier 0 old one other ≡ some next → Holds old a → Holds one b → Holds other c
+        → Holds next (joined size32 (lanes tier) λ k.
+            on_floats (fused false false roles231) width32 (lane size32 k a) (lane size32 k b) (lane size32 k c))
+    unfolding fma32
+    finished_holds a b c (S.total column half blocks) (S.average cc h block) (S.factor ccc hh p) next is_it was is_one is_other =
+        let two = when_some
+          ((eqb cc column && (eqb h half && eqb block blocks)) && ((eqb ccc column && (eqb hh half && eqb p blocks)) && ltb blocks 4))
+          (S.total column half (suc blocks)) next is_it in
+        let tests = both _ _ two.0 in
+        let first = both _ _ tests.0 in
+        let first_rest = both _ _ first.1 in
+        let second = both _ _ tests.1 in
+        let second_two = both _ _ second.0 in
+        let second_rest = both _ _ second_two.1 in
+        let less = is_less blocks 4 second.1 in
+        let group : i ≡ (4 * i + blocks) / 4 = omega in
+        let place : blocks ≡ (4 * i + blocks) % 4 = omega in
+        let next_count : suc (4 * i + blocks) ≡ 4 * i + suc blocks = omega in
+        subst (λ term. Holds term
+            (joined size32 (lanes tier) λ k.
+              on_floats (fused false false roles231) width32 (lane size32 k a) (lane size32 k b) (lane size32 k c))) two.1
+          λ k is_in.
+            lane-joined size32 k (lanes tier) _ is_in
+            ∙ (λ t. on_floats (fused false false roles231) width32 (was k is_in t)
+                ((is_one k is_in
+                  ∙ (λ t. cvt32 (block_sum tier packed input input_row (is_same cc column first.0 t)
+                      (row_of (is_same h half first_rest.0 t) k) (group t) ((is_same block blocks first_rest.1 ∙ place) t)))) t)
+                ((is_other k is_in
+                  ∙ (λ t. factor_at tier packed input input_row (is_same ccc column second_two.0 t)
+                      (row_of (is_same hh half second_rest.0 t) k) (group t) ((is_same p blocks second_rest.1 ∙ place) t))) t)
+              % 2 ^ 32)
+            ∙ ap (sum_after tier packed input input_row column (row_of half k) (get_or to (column * rows tier + row_of half k) 0))
+                next_count
+    finished_holds a b c S.nothing one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.table _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.raw _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.bits _ _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.codes _ _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.scale _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.input _ _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.factor _ _ _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.pairs _ _ _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.sum _ _ _ _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.average _ _ _) one other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) S.nothing other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.table _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.raw _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.bits _ _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.codes _ _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.scale _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.input _ _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.factor _ _ _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.pairs _ _ _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.sum _ _ _ _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.total _ _ _) other next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) S.nothing next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.table _) next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.raw _) next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.bits _ _) next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.codes _ _) next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.scale _) next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.input _ _) next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.pairs _ _ _) next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.sum _ _ _ _) next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.average _ _ _) next is_it was is_one is_other = absurd grind_qf
+    finished_holds a b c (S.total _ _ _) (S.average _ _ _) (S.total _ _ _) next is_it was is_one is_other = absurd grind_qf
+
+    -- ## Looking up, from what the test says
+
+    pub bytes_there : (n v tables : ℕ) (term next : Term)
+        → lanes tier ≡ 16
+        → S.bytes_found tier 0 (some n) term ≡ some next
+        → Holds term v → Holds (S.table n) tables → Holds next (bytes_looked v tables)
+    bytes_there n v tables (S.bits half at) next is_wide is_it holds are = go (table_at n) refl is_it
+      where
+        go : (found : Table) → table_at n ≡ found
+            → elim found [
+                | C.bytes divisor ↦ some (S.bits half λ i. S.of_third divisor (λ j. at (8 * (i / 8) + j)) (i % 8))
+                | _ ↦ none
+              ] ≡ some next
+            → Holds next (bytes_looked v tables)
+        go (C.bytes divisor) is_found is_it =
+            subst (λ term. Holds term (bytes_looked v tables)) (given_by _ next is_it)
+              (byte_found v tables n half at divisor is_wide is_found holds are)
+        go (C.same _) _ is_it = absurd grind_qf
+        go (C.halves _ _) _ is_it = absurd grind_qf
+    bytes_there n v tables S.nothing next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.table _) next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.raw _) next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.codes _ _) next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.scale _) next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.input _ _) next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.factor _ _ _) next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.pairs _ _ _) next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.sum _ _ _ _) next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.average _ _ _) next is_wide is_it holds are = absurd grind_qf
+    bytes_there n v tables (S.total _ _ _) next is_wide is_it holds are = absurd grind_qf
+
+    pub halves_there : (n v tables : ℕ) (term next : Term)
+        → lanes tier ≡ 16
+        → S.halves_found tier 0 (some n) term ≡ some next
+        → Holds term v → Holds (S.table n) tables → Holds next (halves_looked v tables)
+    halves_there n v tables (S.bits half at) next is_wide is_it holds are = go (table_at n) refl is_it
+      where
+        go : (found : Table) → table_at n ≡ found
+            → elim found [
+                | C.halves low high ↦ some (S.bits half λ i.
+                    S.looked_up (cond (ltb (i % 16) 8) low high) (λ j. at (16 * (i / 16) + j)) (i % 8))
+                | _ ↦ none
+              ] ≡ some next
+            → Holds next (halves_looked v tables)
+        go (C.halves low high) is_found is_it =
+            subst (λ term. Holds term (halves_looked v tables)) (given_by _ next is_it)
+              (half_found v tables n half at low high is_wide is_found holds are)
+        go (C.same _) _ is_it = absurd grind_qf
+        go (C.bytes _) _ is_it = absurd grind_qf
+    halves_there n v tables S.nothing next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.table _) next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.raw _) next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.codes _ _) next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.scale _) next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.input _ _) next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.factor _ _ _) next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.pairs _ _ _) next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.sum _ _ _ _) next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.average _ _ _) next is_wide is_it holds are = absurd grind_qf
+    halves_there n v tables (S.total _ _ _) next is_wide is_it holds are = absurd grind_qf
+
+    -- Lanes that are alike.
+    pub written_holds : (column half v there : ℕ) (term next : Term)
+        → S.written tier 0 column half term ≡ some next
+        → ((k : ℕ) → k < lanes tier → lane size32 k there ≡ lane size32 k v)
+        → Holds term v → Holds next there
+    written_holds column half v there (S.total c h blocks) next is_it same holds =
+        let two = when_some (eqb c column && eqb h half) (S.total column half blocks) next is_it in
+        let tests = both _ _ two.0 in
+        subst (λ term. Holds term there) two.1 λ k is_in.
+          same k is_in ∙ holds k is_in ∙ λ t. output (is_same c column tests.0 t) (is_same h half tests.1 t) k blocks
+    written_holds column half v there S.nothing next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.table _) next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.raw _) next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.bits _ _) next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.codes _ _) next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.scale _) next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.input _ _) next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.factor _ _ _) next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.pairs _ _ _) next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.sum _ _ _ _) next is_it same holds = absurd grind_qf
+    written_holds column half v there (S.average _ _ _) next is_it same holds = absurd grind_qf
+
+    -- A constant's lanes, from the table that has them.
+    pub value_there : (n v value : ℕ) → value_of (table_at n) ≡ some value → Holds (S.table n) v
+        → (k : ℕ) → k < lanes tier → lane size32 k v ≡ value
+    value_there n v value is_it holds k is_in = holds k is_in ∙ by (table_at n) is_it
+      where
+        by : (t : Table) → value_of t ≡ some value → word_in t k ≡ value
+        by (C.same found) is_it = given_by found value is_it
+        by (C.bytes _) is_it = absurd grind_qf
+        by (C.halves _ _) is_it = absurd grind_qf

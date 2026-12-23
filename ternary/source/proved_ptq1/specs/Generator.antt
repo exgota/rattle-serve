@@ -1,0 +1,144 @@
+-- The machine code of a plan: `to` is in rdi and rsi, `packed` in rdx and rcx, `input` in r8 and r9.
+-- On the stack are `tables` and its length, `groups` and `input_row`. rax counts the records that are left, and r9 has
+-- the tables. rdx and r8 move along with the records. rcx, rsi, r10 and r11 have 1, 3, 5 and 7 times the distance
+-- between two inputs, in bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from RattleAssembly.Body use Body
+from RattleAssembly.Floats use from_integer
+from RattleAssembly.Notation use
+    Instruction, add, at, below, cmp, imm, imul_imm, jcc, jmp, label, mem, mov, of_floats, prefetcht0, r10, r11, r8, r9,
+    rax, rcx, rdi, rdx, reg, ret, rsi, rsp, shl, size16, size32, size64, size8, sub, vaddress, vand, vfmadd231ps, vmov,
+    vmulps, vor, vpadd, vpbroadcast, vpmaddubsw, vpmaddwd, vpmovsx, vpsll, vpsra, vpsrl, vpunpckh, vpunpckl, vreg,
+    vstore, vzeroupper
+from RattleAssembly.Operands use Address, width32
+from RattleAssembly.State use Register, Size
+from RattleAssembly.Vector use Source
+from RattleAssembly.WideNotation use vpdpbusd, vperm, vpternlogd, wide
+from Rattle.proved_ptq1.specs use Tier, avx2, avx512, input_words, record_words, rows
+use Rattle.proved_ptq1.specs.Schedule as S
+from Rattle.proved_ptq1.specs.Schedule use Constant, Move, Plan, Step, lanes
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub at_tier : Tier → Instruction → Instruction
+at_tier avx2 it = it
+at_tier avx512 it = wide it
+
+-- How to reach an input from the first one: a register, and how often to count it.
+abbrev pub reach : (column : ℕ) → Option (Register × Size)
+reach zero = none
+reach (suc zero) = some (rcx, size8)
+reach (suc (suc zero)) = some (rcx, size16)
+reach (suc (suc (suc zero))) = some (rsi, size8)
+reach (suc (suc (suc (suc zero)))) = some (rcx, size32)
+reach (suc (suc (suc (suc (suc zero))))) = some (r10, size8)
+reach (suc (suc (suc (suc (suc (suc zero)))))) = some (rsi, size16)
+reach (suc (suc (suc (suc (suc (suc (suc zero))))))) = some (r11, size8)
+reach (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) = some (rcx, size64)
+
+abbrev pub at_column : (base : Register) (column offset : ℕ) → Address
+at_column base column offset = record { base = base; index = reach column; offset = offset }
+
+abbrev pub source : Constant → Source
+source (S.held_in register) = vreg register
+source (S.in_tables n) = vaddress (at r9 (4 * (16 * n)))
+
+abbrev pub unpacking : Bool → (to one : ℕ) → Source → Instruction
+unpacking true = vpunpckh size16
+unpacking false = vpunpckl size16
+
+abbrev pub moving : Move → (to from count : ℕ) → Instruction
+moving S.right = vpsrl size32
+moving S.left = vpsll size32
+moving S.right_signed = vpsra size32
+moving S.right_in_halves = vpsrl size16
+moving S.left_in_halves = vpsll size16
+
+-- from where the table's bit is set, and else to
+abbrev pub picking : ℕ
+picking = 0xd8
+
+-- to & table | from
+abbrev pub merging : ℕ
+merging = 0xec
+
+mod _ (tier : Tier) where
+  abbrev pub output_place : (column half : ℕ) → Address
+  output_place column half = at rdi (4 * (column * rows tier + lanes tier * half))
+
+  abbrev pub instruction : Step → (after : List Instruction) → List Instruction
+  instruction (S.read_table register n) after = at_tier tier (vmov register (source (S.in_tables n))) ∷ after
+  instruction (S.read_weights register vector) after =
+      at_tier tier (vmov register (vaddress (at rdx (4 * (lanes tier * vector))))) ∷ after
+  instruction (S.read_scales register) after = vpmovsx size16 register (vaddress (at rdx (4 * 64))) ∷ after
+  instruction (S.unpack register one other is_high) after =
+      at_tier tier (unpacking is_high register one (vreg other)) ∷ after
+  instruction (S.shift move register from count) after = at_tier tier (moving move register from count) ∷ after
+  instruction (S.keep register from mask) after = at_tier tier (vand size32 register from (source mask)) ∷ after
+  instruction (S.pick register from mask) after = vpternlogd register from (source mask) picking ∷ after
+  instruction (S.keep_or register from mask) after = vpternlogd register from (source mask) merging ∷ after
+  instruction (S.either register one other) after = at_tier tier (vor size32 register one (vreg other)) ∷ after
+  instruction (S.look_up_bytes register from table) after = vperm size8 register from (source table) ∷ after
+  instruction (S.look_up_halves register from table) after = vperm size16 register from (source table) ∷ after
+  instruction (S.name_codes _ _ _) after = after
+  instruction (S.make_scale register from factor) after = at_tier tier (vmulps register from (source factor)) ∷ after
+  instruction (S.read_input register column word) after =
+      at_tier tier (vpbroadcast size32 register (vaddress (at_column r8 column (4 * word)))) ∷ after
+  instruction (S.accumulate sum codes input) after = vpdpbusd sum codes (vreg input) ∷ after
+  instruction (S.multiply_pairs register codes input) after = vpmaddubsw register codes (vreg input) ∷ after
+  instruction (S.add_pairs register one other) after = vpadd size16 register one (vreg other) ∷ after
+  instruction (S.widen register from ones) after = vpmaddwd register from (source ones) ∷ after
+  instruction (S.add register one other) after = at_tier tier (vpadd size32 register one (vreg other)) ∷ after
+  instruction (S.convert register from _) after =
+      at_tier tier (of_floats from_integer width32 register (vreg from)) ∷ after
+  instruction (S.make_factor register scale input) after = at_tier tier (vmulps register scale (vreg input)) ∷ after
+  instruction (S.add_product total average factor) after =
+      at_tier tier (vfmadd231ps total average (vreg factor)) ∷ after
+  instruction (S.read_total register column half) after =
+      at_tier tier (vmov register (vaddress (output_place column half))) ∷ after
+  instruction (S.write_total register column half) after =
+      at_tier tier (vstore (output_place column half) register) ∷ after
+  instruction (S.fetch offset) after = prefetcht0 (at rdx offset) ∷ after
+
+  abbrev pub generated : List Step → (after : List Instruction) → List Instruction
+  generated [] after = after
+  generated (step ∷ rest) after = instruction step (generated rest after)
+
+abbrev pub records : ℕ
+records = 0
+
+abbrev pub finish : ℕ
+finish = 1
+
+mod _ (plan : Plan) where
+  abbrev pub to_finish : List Instruction
+  to_finish = generated plan.tier plan.finish (vzeroupper ∷ ret ∷ [])
+
+  -- While records are left, do one.
+  abbrev pub to_records : List Instruction
+  to_records =
+      cmp rax (imm 1)
+      ∷ jcc below finish
+      ∷ generated plan.tier plan.block (
+        add rdx (imm (4 * record_words plan.tier))
+        ∷ add r8 (imm (4 * input_words))
+        ∷ sub rax (imm 1)
+        ∷ jmp records
+        ∷ label finish
+        ∷ to_finish)
+
+  abbrev pub code : List Instruction
+  code =
+      mov rcx (mem (at rsp 32))
+      ∷ imul_imm rsi (reg rcx) 12
+      ∷ imul_imm r10 (reg rcx) 20
+      ∷ imul_imm r11 (reg rcx) 28
+      ∷ shl rcx 2
+      ∷ mov r9 (mem (at rsp 8))
+      ∷ mov rax (mem (at rsp 24))
+      ∷ generated plan.tier plan.start (label records ∷ to_records)
+
+  abbrev pub body : Body
+  body = record { code = code; Claims = Unit }

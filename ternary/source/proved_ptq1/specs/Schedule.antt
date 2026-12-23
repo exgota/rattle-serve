@@ -1,0 +1,479 @@
+-- A schedule is any list of vector steps, in any order and on any registers. `is_valid` runs it on symbols: it knows of
+-- each bit of a vector where in the packed weights it comes from, and decides whether every code meets its input once,
+-- and every block is added in its turn.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.proved_ptq1.specs use Slot, Table, Tier, avx2, avx512, scale_word, slot, table_at
+use Rattle.proved_ptq1.specs as C
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Steps
+
+-- Where a table of constants is.
+pub data Constant : Type 0 where
+  held_in : (register : ℕ) → Constant
+  in_tables : (table : ℕ) → Constant
+
+pub data Move : Type 0 where
+  right : Move
+  left : Move
+  right_signed : Move
+  -- In each 16 bits.
+  right_in_halves : Move
+  left_in_halves : Move
+
+pub data Step : Type 0 where
+  read_table : (register table : ℕ) → Step
+  -- One vector of a record's words.
+  read_weights : (register vector : ℕ) → Step
+  -- AVX2's eight scales, each made 32 bits long.
+  read_scales : (register : ℕ) → Step
+  -- Puts the two words of each of 16 rows side by side.
+  unpack : (register first second : ℕ) (is_high : Bool) → Step
+  shift : Move → (register from count : ℕ) → Step
+  -- The bits that a table has set, and 0 for the others.
+  keep : (register from : ℕ) → Constant → Step
+  -- `from` where the table's bit is set. The other bits stay.
+  pick : (register from : ℕ) → Constant → Step
+  -- Clears the bits that the table does not have, and then sets those of `from`.
+  keep_or : (register from : ℕ) → Constant → Step
+  either : (register first second : ℕ) → Step
+  -- Each byte, or each 16 bits, is looked up by its lowest bits.
+  look_up_bytes : (register from : ℕ) → Constant → Step
+  look_up_halves : (register from : ℕ) → Constant → Step
+  -- No instruction: from here on, the register is known by the codes that it has.
+  name_codes : (register half step : ℕ) → Step
+  make_scale : (register from : ℕ) → Constant → Step
+  -- One word of an input, in all lanes.
+  read_input : (register column word : ℕ) → Step
+  -- sum += the four products of each lane.
+  accumulate : (sum codes input : ℕ) → Step
+  -- The same in parts, for AVX2: products by twos in 16 bits, their sums, and the sums of those by twos.
+  multiply_pairs : (register codes input : ℕ) → Step
+  add_pairs : (register first second : ℕ) → Step
+  widen : (register from : ℕ) → Constant → Step
+  add : (register first second : ℕ) → Step
+  -- A block's whole sum as floats.
+  convert : (register from block : ℕ) → Step
+  make_factor : (register scale input : ℕ) → Step
+  add_product : (total average factor : ℕ) → Step
+  read_total : (register column half : ℕ) → Step
+  write_total : (register column half : ℕ) → Step
+  -- Ask for weights that come later, this many bytes from the record's first one. Changes nothing.
+  fetch : (offset : ℕ) → Step
+
+-- ## What a register holds
+
+pub data Bit : Type 0 where
+  clear : Bit
+  from_word : (word place : ℕ) → Bit
+  -- A bit of a digit in base 3 of the number that five bits have.
+  of_third : (divisor : ℕ) (index : ℕ → Bit) (place : ℕ) → Bit
+  any : Bit → Bit → Bit
+
+-- The number that the first `count` bits have.
+abbrev pub number : (count : ℕ) → (ℕ → Bool) → ℕ
+number zero _ = 0
+number (suc count) is_set = number count is_set + 2 ^ count * cond (is_set count) 1 0
+
+abbrev pub has_bit : (n place : ℕ) → Bool
+has_bit n place = eqb (n / 2 ^ place % 2) 1
+
+abbrev pub truth : (words : ℕ → ℕ) → Bit → Bool
+truth words clear = false
+truth words (from_word word place) = has_bit (words word) place
+truth words (of_third divisor index place) = has_bit (number 5 (λ i. truth words (index i)) / divisor % 3) place
+truth words (any one other) = truth words one || truth words other
+
+pub data Term : Type 0 where
+  nothing : Term
+  table : (index : ℕ) → Term
+  -- A vector of weights as it is in memory, for AVX-512.
+  raw : (vector : ℕ) → Term
+  -- In each lane, 32 bits that come from its row's words. A record's rows are in one half or two.
+  bits : (half : ℕ) (at : ℕ → Bit) → Term
+  codes : (half step : ℕ) → Term
+  scale : (half : ℕ) → Term
+  input : (column word : ℕ) → Term
+  factor : (column half block : ℕ) → Term
+  pairs : (column half : ℕ) (steps : List ℕ) → Term
+  -- The sum of these words of the input and the products of these steps.
+  sum : (column half : ℕ) (starts steps : List ℕ) → Term
+  average : (column half block : ℕ) → Term
+  -- An output after so many more blocks.
+  total : (column half blocks : ℕ) → Term
+
+-- The cells are the places of `to`.
+pub record Held : Type 0 where
+  pub registers : (register : ℕ) → Term
+  pub cells : (column half : ℕ) → Term
+
+abbrev pub hold : (register : ℕ) → Term → Held → Held
+hold register term held = record held {
+  registers = λ other. cond (eqb other register) term (held.registers other);
+}
+
+abbrev pub hold_cell : (column half : ℕ) → Term → Held → Held
+hold_cell column half term held = record held {
+  cells = λ c h. cond (eqb c column && eqb h half) term (held.cells c h);
+}
+
+abbrev pub lanes : Tier → ℕ
+lanes avx2 = 8
+lanes avx512 = 16
+
+-- How many vectors have one number for each of a record's rows.
+abbrev pub vectors : Tier → ℕ
+vectors avx2 = 1
+vectors avx512 = 2
+
+abbrev pub is_wide : Tier → Bool
+is_wide avx2 = false
+is_wide avx512 = true
+
+-- ## Bits
+
+abbrev pub moved : Move → (count : ℕ) → (ℕ → Bit) → ℕ → Bit
+moved right count at i = cond (ltb (i + count) 32) (at (i + count)) clear
+moved left count at i = cond (ltb i count) clear (at (i - count))
+moved right_signed count at i = cond (ltb (i + count) 32) (at (i + count)) (at 31)
+moved right_in_halves count at i = cond (ltb (i % 16 + count) 16) (at (i + count)) clear
+moved left_in_halves count at i = cond (ltb (i % 16) count) clear (at (i - count))
+
+abbrev pub or_bit : Bit → Bit → Bit
+or_bit clear other = other
+or_bit one clear = one
+or_bit one other = any one other
+
+abbrev pub all_below : (count : ℕ) → (ℕ → Bool) → Bool
+all_below zero _ = true
+all_below (suc count) test = test count && all_below count test
+
+abbrev pub is_clear : Bit → Bool
+is_clear clear = true
+is_clear _ = false
+
+abbrev pub is_from : (word place : ℕ) → Bit → Bool
+is_from word place (from_word w p) = eqb w word && eqb p place
+is_from _ _ _ = false
+
+-- Whether this is bit `i` of the code in a slot.
+abbrev pub is_code_bit : Slot → (i : ℕ) → Bit → Bool
+is_code_bit (C.third word lowest divisor) i (of_third d index place) =
+    eqb d divisor && (eqb place i && all_below 5 λ j. is_from word (lowest + j) (index j))
+is_code_bit (C.third _ _ _) _ _ = false
+is_code_bit (C.two a b c d) zero bit = is_from a b bit
+is_code_bit (C.two a b c d) (suc zero) bit = is_from c d bit
+is_code_bit (C.two _ _ _ _) (suc (suc _)) bit = is_clear bit
+
+-- Where a moved half has its bits.
+abbrev pub is_half_bit : (word i : ℕ) → Bit → Bool
+is_half_bit word i bit =
+    cond (ltb i 13) (is_clear bit) (cond (ltb i 28) (is_from word (i - 13) bit)
+      (cond (ltb i 31) (is_clear bit) (is_from word 15 bit)))
+
+abbrev pub looked_up : Option ℕ → (index : ℕ → Bit) (place : ℕ) → Bit
+looked_up none _ _ = clear
+looked_up (some divisor) index place = of_third divisor index place
+
+-- ## Lists of numbers, in any order
+
+abbrev pub without : ℕ → List ℕ → Option (List ℕ)
+without _ [] = none
+without n (first ∷ rest) = cond (eqb first n) (some rest) (
+    elim (without n rest) [ none ↦ none | some less ↦ some (first ∷ less) ])
+
+abbrev pub is_permuted : (wanted found : List ℕ) → Bool
+is_permuted [] [] = true
+is_permuted [] (_ ∷ _) = false
+is_permuted (n ∷ wanted) found =
+    elim (without n found) [ none ↦ false | some rest ↦ is_permuted wanted rest ]
+
+-- The steps of a block, from the last on.
+abbrev pub steps_of : (block count : ℕ) → List ℕ
+steps_of block zero = []
+steps_of block (suc count) = (8 * block + count) ∷ steps_of block count
+
+-- ## Running a schedule
+
+abbrev pub value_of : Table → Option ℕ
+value_of (C.same value) = some value
+value_of _ = none
+
+abbrev pub found_table : Held → Constant → Option ℕ
+found_table _ (in_tables n) = cond (ltb n C.table_count) (some n) none
+found_table held (held_in register) = elim (held.registers register) [ | table n ↦ some n | _ ↦ none ]
+
+abbrev pub found_value : Held → Constant → Option ℕ
+found_value held at = elim (found_table held at) [ none ↦ none | some n ↦ value_of (table_at n) ]
+
+abbrev pub put : (register : ℕ) → Held → Option Term → Option Held
+put _ _ none = none
+put register held (some term) = some (hold register term held)
+
+abbrev pub when : Bool → Option Term → Option Term
+when test term = cond test term none
+
+-- A term as a sum for this output: the words of the input, and the steps.
+abbrev pub as_sum : (column half : ℕ) → Term → Option (List ℕ × List ℕ)
+as_sum column half (sum c h starts steps) = cond (eqb c column && eqb h half) (some (starts, steps)) none
+as_sum column half (input c word) = cond (eqb c column) (some ([ word ], [])) none
+as_sum column half (table n) =
+    elim (value_of (table_at n)) [ none ↦ none | some value ↦ cond (eqb value 0) (some ([], [])) none ]
+as_sum _ _ _ = none
+
+mod _ (tier : Tier) (columns : ℕ) where
+  abbrev pub from_weights : (vector : ℕ) → Term
+  from_weights vector =
+      cond (is_wide tier) (raw vector) (bits 0 λ i. from_word (2 * vector + i / 16) (i % 16))
+
+  abbrev pub unpacked : (is_high : Bool) → (first second : Term) → Option Term
+  unpacked is_high (raw one) (raw other) =
+      some (bits (cond is_high 1 0) λ i. cond (ltb i 16) (from_word one i) (from_word other (i - 16)))
+  unpacked _ _ _ = none
+
+  abbrev pub shifted : Move → (count : ℕ) → Term → Option Term
+  shifted move count (bits half at) = some (bits half (moved move count at))
+  shifted _ _ _ = none
+
+  abbrev pub kept : (mask : Option ℕ) → Term → Option Term
+  kept (some mask) (bits half at) = some (bits half λ i. cond (has_bit mask i) (at i) clear)
+  kept _ _ = none
+
+  abbrev pub picked : (mask : Option ℕ) → (old from : Term) → Option Term
+  picked (some mask) (bits half old) (bits h from) =
+      cond (eqb h half) (some (bits half λ i. cond (has_bit mask i) (from i) (old i))) none
+  picked _ _ _ = none
+
+  abbrev pub kept_or : (mask : Option ℕ) → (old from : Term) → Option Term
+  kept_or (some mask) (bits half old) (bits h from) =
+      cond (eqb h half) (some (bits half λ i. cond (has_bit mask i) (or_bit (old i) (from i)) (from i))) none
+  kept_or _ _ _ = none
+
+  abbrev pub joined_bits : (one other : Term) → Option Term
+  joined_bits (bits half one) (bits h other) =
+      cond (eqb h half) (some (bits half λ i. or_bit (one i) (other i))) none
+  joined_bits _ _ = none
+
+  abbrev pub bytes_found : (table : Option ℕ) → Term → Option Term
+  bytes_found (some n) (bits half at) =
+      elim (table_at n) [
+        | C.bytes divisor ↦ some (bits half λ i. of_third divisor (λ j. at (8 * (i / 8) + j)) (i % 8))
+        | _ ↦ none
+      ]
+  bytes_found _ _ = none
+
+  abbrev pub halves_found : (table : Option ℕ) → Term → Option Term
+  halves_found (some n) (bits half at) =
+      elim (table_at n) [
+        | C.halves low high ↦ some (bits half λ i.
+              looked_up (cond (ltb (i % 16) 8) low high) (λ j. at (16 * (i / 16) + j)) (i % 8))
+        | _ ↦ none
+      ]
+  halves_found _ _ = none
+
+  abbrev pub named : (half step : ℕ) → Term → Option Term
+  named half step (bits h at) =
+      cond (eqb h half && all_below 32 λ i. is_code_bit (slot tier step (i / 8)) (i % 8) (at i)) (some (codes half step))
+        none
+  named _ _ _ = none
+
+  abbrev pub scaled : (factor : Option ℕ) → Term → Option Term
+  scaled (some value) (bits half at) =
+      cond (eqb value C.magic && all_below 32 λ i. is_half_bit (scale_word tier) i (at i)) (some (scale half)) none
+  scaled _ _ = none
+
+  -- An accumulator takes only products for its own output.
+  abbrev pub added : (old factors other : Term) → Option Term
+  added old (codes half step) (input column word) =
+      cond (eqb word step) (
+        elim (as_sum column half old) [
+          none ↦ none
+          | some lists ↦ some (sum column half lists.0 (step ∷ lists.1))
+        ]) none
+  added _ _ _ = none
+
+  abbrev pub paired : (factors other : Term) → Option Term
+  paired (codes half step) (input column word) = cond (eqb word step) (some (pairs column half [ step ])) none
+  paired _ _ = none
+
+  -- Sixteen bits have room for a block's eight.
+  abbrev pub more_pairs : (one other : Term) → Option Term
+  more_pairs (pairs column half steps) (pairs c h more) =
+      cond (eqb c column && (eqb h half && leb (length (steps ++ more)) 8)) (some (pairs column half (steps ++ more))) none
+  more_pairs _ _ = none
+
+  abbrev pub widened : (ones : Option ℕ) → Term → Option Term
+  widened (some value) (pairs column half steps) =
+      cond (eqb value 0x00010001 && leb (length steps) 8) (some (sum column half [] steps)) none
+  widened _ _ = none
+
+  abbrev pub summed : (one other : Term) → Option Term
+  summed (sum column half starts steps) other =
+      elim (as_sum column half other) [
+        none ↦ none
+        | some lists ↦ some (sum column half (starts ++ lists.0) (steps ++ lists.1))
+      ]
+  summed _ _ = none
+
+  abbrev pub converted : (block : ℕ) → Term → Option Term
+  converted block (sum column half starts steps) =
+      cond (is_permuted [ 32 + block ] starts && is_permuted (steps_of block 8) steps) (some (average column half block)) none
+  converted _ _ = none
+
+  abbrev pub multiplied : (one other : Term) → Option Term
+  multiplied (scale half) (input column word) =
+      cond (leb 36 word) (some (factor column half (word - 36))) none
+  multiplied _ _ = none
+
+  -- Blocks go in order.
+  abbrev pub finished : (old one other : Term) → Option Term
+  finished (total column half blocks) (average c h block) (factor cc hh b) =
+      cond ((eqb c column && (eqb h half && eqb block blocks)) && ((eqb cc column && (eqb hh half && eqb b blocks)) && ltb blocks 4))
+        (some (total column half (suc blocks)))
+        none
+  finished _ _ _ = none
+
+  -- A cell takes only its own output.
+  abbrev pub written : (column half : ℕ) → Term → Option Term
+  written column half (total c h blocks) =
+      cond (eqb c column && eqb h half) (some (total column half blocks)) none
+  written _ _ _ = none
+
+  abbrev pub advance : Step → Held → Option Held
+  advance (read_table register n) held = cond (ltb n C.table_count) (some (hold register (table n) held)) none
+  advance (read_weights register vector) held =
+      cond (ltb vector (cond (is_wide tier) 15 8)) (some (hold register (from_weights vector) held)) none
+  advance (read_scales register) held =
+      cond (is_wide tier) none (some (hold register (bits 0 λ i. from_word 16 (cond (ltb i 16) i 15)) held))
+  advance (unpack register first second is_high) held =
+      put register held (unpacked is_high (held.registers first) (held.registers second))
+  advance (shift move register from count) held =
+      put register held (when (ltb count 16) (shifted move count (held.registers from)))
+  advance (keep register from mask) held = put register held (kept (found_value held mask) (held.registers from))
+  advance (pick register from mask) held =
+      put register held (when (is_wide tier) (picked (found_value held mask) (held.registers register) (held.registers from)))
+  advance (keep_or register from mask) held =
+      put register held (when (is_wide tier) (kept_or (found_value held mask) (held.registers register) (held.registers from)))
+  advance (either register one other) held = put register held (joined_bits (held.registers one) (held.registers other))
+  advance (look_up_bytes register from at) held =
+      put register held (when (is_wide tier) (bytes_found (found_table held at) (held.registers from)))
+  advance (look_up_halves register from at) held =
+      put register held (when (is_wide tier) (halves_found (found_table held at) (held.registers from)))
+  advance (name_codes register half step) held = put register held (named half step (held.registers register))
+  advance (make_scale register from at) held = put register held (scaled (found_value held at) (held.registers from))
+  advance (read_input register column word) held =
+      cond (ltb column columns && ltb word C.input_words) (some (hold register (input column word) held)) none
+  advance (accumulate old factors other) held =
+      put old held (when (is_wide tier) (added (held.registers old) (held.registers factors) (held.registers other)))
+  advance (multiply_pairs register factors other) held =
+      put register held (when (not (is_wide tier)) (paired (held.registers factors) (held.registers other)))
+  advance (add_pairs register one other) held =
+      put register held (when (not (is_wide tier)) (more_pairs (held.registers one) (held.registers other)))
+  advance (widen register from ones) held =
+      put register held (when (not (is_wide tier)) (widened (found_value held ones) (held.registers from)))
+  advance (add register one other) held = put register held (summed (held.registers one) (held.registers other))
+  advance (convert register from block) held = put register held (converted block (held.registers from))
+  advance (make_factor register one other) held =
+      put register held (multiplied (held.registers one) (held.registers other))
+  advance (add_product old one other) held =
+      put old held (finished (held.registers old) (held.registers one) (held.registers other))
+  advance (read_total register column half) held =
+      cond (ltb column columns && ltb half (vectors tier)) (some (hold register (held.cells column half) held)) none
+  advance (write_total register column half) held =
+      cond (ltb column columns && ltb half (vectors tier)) (
+        elim (written column half (held.registers register)) [
+          none ↦ none
+          | some term ↦ some (hold_cell column half term held)
+        ]) none
+  advance (fetch _) held = some held
+
+  abbrev pub follow : List Step → Held → Option Held
+  follow [] held = some held
+  follow (step ∷ rest) held =
+      elim (advance step held) [ none ↦ none | some next ↦ follow rest next ]
+
+-- ## Plans
+
+-- Only a record's own steps may read a record. There might be none before and after them.
+abbrev pub reads_record : Step → Bool
+reads_record (read_weights _ _) = true
+reads_record (read_scales _) = true
+reads_record (read_input _ _ _) = true
+reads_record _ = false
+
+abbrev pub are_outside : List Step → Bool
+are_outside [] = true
+are_outside (step ∷ rest) = not (reads_record step) && are_outside rest
+
+-- What a register keeps from one record to the next.
+pub data Kept : Type 0 where
+  a_table : (index : ℕ) → Kept
+  a_total : (column half : ℕ) → Kept
+
+abbrev pub term_of : (blocks : ℕ) → Kept → Term
+term_of _ (a_table n) = table n
+term_of blocks (a_total column half) = total column half blocks
+
+abbrev pub is_total : (column half blocks : ℕ) → Term → Bool
+is_total column half blocks (total c h b) = eqb c column && (eqb h half && eqb b blocks)
+is_total _ _ _ _ = false
+
+abbrev pub is_still : (blocks : ℕ) → Kept → Term → Bool
+is_still _ (a_table n) (table found) = eqb found n
+is_still blocks (a_total column half) term = is_total column half blocks term
+is_still _ (a_table _) _ = false
+
+pub record Plan : Type 0 where
+  pub tier : Tier
+  pub columns : ℕ  -- how many inputs at once
+  pub start : List Step
+  pub block : List Step  -- for one record
+  pub finish : List Step
+  pub registers : List (ℕ × Kept)
+  -- Whether the outputs are in memory between records, and not in registers.
+  pub in_memory : Bool
+
+mod _ (plan : Plan) where
+  abbrev pub at_first : Held
+  at_first = record { registers = λ _. nothing; cells = λ column half. total column half 0 }
+
+  abbrev pub known : (blocks : ℕ) → List (ℕ × Kept) → ℕ → Term
+  known _ [] _ = nothing
+  known blocks (first ∷ rest) register = cond (eqb register first.0) (term_of blocks first.1) (known blocks rest register)
+
+  -- Between records.
+  abbrev pub between : (blocks : ℕ) → Held
+  between blocks = record {
+    registers = known blocks plan.registers;
+    cells = λ column half. cond plan.in_memory (total column half blocks) nothing;
+  }
+
+  abbrev pub are_still : (blocks : ℕ) → List (ℕ × Kept) → Held → Bool
+  are_still _ [] _ = true
+  are_still blocks (first ∷ rest) held = is_still blocks first.1 (held.registers first.0) && are_still blocks rest held
+
+  abbrev pub have_totals : (blocks : ℕ) → Held → Bool
+  have_totals blocks held =
+      all_below plan.columns λ column. all_below (vectors plan.tier) λ half.
+        is_total column half blocks (held.cells column half)
+
+  abbrev pub is_between : (blocks : ℕ) → Held → Bool
+  is_between blocks held =
+      are_still blocks plan.registers held && cond plan.in_memory (have_totals blocks held) true
+
+  abbrev pub leads : List Step → (from : Held) → (Held → Bool) → Bool
+  leads steps from test = elim (follow plan.tier plan.columns steps from) [ none ↦ false | some held ↦ test held ]
+
+  abbrev pub is_valid : Bool
+  is_valid =
+      leb plan.columns 9
+      && (are_outside plan.start
+      && (are_outside plan.finish
+      && (leads plan.start at_first (is_between 0)
+      && (leads plan.block (between 0) (is_between 4)
+      && leads plan.finish (between 0) (have_totals 0)))))

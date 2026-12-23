@@ -1,0 +1,335 @@
+-- Running a schedule on the machine keeps to its run on symbols. Everything here is by induction on the schedule, so it
+-- holds of all of them.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.proved_ptq1.crate.proofs.Bits use
+    bit-and, bit-mod, bit-or, bit-right, equal_bits, five_from, in_bytes, in_halves, left_bit, merged_bit, number-cong,
+    part, picked_bit, right_bit, signed_bit
+from Rattle.proved_ptq1.crate.proofs.Dot use
+    IsSmall, code-lt, extended, is_byte_of, is_half_of, kept_pair, pair_of, quad-cong, same_products, signed_same,
+    small_pair, small_sum
+from Rattle.proved_ptq1.specs use
+    AreTables, Fits, Slot, Table, Tier, avx2, avx512, bit_of, block_sum, byte_of, code_in, cvt32, factor_at, fma32,
+    half_of, input_words, magic, moved_half, mul32, of_half, quad, record_words, result_at, row_word, rows,
+    scale_word, signed_byte, slot, sum_after, sum_of, table_at, table_count, word_in
+use Rattle.proved_ptq1.specs as C
+from Rattle.proved_ptq1.specs.Generator use
+    at_column, at_tier, generated, instruction, merging, moving, output_place, picking, reach, source, unpacking
+use Rattle.proved_ptq1.specs.Schedule as S
+from Rattle.proved_ptq1.specs.Schedule use
+    Bit, Constant, Held, Kept, Move, Plan, Step, Term, advance, all_below, as_sum, follow, has_bit, hold, hold_cell,
+    is_wide, lanes, number, or_bit, steps_of, truth, value_of, vectors, when
+from RattleAssembly.Body use Argument, by_value, passed, shared_slice, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, found_in
+from RattleAssembly.Floats use from_integer, fused, of_float, on_floats, product, roles231
+from RattleAssembly.Machine use Instruction, after_label
+from RattleAssembly.Notation use
+    at, of_floats, vaddress, vand, vfmadd231ps, vmov, vmulps, vor, vpadd, vpbroadcast, vpmaddubsw, vpmaddwd, vpmovsx, vreg,
+    vstore
+from RattleAssembly.Operands use scaled, shifted, sign_extended, width32
+use RattleAssembly.Operands as O
+from RattleAssembly.Proofs.Filling use tabulated
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined, lane-lane, lane-lt
+from RattleAssembly.Proofs.Running use Block, Contents, Job, job, stored, with_area, within
+from RattleAssembly.State use
+    Register, Registers, Size, bits, joined, lane, r10, r11, r8, r9, rcx, rdi, rdx, rsi, set_vector, size16, size32, size64,
+    size8
+from RattleAssembly.Vector use Source, byte_products, nearest, on_integers, signed_products
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.List use get_or, length
+from native.Nat use add_assoc, mod-eq_of_lt, mod-lt, mod-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub AreWords : List ℕ → Type 0
+AreWords all = (j : ℕ) → get_or all j 0 < 2 ^ 32
+
+abbrev pub arguments : (to packed input tables : List ℕ) (groups input_row : ℕ) → List Argument
+arguments to packed input tables groups input_row = [ unique_slice (unsigned size32) to,
+    shared_slice (unsigned size32) packed, shared_slice (unsigned size32) input, shared_slice (unsigned size32) tables,
+    by_value (unsigned size64) groups, by_value (unsigned size64) input_row ]
+
+-- ## What the tests of a step say
+
+pub both : (one two : Bool) → (one && two) ≡ true → (one ≡ true) × (two ≡ true)
+both true true _ = (refl, refl)
+both true false holds = absurd grind_qf
+both false _ holds = absurd grind_qf
+
+pub is_less : (a b : ℕ) → ltb a b ≡ true → a < b
+is_less a b holds = grind_qf only holds
+
+pub is_same : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+is_same a b holds = (eqb-eq-true_iff a b).0 holds
+
+pub when_some : {A : Type 0} (test : Bool) (one other : A)
+    → cond test (some one) none ≡ some other
+    → (test ≡ true) × (one ≡ other)
+when_some true one other holds = (refl, cc only holds)
+when_some false one other holds = absurd grind_qf
+
+pub when_found : {A : Type 0} (test : Bool) (one : Option A) (other : A)
+    → cond test one none ≡ some other
+    → (test ≡ true) × (one ≡ some other)
+when_found true one other holds = (refl, holds)
+when_found false one other holds = absurd grind_qf
+
+pub two_tests : {A : Type 0} (a b x y : ℕ) (one other : A)
+    → cond (ltb a b && ltb x y) (some one) none ≡ some other
+    → (a < b) × (x < y) × (one ≡ other)
+two_tests a b x y one other holds =
+    let (tests, same) = when_some (ltb a b && ltb x y) one other holds in
+    let two = both (ltb a b) (ltb x y) tests in (is_less a b two.0, is_less x y two.1, same)
+
+pub holds_below : (count : ℕ) (test : ℕ → Bool) → all_below count test ≡ true
+    → (k : ℕ) → k < count → test k ≡ true
+holds_below zero test holds k is_in = absurd omega
+holds_below (suc count) test holds k is_in =
+    let two = both _ _ holds in
+    let ways : (k ≡ count) ⊎ (k < count) = omega in
+    elim ways [
+      | inl last ↦ rw last (two.0)
+      | inr before ↦ holds_below count test two.1 k before
+    ]
+
+pub given_by : {A : Type 0} (one other : A) → some one ≡ some other → one ≡ other
+given_by one other it = cc only it
+
+-- The sum of the numbers at these places.
+abbrev pub worth : (ℕ → ℕ) → List ℕ → ℕ
+worth _ [] = 0
+worth f (n ∷ rest) = f n + worth f rest
+
+pub worth-append : (f : ℕ → ℕ) (xs ys : List ℕ) → worth f (xs ++ ys) ≡ worth f xs + worth f ys
+worth-append f [] ys = omega
+worth-append f (x ∷ xs) ys = omega (worth-append f xs ys)
+
+-- ## Moves of bits
+
+abbrev moved_bit : Move → (count : ℕ) → (ℕ → Bool) → ℕ → Bool
+moved_bit S.right count at i = cond (ltb (i + count) 32) (at (i + count)) false
+moved_bit S.left count at i = cond (ltb i count) false (at (i - count))
+moved_bit S.right_signed count at i = cond (ltb (i + count) 32) (at (i + count)) (at 31)
+moved_bit S.right_in_halves count at i = cond (ltb (i % 16 + count) 16) (at (i + count)) false
+moved_bit S.left_in_halves count at i = cond (ltb (i % 16) count) false (at (i - count))
+
+pub chosen_truth : (words : ℕ → ℕ) (test : Bool) (one other : Bit)
+    → truth words (cond test one other) ≡ cond test (truth words one) (truth words other)
+chosen_truth words true one other = refl
+chosen_truth words false one other = refl
+
+pub moved_truth : (words : ℕ → ℕ) (move : Move) (count : ℕ) (at : ℕ → Bit) (i : ℕ)
+    → truth words (S.moved move count at i) ≡ moved_bit move count (λ i. truth words (at i)) i
+moved_truth words S.right count at i = chosen_truth words (ltb (i + count) 32) (at (i + count)) S.clear
+moved_truth words S.left count at i = chosen_truth words (ltb i count) S.clear (at (i - count))
+moved_truth words S.right_signed count at i = chosen_truth words (ltb (i + count) 32) (at (i + count)) (at 31)
+moved_truth words S.right_in_halves count at i = chosen_truth words (ltb (i % 16 + count) 16) (at (i + count)) S.clear
+moved_truth words S.left_in_halves count at i = chosen_truth words (ltb (i % 16) count) S.clear (at (i - count))
+
+chosen_same : (test : Bool) (a b c d : Bool) → (test ≡ true → a ≡ c) → (test ≡ false → b ≡ d)
+    → cond test a b ≡ cond test c d
+chosen_same true a b c d one other = one refl
+chosen_same false a b c d one other = other refl
+
+pub moved_same : (move : Move) (count : ℕ) (f g : ℕ → Bool) (i : ℕ)
+    → ((i : ℕ) → i < 32 → f i ≡ g i) → i < 32
+    → moved_bit move count f i ≡ moved_bit move count g i
+moved_same S.right count f g i alike is_in =
+    chosen_same (ltb (i + count) 32) _ _ _ _ (λ test. alike _ (is_less _ _ test)) (λ _. refl)
+moved_same S.left count f g i alike is_in = chosen_same (ltb i count) _ _ _ _ (λ _. refl) (λ _. alike (i - count) omega)
+moved_same S.right_signed count f g i alike is_in =
+    chosen_same (ltb (i + count) 32) _ _ _ _ (λ test. alike _ (is_less _ _ test)) (λ _. alike 31 omega)
+moved_same S.right_in_halves count f g i alike is_in =
+    chosen_same (ltb (i % 16 + count) 16) _ _ _ _ (λ test. alike (i + count) (omega (is_less _ _ test))) (λ _. refl)
+moved_same S.left_in_halves count f g i alike is_in =
+    chosen_same (ltb (i % 16) count) _ _ _ _ (λ _. refl) (λ _. alike (i - count) omega)
+
+abbrev pub halves : Tier → ℕ
+halves avx2 = 16
+halves avx512 = 32
+
+abbrev quarters : Tier → ℕ
+quarters avx2 = 32
+quarters avx512 = 64
+
+abbrev pub moved_vector : Tier → Move → (count vector : ℕ) → ℕ
+moved_vector tier S.right count v = joined size32 (lanes tier) λ k. shifted O.right size32 (lane size32 k v) count
+moved_vector tier S.left count v = joined size32 (lanes tier) λ k. shifted O.left size32 (lane size32 k v) count
+moved_vector tier S.right_signed count v =
+    joined size32 (lanes tier) λ k. shifted O.right_signed size32 (lane size32 k v) count
+moved_vector tier S.right_in_halves count v =
+    joined size16 (halves tier) λ k. shifted O.right size16 (lane size16 k v) count
+moved_vector tier S.left_in_halves count v =
+    joined size16 (halves tier) λ k. shifted O.left size16 (lane size16 k v) count
+
+pub half_in : (tier : Tier) (k q : ℕ) → k < lanes tier → q < 2 → 2 * k + q < halves tier
+half_in avx2 k q is_in is_half = omega
+half_in avx512 k q is_in is_half = omega
+
+pub moved_there : (tier : Tier) (move : Move) (count v k i : ℕ) → k < lanes tier → i < 32
+    → has_bit (lane size32 k (moved_vector tier move count v)) i ≡ moved_bit move count (has_bit (lane size32 k v)) i
+moved_there tier S.right count v k i is_in is_bit =
+    ap (λ n. has_bit n i) (lane-joined size32 k (lanes tier) _ is_in) ∙ right_bit 32 count _ i (lane-lt size32 k v) is_bit
+moved_there tier S.left count v k i is_in is_bit =
+    ap (λ n. has_bit n i) (lane-joined size32 k (lanes tier) _ is_in) ∙ left_bit 32 count _ i is_bit
+moved_there tier S.right_signed count v k i is_in is_bit =
+    ap (λ n. has_bit n i) (lane-joined size32 k (lanes tier) _ is_in) ∙ signed_bit count _ i (lane-lt size32 k v) is_bit
+moved_there tier S.right_in_halves count v k i is_in is_bit =
+    in_halves k i _ is_bit
+    ∙ ap (λ n. has_bit n (i % 16)) (lane-joined size16 (2 * k + i / 16) (halves tier) _ (half_in tier k (i / 16) is_in omega))
+    ∙ right_bit 16 count _ (i % 16) (lane-lt size16 _ v) omega
+    ∙ chosen_same (ltb (i % 16 + count) 16) _ _ _ _
+        (λ test.
+          let less : i % 16 + count < 16 = is_less _ _ test in
+          let there : i + count < 32 = omega in
+          let one : (i + count) / 16 ≡ i / 16 = omega in
+          let other : (i + count) % 16 ≡ i % 16 + count = omega in
+          sym (in_halves k (i + count) v there ∙ λ t. has_bit (lane size16 (2 * k + one t) v) (other t)))
+        (λ _. refl)
+moved_there tier S.left_in_halves count v k i is_in is_bit =
+    in_halves k i _ is_bit
+    ∙ ap (λ n. has_bit n (i % 16)) (lane-joined size16 (2 * k + i / 16) (halves tier) _ (half_in tier k (i / 16) is_in omega))
+    ∙ left_bit 16 count _ (i % 16) omega
+    ∙ chosen_same (ltb (i % 16) count) _ _ _ _ (λ _. refl)
+        (λ test.
+          let less : count ≤ i % 16 = grind_qf only test in
+          let there : i - count < 32 = omega in
+          let one : (i - count) / 16 ≡ i / 16 = omega in
+          let other : (i - count) % 16 ≡ i % 16 - count = omega in
+          sym (in_halves k (i - count) v there ∙ λ t. has_bit (lane size16 (2 * k + one t) v) (other t)))
+
+pub or_truth : (words : ℕ → ℕ) (one other : Bit) → truth words (or_bit one other) ≡ (truth words one || truth words other)
+or_truth words S.clear other = refl
+or_truth words (S.from_word w p) S.clear = go _
+  where
+    go : (b : Bool) → b ≡ (b || false)
+    go true = refl
+    go false = refl
+or_truth words (S.of_third d index p) S.clear = go _
+  where
+    go : (b : Bool) → b ≡ (b || false)
+    go true = refl
+    go false = refl
+or_truth words (S.any a b) S.clear = go _
+  where
+    go : (b : Bool) → b ≡ (b || false)
+    go true = refl
+    go false = refl
+or_truth words (S.from_word _ _) (S.from_word _ _) = refl
+or_truth words (S.from_word _ _) (S.of_third _ _ _) = refl
+or_truth words (S.from_word _ _) (S.any _ _) = refl
+or_truth words (S.of_third _ _ _) (S.from_word _ _) = refl
+or_truth words (S.of_third _ _ _) (S.of_third _ _ _) = refl
+or_truth words (S.of_third _ _ _) (S.any _ _) = refl
+or_truth words (S.any _ _) (S.from_word _ _) = refl
+or_truth words (S.any _ _) (S.of_third _ _ _) = refl
+or_truth words (S.any _ _) (S.any _ _) = refl
+
+-- ## What names say
+
+clear_truth : (words : ℕ → ℕ) (bit : Bit) → S.is_clear bit ≡ true → truth words bit ≡ false
+clear_truth words S.clear _ = refl
+clear_truth words (S.from_word _ _) holds = absurd grind_qf
+clear_truth words (S.of_third _ _ _) holds = absurd grind_qf
+clear_truth words (S.any _ _) holds = absurd grind_qf
+
+from_truth : (words : ℕ → ℕ) (word place : ℕ) (bit : Bit) → S.is_from word place bit ≡ true
+    → truth words bit ≡ has_bit (words word) place
+from_truth words word place (S.from_word w p) holds =
+    let two = both _ _ holds in λ t. has_bit (words (is_same w word two.0 t)) (is_same p place two.1 t)
+from_truth words word place S.clear holds = absurd grind_qf
+from_truth words word place (S.of_third _ _ _) holds = absurd grind_qf
+from_truth words word place (S.any _ _) holds = absurd grind_qf
+
+pub code_truth : (words : ℕ → ℕ) (slot : Slot) (i : ℕ) (bit : Bit) → S.is_code_bit slot i bit ≡ true
+    → truth words bit ≡ has_bit (code_in words slot) i
+code_truth words (C.third word lowest divisor) i (S.of_third d index place) holds =
+    let one = both _ _ holds in
+    let two = both _ _ one.1 in
+    let five : number 5 (λ j. truth words (index j)) ≡ words word / 2 ^ lowest % 32 =
+      number-cong 5 (λ j. truth words (index j)) (λ j. has_bit (words word) (lowest + j))
+        (λ j is_in. from_truth words word (lowest + j) (index j)
+          (holds_below 5 (λ j. S.is_from word (lowest + j) (index j)) two.1 j is_in))
+      ∙ five_from lowest (words word) in
+    λ t. has_bit (five t / is_same d divisor one.0 t % 3) (is_same place i two.0 t)
+code_truth words (C.third _ _ _) i S.clear holds = absurd grind_qf
+code_truth words (C.third _ _ _) i (S.from_word _ _) holds = absurd grind_qf
+code_truth words (C.third _ _ _) i (S.any _ _) holds = absurd grind_qf
+code_truth words (C.two a b c d) zero bit holds =
+    from_truth words a b bit holds ∙ go (words a / 2 ^ b % 2) (words c / 2 ^ d % 2) (mod-lt _ omega)
+  where
+    go : (one other : ℕ) → one < 2 → eqb one 1 ≡ has_bit (one + 2 * other) 0
+    go one other is_bit = let same : (one + 2 * other) / 2 ^ 0 % 2 ≡ one = omega in rw same refl
+code_truth words (C.two a b c d) (suc zero) bit holds =
+    from_truth words c d bit holds
+    ∙ go (words a / 2 ^ b % 2) (words c / 2 ^ d % 2) (mod-lt _ omega) (mod-lt _ omega)
+  where
+    go : (one other : ℕ) → one < 2 → other < 2 → eqb other 1 ≡ has_bit (one + 2 * other) 1
+    go one other is_bit is_other = let same : (one + 2 * other) / 2 ^ 1 % 2 ≡ other = omega in rw same refl
+code_truth words (C.two a b c d) (suc (suc i)) bit holds =
+    clear_truth words bit holds
+    ∙ sym (Rattle.proved_ptq1.crate.proofs.Bits.bit-past 2 _ (suc (suc i)) (code-lt words (C.two a b c d)) omega)
+
+half_bits : (n i : ℕ) → n < 2 ^ 16 → i < 32
+    → moved_half n / 2 ^ i % 2
+      ≡ cond (ltb i 13) 0 (cond (ltb i 28) (n / 2 ^ (i - 13) % 2) (cond (ltb i 31) 0 (cond (ltb i 32) (n / 2 ^ 15 % 2) 0)))
+half_bits n zero is_half _ = omega
+half_bits n (suc zero) is_half _ = omega
+half_bits n (suc (suc zero)) is_half _ = omega
+half_bits n (suc (suc (suc zero))) is_half _ = omega
+half_bits n (suc (suc (suc (suc zero)))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc zero))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc zero)))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc zero))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))))))))))))))))))) is_half _ = omega
+half_bits n (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc i)))))))))))))))))))))))))))))))) _ is_in = absurd omega
+
+pub half_truth : (words : ℕ → ℕ) (word i : ℕ) (bit : Bit) → words word < 2 ^ 16 → i < 32 → S.is_half_bit word i bit ≡ true
+    → truth words bit ≡ has_bit (moved_half (words word)) i
+half_truth words word i bit is_word is_in holds =
+    go (ltb i 13) refl (ltb i 28) refl (ltb i 31) refl holds
+  where
+    n : ℕ
+    n = words word
+    last : ltb i 32 ≡ true
+    last = grind
+    bit_is : {bit : ℕ}
+        → cond (ltb i 13) 0 (cond (ltb i 28) (n / 2 ^ (i - 13) % 2) (cond (ltb i 31) 0 (cond (ltb i 32) (n / 2 ^ 15 % 2) 0))) ≡ bit
+        → has_bit (moved_half n) i ≡ eqb bit 1
+    bit_is it = ap (λ m. eqb m 1) (half_bits n i is_word is_in ∙ it)
+    go : (a : Bool) → ltb i 13 ≡ a → (b : Bool) → ltb i 28 ≡ b → (c : Bool) → ltb i 31 ≡ c
+        → cond a (S.is_clear bit) (cond b (S.is_from word (i - 13) bit)
+            (cond c (S.is_clear bit) (S.is_from word 15 bit))) ≡ true
+        → truth words bit ≡ has_bit (moved_half n) i
+    go true is_a _ _ _ _ holds = clear_truth words bit holds ∙ sym (bit_is {bit = 0} (rw is_a refl))
+    go false is_a true is_b _ _ holds = from_truth words word (i - 13) bit holds ∙ sym (bit_is (rw (is_a, is_b) refl))
+    go false is_a false is_b true is_c holds = clear_truth words bit holds ∙ sym (bit_is {bit = 0} (rw (is_a, is_b, is_c) refl))
+    go false is_a false is_b false is_c holds = from_truth words word 15 bit holds ∙ sym (bit_is (rw (is_a, is_b, is_c, last) refl))

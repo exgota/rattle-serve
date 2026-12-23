@@ -1,0 +1,243 @@
+-- The contract of a kernel. It says nothing of vectors, registers or schedules.
+
+pub mod Schedule
+pub mod Generator
+pub mod Plans
+pub mod Whole
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Floats use first_nan, from_integer, fused, of_float, on_floats, product, roles231, value
+from RattleAssembly.Operands use width32
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use binary32, is_nan
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Floats. Numbers are the bits of an `f32`, so that this also fixes which NaN a result is.
+
+-- A signed integer as the nearest float.
+unfoldable pub cvt32 : ℕ → ℕ
+cvt32 a = of_float from_integer width32 a % 2 ^ 32
+
+-- A product, rounded once.
+unfoldable pub mul32 : (a b : ℕ) → ℕ
+mul32 a b = on_floats product width32 0 a b % 2 ^ 32
+
+-- a * b + old, rounded once.
+unfoldable pub fma32 : (old a b : ℕ) → ℕ
+fma32 old a b = on_floats (fused false false roles231) width32 old a b % 2 ^ 32
+
+abbrev pub is_nan_f32 : ℕ → Bool
+is_nan_f32 a = is_nan (value width32 a)
+
+abbrev pub quiet_bits : ℕ → ℕ
+quiet_bits a = to_bits binary32 (first_nan [ value width32 a ]) % 2 ^ 32
+
+-- 2 ^ 112
+abbrev pub magic : ℕ
+magic = 0x77800000
+
+-- A half's fields, moved to where an `f32` has them.
+abbrev pub moved_half : ℕ → ℕ
+moved_half n = n % 2 ^ 15 * 2 ^ 13 + n / 2 ^ 15 * 2 ^ 31
+
+-- A finite half-precision float as an `f32`. The two exponents count from places that differ by 112, so this is exact,
+-- also for numbers that are subnormal as a half. Halves that are infinite or no number have exponent 31, and here they
+-- would be finite: `IsBlock` refuses them.
+abbrev pub of_half : ℕ → ℕ
+of_half n = mul32 (moved_half n) magic
+
+-- ## Numbers
+
+-- A signed byte, as a number modulo 2 ^ 32.
+abbrev pub signed_byte : ℕ → ℕ
+signed_byte byte = cond (ltb byte 128) byte (byte + (2 ^ 32 - 2 ^ 8))
+
+abbrev pub byte_of : (word place : ℕ) → ℕ
+byte_of word place = word / 2 ^ (8 * place) % 2 ^ 8
+
+abbrev pub half_of : (word place : ℕ) → ℕ
+half_of word place = word / 2 ^ (16 * place) % 2 ^ 16
+
+abbrev pub bit_of : (word place : ℕ) → ℕ
+bit_of word place = word / 2 ^ place % 2
+
+abbrev pub sum_of : (count : ℕ) → (ℕ → ℕ) → ℕ
+sum_of zero _ = 0
+sum_of (suc count) term = sum_of count term + term count
+
+-- ## Packed weights
+
+pub data Tier : Type 0 where
+  avx2 : Tier
+  avx512 : Tier
+
+abbrev pub tier_of : (is_wide : Bool) → Tier
+tier_of true = avx512
+tier_of false = avx2
+
+-- A record has 128 weights of each of its rows, as codes 0, 1 and 2 for -1, 0 and 1, and each row's scale.
+abbrev pub rows : Tier → ℕ
+rows avx2 = 8
+rows avx512 = 32
+
+-- How many words of 32 bits a record has.
+abbrev pub record_words : Tier → ℕ
+record_words avx2 = 68
+record_words avx512 = 240
+
+-- Where a row's 16-bit word `j` is in a record, counted in 16 bits.
+abbrev pub place_of_word : Tier → (row j : ℕ) → ℕ
+place_of_word avx512 row j = 32 * j + (8 * (row % 16 / 4) + 4 * (row / 16) + row % 4)
+place_of_word avx2 row j = cond (ltb j 16) (16 * (j / 2) + 2 * row + j % 2) (128 + row)
+
+-- The word that has a row's scale.
+abbrev pub scale_word : Tier → ℕ
+scale_word avx512 = 14
+scale_word avx2 = 16
+
+abbrev pub row_word : Tier → (packed : List ℕ) (start row j : ℕ) → ℕ
+row_word tier packed start row j =
+    let place = place_of_word tier row j in half_of (get_or packed (start + place / 2) 0) (place % 2)
+
+-- Where a code is in its row's words.
+pub data Slot : Type 0 where
+  -- One of three digits in base 3, which five bits have together.
+  third : (word shift divisor : ℕ) → Slot
+  -- Two bits, the lower one first.
+  two : (low_word low_bit high_word high_bit : ℕ) → Slot
+
+abbrev pub slot_from : (is_third : Bool) (a b c d : ℕ) → Slot
+slot_from true a b c _ = third a b c
+slot_from false a b c d = two a b c d
+
+abbrev pub code_in : (words : ℕ → ℕ) → Slot → ℕ
+code_in words (third word shift divisor) = words word / 2 ^ shift % 32 / divisor % 3
+code_in words (two a b c d) = bit_of (words a) b + 2 * bit_of (words c) d
+
+-- The four codes of a step are at `place` 0 to 3. For AVX-512, 14 words have 42 fields of five bits, and
+-- two more codes are in bits left over. Words 2 * pair and 2 * pair + 1 go together.
+mod _ (place : ℕ) where
+  abbrev outer : (pair divisor : ℕ) → Slot
+  outer pair divisor = third (2 * pair + place / 2) (10 * (place % 2)) divisor
+
+  abbrev middle : (pair : ℕ) → Slot
+  middle pair = third (2 * pair + place / 2) 5 (cond (eqb (place % 2) 0) 1 3)
+
+  abbrev mixed : (pair : ℕ) (rest : Slot) → Slot
+  mixed pair rest = cond (eqb (place % 2) 0) (third (2 * pair + place / 2) 5 9) rest
+
+  abbrev wide_slots : List Slot
+  wide_slots = [
+    mixed 0 (two (place / 2) 15 (2 + place / 2) 15),
+    outer 0 1, outer 0 3, outer 0 9, outer 1 1, outer 1 3, outer 1 9, middle 0,
+    mixed 1 (two (4 + place / 2) 15 (6 + place / 2) 15),
+    outer 2 1, outer 2 3, outer 2 9, outer 3 1, outer 3 3, outer 3 9, middle 1,
+    outer 4 1, outer 4 3, outer 4 9, outer 5 1, outer 5 3, outer 5 9, middle 2,
+    mixed 2 (two (12 + place / 2) 5 (12 + place / 2) 6),
+    outer 6 1, outer 6 3, outer 6 9, middle 3, middle 4,
+    mixed 3 (third (8 + place / 2) 5 9),
+    middle 5,
+    mixed 5 (two (12 + place / 2) 7 (12 + place / 2) 8) ]
+
+-- For AVX2 a code has two bits of its own.
+abbrev pub slot : Tier → (step place : ℕ) → Slot
+slot avx512 step place = get_or (wide_slots place) step (two 0 0 0 0)
+slot avx2 step place =
+    let word = 2 * (step / 4) + place / 2 in
+    let bit = 8 * (place % 2) + 2 * (step % 4) in two word bit word (bit + 1)
+
+-- ## Inputs. Each has 40 words for each record: 32 of four signed bytes, one for each step, then
+-- 4 numbers that its blocks of 32 weights start from, and then the 4 blocks' scales.
+abbrev pub input_words : ℕ
+input_words = 40
+
+-- Four codes times four signed bytes.
+abbrev pub quad : (codes : ℕ → ℕ) (input : ℕ) → ℕ
+quad codes input =
+    codes 0 * signed_byte (byte_of input 0) + codes 1 * signed_byte (byte_of input 1)
+    + codes 2 * signed_byte (byte_of input 2) + codes 3 * signed_byte (byte_of input 3)
+
+mod _ (tier : Tier) (packed input : List ℕ) (input_row column row : ℕ) where
+  abbrev pub input_at : (group word : ℕ) → ℕ
+  input_at group word = get_or input (column * input_row + (group * input_words + word)) 0
+
+  abbrev pub word_at : (group j : ℕ) → ℕ
+  word_at group j = row_word tier packed (group * record_words tier) row j
+
+  abbrev pub product_at : (group step : ℕ) → ℕ
+  product_at group step = quad (λ place. code_in (word_at group) (slot tier step place)) (input_at group step)
+
+  -- The whole sum of 32 products, modulo 2 ^ 32.
+  abbrev pub block_sum : (group block : ℕ) → ℕ
+  block_sum group block =
+      (input_at group (32 + block) + sum_of 8 λ step. product_at group (8 * block + step)) % 2 ^ 32
+
+  abbrev pub factor_at : (group block : ℕ) → ℕ
+  factor_at group block = mul32 (of_half (word_at group (scale_word tier))) (input_at group (36 + block))
+
+  -- One rounding for each block, from the first on.
+  abbrev pub sum_after : (first blocks : ℕ) → ℕ
+  sum_after first zero = first
+  sum_after first (suc block) =
+      fma32 (sum_after first block) (cvt32 (block_sum (block / 4) (block % 4))) (factor_at (block / 4) (block % 4))
+
+-- What the kernel leaves at each place of `to`, where output `row` of input `column` is at column * rows + row. An
+-- output depends on its own row and its own input only, and not on how many inputs there are.
+abbrev pub result_at : Tier → (columns input_row : ℕ) (to packed input : List ℕ) (groups index : ℕ) → ℕ
+result_at tier columns input_row to packed input groups index =
+    cond (ltb (index / rows tier) columns)
+      (sum_after tier packed input input_row (index / rows tier) (index % rows tier) (get_or to index 0) (4 * groups))
+      (get_or to index 0)
+
+-- ## Tables of constants, 16 words each
+
+pub data Table : Type 0 where
+  same : (value : ℕ) → Table
+  -- Byte `i` has a digit of `i % 32` in base 3.
+  bytes : (divisor : ℕ) → Table
+  -- Of 32 words of 16 bits, number `i` has digits of `i` in its low byte and its high one.
+  halves : (low high : Option ℕ) → Table
+
+abbrev pub all_tables : List Table
+all_tables = [
+  same 0x00ff00ff, same 0x01000100, same 0x03000300, same 0x8fffe000, same magic, same 0, same 0x00010001,
+  same 0x03030303, bytes 1, bytes 3, bytes 9, halves (some 1) (some 3), halves (some 9) none, halves none (some 9) ]
+
+abbrev pub table_count : ℕ
+table_count = 14
+
+abbrev pub digit : (divisor : Option ℕ) (n : ℕ) → ℕ
+digit none _ = 0
+digit (some divisor) n = n / divisor % 3
+
+abbrev pub word_in : Table → (k : ℕ) → ℕ
+word_in (same value) _ = value
+word_in (bytes divisor) k =
+    let at = λ (place : ℕ). (4 * k + place) % 32 / divisor % 3 in at 0 + 2 ^ 8 * at 1 + 2 ^ 16 * at 2 + 2 ^ 24 * at 3
+word_in (halves low high) k =
+    let at = λ (place : ℕ). digit low (2 * k + place) + 2 ^ 8 * digit high (2 * k + place) in at 0 + 2 ^ 16 * at 1
+
+abbrev pub table_at : ℕ → Table
+table_at n = get_or all_tables n (same 0)
+
+abbrev pub AreTables : List ℕ → Type 0
+AreTables tables =
+    (16 * table_count ≤ length tables)
+    × ((j : ℕ) → j < 16 * table_count → get_or tables j 0 ≡ word_in (table_at (j / 16)) (j % 16))
+
+abbrev pub Fits : Tier → (columns input_row : ℕ) (to packed input tables : List ℕ) (groups : ℕ) → Type 0
+Fits tier columns input_row to packed input tables groups =
+    (columns * rows tier ≤ length to)
+    × (groups * record_words tier ≤ length packed)
+    × ((column : ℕ) → column < columns → column * input_row + groups * input_words ≤ length input)
+    × AreTables tables
+
+abbrev pub IsProduct : Tier → (columns input_row : ℕ) (to packed input : List ℕ) (groups : ℕ) (result : List ℕ) → Type 0
+IsProduct tier columns input_row to packed input groups result =
+    (index : ℕ) → index < length to
+    → get_or result index 0 ≡ result_at tier columns input_row to packed input groups index

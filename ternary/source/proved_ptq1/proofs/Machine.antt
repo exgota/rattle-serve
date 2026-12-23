@@ -1,0 +1,1076 @@
+-- Running a schedule on the machine keeps to its run on symbols, by induction on the schedule.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.proved_ptq1.crate.proofs.Loads use scales_there, unpacked_holds, weights_holds
+from Rattle.proved_ptq1.crate.proofs.Running use
+    AreWords, arguments, both, given_by, halves, is_less, is_same, moved_vector, two_tests, when_found, when_some
+use Rattle.proved_ptq1.crate.proofs.Terms as T
+from Rattle.proved_ptq1.crate.proofs.Terms use Holds, row_of
+from Rattle.proved_ptq1.specs use
+    Fits, Tier, avx2, avx512, input_words, record_words, result_at, rows, table_at, table_count, word_in
+from Rattle.proved_ptq1.specs.Generator use
+    at_column, at_tier, generated, instruction, merging, moving, output_place, picking, reach, source, unpacking
+use Rattle.proved_ptq1.specs.Schedule as S
+from Rattle.proved_ptq1.specs.Schedule use
+    Constant, Held, Move, Plan, Step, Term, advance, follow, found_table, found_value, hold, hold_cell, is_wide, lanes,
+    reads_record, value_of, vectors
+from RattleAssembly.Body use passed
+from RattleAssembly.Calls use Area, Entry, Passed, area_at, found_in
+from RattleAssembly.Floats use from_integer, fused, of_float, on_floats, product, roles231
+from RattleAssembly.Machine use Instruction, after_label
+from RattleAssembly.Notation use
+    at, of_floats, vaddress, vand, vfmadd231ps, vmov, vmulps, vor, vpadd, vpbroadcast, vpmaddubsw, vpmaddwd, vpmovsx, vreg,
+    vstore
+from RattleAssembly.Operands use scaled, sign_extended, width32
+from RattleAssembly.Proofs.Filling use tabulated
+from RattleAssembly.Proofs.Lanes use joined-cong, lane-first, lane-joined, lane-lt
+from RattleAssembly.Proofs.Running use Block, Contents, Job, Needs, areas_in, job, stored, with_area, within
+from RattleAssembly.State use
+    Register, Registers, joined, lane, r10, r11, r8, r9, rcx, rdi, rdx, rsi, set_vector, size16, size32, size64, size8
+use RattleAssembly.State as State
+from RattleAssembly.Vector use fetch
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from RattleAssembly.WideNotation use vpdpbusd, vperm, vpternlogd
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt, mod-lt, mod-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Generated code has no labels, so a jump passes it by.
+pub skip : (tier : Tier) (steps : List Step) (after : List Instruction) (name : ℕ)
+    → after_label name (generated tier steps after) ≡ after_label name after
+skip _ [] after name = refl
+skip avx2 (S.read_table _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.read_weights _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.read_scales _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.keep _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.pick _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.keep_or _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.either _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.look_up_bytes _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.look_up_halves _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.name_codes _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.make_scale _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.read_input _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.accumulate _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.multiply_pairs _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.add_pairs _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.widen _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.add _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.convert _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.make_factor _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.add_product _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.read_total _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.write_total _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.fetch _ ∷ rest) after name = skip avx2 rest after name
+skip avx512 (S.read_table _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.read_weights _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.read_scales _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.keep _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.pick _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.keep_or _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.either _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.look_up_bytes _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.look_up_halves _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.name_codes _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.make_scale _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.read_input _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.accumulate _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.multiply_pairs _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.add_pairs _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.widen _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.add _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.convert _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.make_factor _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.add_product _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.read_total _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.write_total _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.fetch _ ∷ rest) after name = skip avx512 rest after name
+skip avx2 (S.shift S.right _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.shift S.left _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.shift S.right_signed _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.shift S.right_in_halves _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.shift S.left_in_halves _ _ _ ∷ rest) after name = skip avx2 rest after name
+skip avx512 (S.shift S.right _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.shift S.left _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.shift S.right_signed _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.shift S.right_in_halves _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.shift S.left_in_halves _ _ _ ∷ rest) after name = skip avx512 rest after name
+skip avx2 (S.unpack _ _ _ true ∷ rest) after name = skip avx2 rest after name
+skip avx2 (S.unpack _ _ _ false ∷ rest) after name = skip avx2 rest after name
+skip avx512 (S.unpack _ _ _ true ∷ rest) after name = skip avx512 rest after name
+skip avx512 (S.unpack _ _ _ false ∷ rest) after name = skip avx512 rest after name
+
+abbrev value_in : Option ℕ → Option ℕ
+value_in found = elim found [ none ↦ none | some n ↦ value_of (table_at n) ]
+
+nothing_when : (test : Bool) (register : ℕ) (held : Held) → S.put register held (S.when test none) ≡ none
+nothing_when true register held = refl
+nothing_when false register held = refl
+
+put_when : (test : Bool) (one : Option Term) (register : ℕ) (held next_held : Held)
+    → S.put register held (S.when test one) ≡ some next_held
+    → (test ≡ true) × (S.put register held one ≡ some next_held)
+put_when true one register held next_held is_it = (refl, is_it)
+put_when false one register held next_held is_it = absurd grind_qf
+
+-- ## Places
+
+-- Four registers have 1, 3, 5 and 7 times the distance between two inputs.
+pub record AreRows (distance : ℕ) (s : Registers) : Type 0 where
+  pub by_1 : s.general rcx ≡ (distance * 4) % 2 ^ 64
+  pub by_3 : s.general rsi ≡ (distance * 12) % 2 ^ 64
+  pub by_5 : s.general r10 ≡ (distance * 20) % 2 ^ 64
+  pub by_7 : s.general r11 ≡ (distance * 28) % 2 ^ 64
+
+reaches : (distance : ℕ) (s : Registers) (row : ℕ)
+    → row < 9
+    → AreRows distance s
+    → (at offset : ℕ)
+    → (at + scaled (reach row) s + offset) % 2 ^ 64 ≡ (at + offset + 4 * (row * distance)) % 2 ^ 64
+reaches x s zero is_row are at offset = omega
+reaches x s (suc zero) is_row are at offset = rw are.by_1 omega
+reaches x s (suc (suc zero)) is_row are at offset = rw are.by_1 omega
+reaches x s (suc (suc (suc zero))) is_row are at offset = rw are.by_3 omega
+reaches x s (suc (suc (suc (suc zero)))) is_row are at offset = rw are.by_1 omega
+reaches x s (suc (suc (suc (suc (suc zero))))) is_row are at offset = rw are.by_5 omega
+reaches x s (suc (suc (suc (suc (suc (suc zero)))))) is_row are at offset = rw are.by_3 omega
+reaches x s (suc (suc (suc (suc (suc (suc (suc zero))))))) is_row are at offset = rw are.by_7 omega
+reaches x s (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) is_row are at offset = rw are.by_1 omega
+reaches x s (suc (suc (suc (suc (suc (suc (suc (suc (suc row))))))))) is_row are at offset = absurd omega
+
+-- A pointer that moved by `a` elements, wrapping, and an access `x` columns and `b` elements further on.
+in_row_place : (start at a b distance row length : ℕ) (s : Registers)
+    → row < 9
+    → AreRows distance s
+    → at ≡ (start + 4 * a) % 2 ^ 64
+    → a + b + row * distance < length
+    → start + 4 * length < 2 ^ 64
+    → (at + scaled (reach row) s + 4 * b) % 2 ^ 64 ≡ start + 4 * (a + b + row * distance)
+in_row_place start at a b distance row length s is_row are is_at is_in fits =
+    reaches distance s row is_row are at (4 * b) ∙ rw is_at omega
+
+at_vector : (start at a b length : ℕ)
+    → at ≡ (start + 4 * a) % 2 ^ 64
+    → a + b < length
+    → start + 4 * length < 2 ^ 64
+    → (at + 0 + 4 * b) % 2 ^ 64 ≡ start + 4 * (a + b)
+at_vector start at a b length is_at is_in fits = rw is_at omega
+
+pub some_lanes : (tier : Tier) → 0 < lanes tier
+some_lanes avx2 = omega
+some_lanes avx512 = omega
+
+record_room : (tier : Tier) (i groups : ℕ) → i < groups
+    → i * record_words tier + record_words tier ≤ groups * record_words tier
+record_room avx2 i groups is_in = omega
+record_room avx512 i groups is_in = omega
+
+vector_room : (tier : Tier) (vector : ℕ) → vector < cond (is_wide tier) 15 8
+    → lanes tier * vector + lanes tier ≤ record_words tier
+vector_room avx2 vector is_in = omega
+vector_room avx512 vector is_in = omega
+
+scales_room : (tier : Tier) → 64 + 4 ≤ record_words tier
+scales_room avx2 = omega
+scales_room avx512 = omega
+
+when_narrow : {A : Type 0} (test : Bool) (one other : A)
+    → cond test none (some one) ≡ some other
+    → (test ≡ false) × (one ≡ other)
+when_narrow false one other holds = (refl, given_by one other holds)
+when_narrow true one other holds = absurd grind_qf
+
+pub cell_room : (tier : Tier) (columns column half : ℕ) → column < columns → half < vectors tier
+    → column * rows tier + lanes tier * half + lanes tier ≤ columns * rows tier
+cell_room avx2 columns column half is_column is_half = omega
+cell_room avx512 columns column half is_column is_half = omega
+
+table_room : (tier : Tier) (n k : ℕ) → n < table_count → k < lanes tier
+    → (16 * n + k < 16 * table_count) × ((16 * n + k) / 16 ≡ n) × ((16 * n + k) % 16 ≡ k) × (16 * n + lanes tier ≤ 16 * table_count)
+table_room avx2 n k is_n is_in = (omega, omega, omega, omega)
+table_room avx512 n k is_n is_in = (omega, omega, omega, omega)
+
+-- Two cells have no place in common.
+apart : (tier : Tier) (column half c h k : ℕ) → half < vectors tier → h < vectors tier → k < lanes tier
+    → (eqb c column && eqb h half) ≡ false
+    → (c * rows tier + lanes tier * h + k < column * rows tier + lanes tier * half)
+      ⊎ (column * rows tier + lanes tier * half + lanes tier ≤ c * rows tier + lanes tier * h + k)
+apart tier column half c h k is_half is_h is_in differ =
+    let ways : (c ≡ column) ⊎ ((c < column) ⊎ (column < c)) = omega in
+    elim ways [
+      | inl same ↦
+          let others : (h ≡ half) ⊎ ((h < half) ⊎ (half < h)) = omega in
+          elim others [
+            | inl alike ↦
+                let wrong : false ≡ true = sym differ
+                    ∙ λ t. (eqb-eq-true_iff c column).1 same t && (eqb-eq-true_iff h half).1 alike t in
+                absurd grind_qf
+            | inr (inl less) ↦ inl (below_half tier column half c h k is_half is_h is_in same less)
+            | inr (inr more) ↦ inr (above_half tier column half c h k is_half is_h is_in same more)
+          ]
+      | inr (inl less) ↦ inl (below tier column half c h k is_h is_in less)
+      | inr (inr more) ↦ inr (above tier column half c h k is_half more)
+    ]
+  where
+    below_half : (tier : Tier) (column half c h k : ℕ) → half < vectors tier → h < vectors tier → k < lanes tier → c ≡ column → h < half
+        → c * rows tier + lanes tier * h + k < column * rows tier + lanes tier * half
+    below_half avx2 column half c h k is_half is_h is_in same less = omega
+    below_half avx512 column half c h k is_half is_h is_in same less = omega
+    above_half : (tier : Tier) (column half c h k : ℕ) → half < vectors tier → h < vectors tier → k < lanes tier → c ≡ column → half < h
+        → column * rows tier + lanes tier * half + lanes tier ≤ c * rows tier + lanes tier * h + k
+    above_half avx2 column half c h k is_half is_h is_in same less = omega
+    above_half avx512 column half c h k is_half is_h is_in same less = omega
+    below : (tier : Tier) (column half c h k : ℕ) → h < vectors tier → k < lanes tier → c < column
+        → c * rows tier + lanes tier * h + k < column * rows tier + lanes tier * half
+    below avx2 column half c h k is_h is_in less = omega
+    below avx512 column half c h k is_h is_in less = omega
+    above : (tier : Tier) (column half c h k : ℕ) → half < vectors tier → column < c
+        → column * rows tier + lanes tier * half + lanes tier ≤ c * rows tier + lanes tier * h + k
+    above avx2 column half c h k is_half less = omega
+    above avx512 column half c h k is_half less = omega
+
+pub stored_in : (index count value : ℕ) (elements : ℕ → ℕ) (k : ℕ)
+    → k < count
+    → stored size32 index count value elements (index + k) ≡ lane size32 k value
+unfolding stored
+stored_in index count value elements k is_in =
+    let back : index + k - index ≡ k = omega in
+    let low : leb index (index + k) ≡ true = grind in
+    let high : ltb (index + k) (index + count) ≡ true = grind in rw (low, high, back) refl
+
+pub stored_out : (index count value : ℕ) (elements : ℕ → ℕ) (j : ℕ)
+    → (j < index) ⊎ (index + count ≤ j)
+    → stored size32 index count value elements j ≡ elements j
+unfolding stored
+stored_out index count value elements j is_out = grind_qf
+
+stored_small : (index count value : ℕ) (elements : ℕ → ℕ) (j : ℕ) → elements j < 2 ^ 32
+    → stored size32 index count value elements j < 2 ^ 32
+unfolding stored
+stored_small index count value elements j is_small = go (leb index j && ltb j (index + count))
+  where
+    go : (it : Bool) → cond it (lane size32 (j - index) value) (elements j) < 2 ^ 32
+    go true = lane-lt size32 (j - index) value
+    go false = is_small
+
+mod _ (plan : Plan) (to packed input tables : List ℕ) (groups input_row : ℕ) where
+  abbrev pub answer : List ℕ
+  answer = tabulated (length to) (result_at plan.tier plan.columns input_row to packed input groups)
+
+  abbrev pub call : List Passed
+  call = passed (arguments to packed input tables groups input_row) (answer, tt)
+
+  -- The lanes of an output's cell.
+  abbrev pub cell : Contents → (column half : ℕ) → ℕ
+  cell c column half =
+      joined size32 (lanes plan.tier) λ k. c 0 (column * rows plan.tier + lanes plan.tier * half + k)
+
+  -- What a register or a cell has, `i` records into the sums.
+  abbrev pub HoldsAt : (i : ℕ) → Term → (vector : ℕ) → Type 0
+  HoldsAt = Holds plan.tier to packed input input_row
+
+  pub record AreHeld (i : ℕ) (held : Held) (s : Registers) (c : Contents) : Type 0 where
+    pub registers : (register : ℕ) → HoldsAt i (held.registers register) (s.vector register)
+    pub cells : (column half : ℕ) → column < plan.columns → half < vectors plan.tier
+        → HoldsAt i (held.cells column half) (cell c column half)
+
+  mod _ (code : List Instruction) (entry : Entry) where
+    abbrev pub this : Job
+    this = job code call none entry
+
+    abbrev pub on_stack : ℕ → ℕ
+    on_stack = found_in entry call 5
+
+    -- What holds of every call.
+    pub record Given : Type 0 where
+      pub fits : Fits plan.tier plan.columns input_row to packed input tables groups
+      pub ends :
+          (entry.general rdi + 4 * length to < 2 ^ 64)
+          × (entry.general rdx + 4 * length packed < 2 ^ 64)
+          × (entry.general r8 + 4 * length input < 2 ^ 64)
+          × (on_stack 0 + 4 * length tables < 2 ^ 64)
+      pub are_words : AreWords to × AreWords packed × AreWords input × AreWords tables
+      pub is_low : plan.columns ≤ 9
+
+    -- What a schedule finds after `i` records. Its steps change only vectors and outputs.
+    pub record Ready (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+      pub at_to : s.general rdi ≡ entry.general rdi
+      pub at_packed : s.general rdx ≡ (entry.general rdx + 4 * (i * record_words plan.tier)) % 2 ^ 64
+      pub at_input : s.general r8 ≡ (entry.general r8 + 4 * (i * input_words)) % 2 ^ 64
+      pub at_tables : s.general r9 ≡ on_stack 0
+      pub are_rows : AreRows input_row s
+      pub finds_packed : (j : ℕ) → c 1 j ≡ get_or packed j 0
+      pub finds_input : (j : ℕ) → c 2 j ≡ get_or input j 0
+      pub finds_tables : (j : ℕ) → c 3 j ≡ get_or tables j 0
+      pub are_small : (j : ℕ) → c 0 j < 2 ^ 32
+      -- No step writes past the outputs.
+      pub leaves : (j : ℕ) → plan.columns * rows plan.tier ≤ j → c 0 j ≡ get_or to j 0
+
+    pub same_ready : (i : ℕ) (s after : Registers) (c : Contents)
+        → after.general ≡ s.general → Ready i s c → Ready i after c
+    same_ready i s after c same ready = record {
+      at_to = ap (λ general. general rdi) same ∙ ready.at_to;
+      at_packed = ap (λ general. general rdx) same ∙ ready.at_packed;
+      at_input = ap (λ general. general r8) same ∙ ready.at_input;
+      at_tables = ap (λ general. general r9) same ∙ ready.at_tables;
+      are_rows = record {
+        by_1 = ap (λ general. general rcx) same ∙ ready.are_rows.by_1;
+        by_3 = ap (λ general. general rsi) same ∙ ready.are_rows.by_3;
+        by_5 = ap (λ general. general r10) same ∙ ready.are_rows.by_5;
+        by_7 = ap (λ general. general r11) same ∙ ready.are_rows.by_7;
+      };
+      finds_packed = ready.finds_packed;
+      finds_input = ready.finds_input;
+      finds_tables = ready.finds_tables;
+      are_small = ready.are_small;
+      leaves = ready.leaves;
+    }
+
+    -- ## Loads and stores, on 256 bits or on 512
+
+    on_table : (tier : Tier) (register n : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → ((s.general r9 + 0 + 4 * (16 * n)) % 2 ^ 64 ≡ on_stack 0 + 4 * (16 * n)) × (16 * n + lanes tier ≤ length tables)
+        → Block this rest (set_vector register (joined size32 (lanes tier) λ k. c 3 (16 * n + k)) s) c
+        → Block this (at_tier tier (vmov register (source (S.in_tables n))) ∷ rest) s c
+    on_table avx2 register n rest s c place next = within 3 (16 * n) (place.0, place.1, refl) next
+    on_table avx512 register n rest s c place next = within 3 (16 * n) (place.0, place.1, refl) next
+
+    on_weights : (tier : Tier) (register offset index : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → ((s.general rdx + 0 + offset) % 2 ^ 64 ≡ entry.general rdx + 4 * index) × (index + lanes tier ≤ length packed)
+        → Block this rest (set_vector register (joined size32 (lanes tier) λ k. c 1 (index + k)) s) c
+        → Block this (at_tier tier (vmov register (vaddress (at rdx offset))) ∷ rest) s c
+    on_weights avx2 register offset index rest s c place next = within 1 index (place.0, place.1, refl) next
+    on_weights avx512 register offset index rest s c place next = within 1 index (place.0, place.1, refl) next
+
+    on_input : (tier : Tier) (register column offset index : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → ((s.general r8 + scaled (reach column) s + offset) % 2 ^ 64 ≡ entry.general r8 + 4 * index) × (index + 1 ≤ length input)
+        → Block this rest (set_vector register (joined size32 (lanes tier) λ _. lane size32 0 (c 2 index)) s) c
+        → Block this (at_tier tier (vpbroadcast size32 register (vaddress (at_column r8 column offset))) ∷ rest) s c
+    on_input avx2 register column offset index rest s c place next = within 2 index (place.0, place.1, refl) next
+    on_input avx512 register column offset index rest s c place next = within 2 index (place.0, place.1, refl) next
+
+    on_cell : (tier : Tier) (register offset index : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → ((s.general rdi + 0 + offset) % 2 ^ 64 ≡ entry.general rdi + 4 * index) × (index + lanes tier ≤ length to)
+        → Block this rest (set_vector register (joined size32 (lanes tier) λ k. c 0 (index + k)) s) c
+        → Block this (at_tier tier (vmov register (vaddress (at rdi offset))) ∷ rest) s c
+    on_cell avx2 register offset index rest s c place next = within 0 index (place.0, place.1, refl) next
+    on_cell avx512 register offset index rest s c place next = within 0 index (place.0, place.1, refl) next
+
+    on_store : (tier : Tier) (register offset index : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → ((s.general rdi + 0 + offset) % 2 ^ 64 ≡ entry.general rdi + 4 * index) × (index + lanes tier ≤ length to)
+        → Block this rest s (with_area 0 (stored size32 index (lanes tier) (s.vector register) (c 0)) c)
+        → Block this (at_tier tier (vstore (at rdi offset) register) ∷ rest) s c
+    on_store avx2 register offset index rest s c place next = within 0 index (place.0, place.1, refl) next
+    on_store avx512 register offset index rest s c place next = within 0 index (place.0, place.1, refl) next
+
+    -- A constant is in a register, or in the tables.
+    abbrev IsFound : Tier → Constant → (Is : ℕ → Type 0) → Registers → Contents → Type 0
+    IsFound tier (S.held_in register) Is s c = Is (s.vector register)
+    IsFound tier (S.in_tables n) Is s c =
+        ((s.general r9 + 0 + 4 * (16 * n)) % 2 ^ 64 ≡ on_stack 0 + 4 * (16 * n)) × (16 * n + lanes tier ≤ length tables)
+        × Is (joined size32 (lanes tier) λ k. c 3 (16 * n + k))
+
+    fetched : (tier : Tier) (from : Constant) (Is : ℕ → Type 0) (s : Registers) (c : Contents)
+        (next : ℕ → State.Step) (Then : Registers → Contents → Type 0)
+        → IsFound tier from Is s c
+        → ((vector : ℕ) → Is vector → Needs (areas_in this) (next vector) c Then)
+        → Needs (areas_in this) (fetch (4 * lanes tier) (source from) s next) c Then
+    fetched tier (S.held_in register) Is s c next Then found then = then (s.vector register) found
+    fetched avx2 (S.in_tables n) Is s c next Then found then =
+        within 3 (16 * n) (found.0, found.1, refl) (then _ found.2)
+    fetched avx512 (S.in_tables n) Is s c next Then found then =
+        within 3 (16 * n) (found.0, found.1, refl) (then _ found.2)
+
+    -- ## Steps that have a constant
+
+    on_keep : (tier : Tier) (register from : ℕ) (mask : Constant) (Is : ℕ → Type 0) (rest : List Instruction)
+        (s : Registers) (c : Contents)
+        → IsFound tier mask Is s c
+        → ((masks : ℕ) → Is masks
+            → Block this rest (set_vector register
+                (joined size32 (lanes tier) λ k. bit_and (lane size32 k (s.vector from)) (lane size32 k masks)) s) c)
+        → Block this (at_tier tier (vand size32 register from (source mask)) ∷ rest) s c
+    on_keep avx2 register from mask Is rest s c found next = fetched avx2 mask Is s c _ _ found next
+    on_keep avx512 register from mask Is rest s c found next = fetched avx512 mask Is s c _ _ found next
+
+    on_ternary : (tier : Tier) (register from table : ℕ) (mask : Constant) (Is : ℕ → Type 0) (rest : List Instruction)
+        (s : Registers) (c : Contents)
+        → is_wide tier ≡ true
+        → IsFound tier mask Is s c
+        → ((masks : ℕ) → Is masks
+            → Block this rest (set_vector register
+                (joined size32 (lanes tier) λ k.
+                  W.by_table size32 table 8 (lane size32 k (s.vector register)) (lane size32 k (s.vector from))
+                    (lane size32 k masks)) s) c)
+        → Block this (vpternlogd register from (source mask) table ∷ rest) s c
+    on_ternary avx2 register from table mask Is rest s c is_so found next = absurd grind_qf
+    on_ternary avx512 register from table mask Is rest s c is_so found next = fetched avx512 mask Is s c _ _ found next
+
+    on_bytes : (tier : Tier) (register from : ℕ) (table : Constant) (Is : ℕ → Type 0) (rest : List Instruction)
+        (s : Registers) (c : Contents)
+        → is_wide tier ≡ true
+        → IsFound tier table Is s c
+        → ((found : ℕ) → Is found → Block this rest
+            (set_vector register (joined size8 64 λ k. lane size8 (lane size8 k (s.vector from) % 64) found) s) c)
+        → Block this (vperm size8 register from (source table) ∷ rest) s c
+    on_bytes avx2 register from table Is rest s c is_so found next = absurd grind_qf
+    on_bytes avx512 register from table Is rest s c is_so found next = fetched avx512 table Is s c _ _ found next
+
+    on_halves : (tier : Tier) (register from : ℕ) (table : Constant) (Is : ℕ → Type 0) (rest : List Instruction)
+        (s : Registers) (c : Contents)
+        → is_wide tier ≡ true
+        → IsFound tier table Is s c
+        → ((found : ℕ) → Is found → Block this rest
+            (set_vector register (joined size16 32 λ k. lane size16 (lane size16 k (s.vector from) % 32) found) s) c)
+        → Block this (vperm size16 register from (source table) ∷ rest) s c
+    on_halves avx2 register from table Is rest s c is_so found next = absurd grind_qf
+    on_halves avx512 register from table Is rest s c is_so found next = fetched avx512 table Is s c _ _ found next
+
+    on_scale : (tier : Tier) (register from : ℕ) (factor : Constant) (Is : ℕ → Type 0) (rest : List Instruction)
+        (s : Registers) (c : Contents)
+        → IsFound tier factor Is s c
+        → ((factors : ℕ) → Is factors
+            → Block this rest (set_vector register
+                (joined size32 (lanes tier) λ k.
+                  on_floats product width32 0 (lane size32 k (s.vector from)) (lane size32 k factors)) s) c)
+        → Block this (at_tier tier (vmulps register from (source factor)) ∷ rest) s c
+    on_scale avx2 register from factor Is rest s c found next = fetched avx2 factor Is s c _ _ found next
+    on_scale avx512 register from factor Is rest s c found next = fetched avx512 factor Is s c _ _ found next
+
+    on_widen : (tier : Tier) (register from : ℕ) (ones : Constant) (Is : ℕ → Type 0) (rest : List Instruction)
+        (s : Registers) (c : Contents)
+        → is_wide tier ≡ false
+        → IsFound tier ones Is s c
+        → ((found : ℕ) → Is found → Block this rest (set_vector register
+            (joined size32 8 λ k. V.on_integers V.signed_products size32 (lane size32 k (s.vector from)) (lane size32 k found)) s) c)
+        → Block this (vpmaddwd register from (source ones) ∷ rest) s c
+    on_widen avx2 register from ones Is rest s c is_so found next = fetched avx2 ones Is s c _ _ found next
+    on_widen avx512 register from ones Is rest s c is_so found next = absurd grind_qf
+
+    -- ## Steps on registers alone
+
+    on_shift : (tier : Tier) (move : Move) (register from count : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → Block this rest (set_vector register (moved_vector tier move count (s.vector from)) s) c
+        → Block this (at_tier tier (moving move register from count) ∷ rest) s c
+    on_shift avx2 S.right register from count rest s c next = next
+    on_shift avx2 S.left register from count rest s c next = next
+    on_shift avx2 S.right_signed register from count rest s c next = next
+    on_shift avx2 S.right_in_halves register from count rest s c next = next
+    on_shift avx2 S.left_in_halves register from count rest s c next = next
+    on_shift avx512 S.right register from count rest s c next = next
+    on_shift avx512 S.left register from count rest s c next = next
+    on_shift avx512 S.right_signed register from count rest s c next = next
+    on_shift avx512 S.right_in_halves register from count rest s c next = next
+    on_shift avx512 S.left_in_halves register from count rest s c next = next
+
+    -- Only AVX-512's records are unpacked.
+    on_unpack : (tier : Tier) (is_high : Bool) (register one other : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → tier ≡ avx512
+        → Block this rest
+            (set_vector register
+              (joined size16 32 (V.in_blocks (V.interleave is_high size16) (s.vector one) (s.vector other))) s) c
+        → Block this (at_tier tier (unpacking is_high register one (vreg other)) ∷ rest) s c
+    on_unpack avx512 true register one other rest s c _ next = next
+    on_unpack avx512 false register one other rest s c _ next = next
+    on_unpack avx2 is_high register one other rest s c is_so next = let wrong : 8 ≡ 16 = ap lanes is_so in absurd omega
+
+    on_or : (tier : Tier) (register one other : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → Block this rest (set_vector register
+            (joined size32 (lanes tier) λ k. bit_or (lane size32 k (s.vector one)) (lane size32 k (s.vector other))) s) c
+        → Block this (at_tier tier (vor size32 register one (vreg other)) ∷ rest) s c
+    on_or avx2 register one other rest s c next = next
+    on_or avx512 register one other rest s c next = next
+
+    on_add : (tier : Tier) (register one other : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → Block this rest (set_vector register
+            (joined size32 (lanes tier) λ k. lane size32 k (s.vector one) + lane size32 k (s.vector other)) s) c
+        → Block this (at_tier tier (vpadd size32 register one (vreg other)) ∷ rest) s c
+    on_add avx2 register one other rest s c next = next
+    on_add avx512 register one other rest s c next = next
+
+    on_convert : (tier : Tier) (register from : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → Block this rest (set_vector register
+            (joined size32 (lanes tier) λ k. of_float from_integer width32 (lane size32 k (s.vector from))) s) c
+        → Block this (at_tier tier (of_floats from_integer width32 register (vreg from)) ∷ rest) s c
+    on_convert avx2 register from rest s c next = next
+    on_convert avx512 register from rest s c next = next
+
+    on_factor : (tier : Tier) (register one other : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → Block this rest (set_vector register
+            (joined size32 (lanes tier) λ k.
+              on_floats product width32 0 (lane size32 k (s.vector one)) (lane size32 k (s.vector other))) s) c
+        → Block this (at_tier tier (vmulps register one (vreg other)) ∷ rest) s c
+    on_factor avx2 register one other rest s c next = next
+    on_factor avx512 register one other rest s c next = next
+
+    on_fused : (tier : Tier) (register one other : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → Block this rest (set_vector register
+            (joined size32 (lanes tier) λ k.
+              on_floats (fused false false roles231) width32 (lane size32 k (s.vector register)) (lane size32 k (s.vector one))
+                (lane size32 k (s.vector other))) s) c
+        → Block this (at_tier tier (vfmadd231ps register one (vreg other)) ∷ rest) s c
+    on_fused avx2 register one other rest s c next = next
+    on_fused avx512 register one other rest s c next = next
+
+    on_products : (tier : Tier) (total codes input : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → is_wide tier ≡ true
+        → Block this rest (set_vector total
+            (joined size32 (lanes tier) λ k.
+              lane size32 k (s.vector total) + W.byte_products (lane size32 k (s.vector codes)) (lane size32 k (s.vector input))) s) c
+        → Block this (vpdpbusd total codes (vreg input) ∷ rest) s c
+    on_products avx2 total codes input rest s c is_so next = absurd grind_qf
+    on_products avx512 total codes input rest s c is_so next = next
+
+    on_add_pairs : (tier : Tier) (register one other : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → is_wide tier ≡ false
+        → Block this rest (set_vector register
+            (joined size16 (halves tier) λ k. lane size16 k (s.vector one) + lane size16 k (s.vector other)) s) c
+        → Block this (vpadd size16 register one (vreg other) ∷ rest) s c
+    on_add_pairs avx2 register one other rest s c is_so next = next
+    on_add_pairs avx512 register one other rest s c is_so next = absurd grind_qf
+
+    -- ## One step, whatever it is
+
+    is_avx512 : (tier : Tier) → is_wide tier ≡ true → lanes tier ≡ 16
+    is_avx512 avx512 _ = refl
+    is_avx512 avx2 is_so = absurd grind_qf
+
+    is_avx2 : (tier : Tier) → not (is_wide tier) ≡ true → (is_wide tier ≡ false) × (lanes tier ≡ 8)
+    is_avx2 avx2 _ = (refl, refl)
+    is_avx2 avx512 is_so = absurd grind_qf
+
+    -- Whether a step finds what it asks of the place it is at.
+    abbrev pub Inside : (i : ℕ) → Bool → Type 0
+    Inside i reads = (i < groups) ⊎ (reads ≡ false)
+
+    within_groups : (i : ℕ) → Inside i true → i < groups
+    within_groups i (inl is_in) = is_in
+    within_groups i (inr never) = absurd grind_qf
+
+    mod _ (given : Given) (i : ℕ) where
+      abbrev pub After : Registers → Held → List Instruction → Type 0
+      After s next_held rest =
+          (after : Registers) (there : Contents)
+          → after.general ≡ s.general → Ready i after there → AreHeld i next_held after there → Block this rest after there
+
+      -- A register that is set, among the others.
+      set_register : (s : Registers) (c : Contents) (register vector : ℕ) (term : Term) (held next_held : Held)
+          (rest : List Instruction)
+          → hold register term held ≡ next_held
+          → Ready i s c
+          → AreHeld i held s c
+          → HoldsAt i term vector
+          → After s next_held rest
+          → Block this rest (set_vector register vector s) c
+      set_register s c register vector term held next_held rest same ready are_held is_new next =
+          next (set_vector register vector s) c refl (same_ready i s _ c refl ready)
+            (subst (λ held. AreHeld i held (set_vector register vector s) c) same
+              (record { registers = λ other. go other (eqb other register); cells = are_held.cells }))
+        where
+          go : (other : ℕ) (is_it : Bool)
+              → HoldsAt i (cond is_it term (held.registers other)) (cond is_it vector (s.vector other))
+          go other true = is_new
+          go other false = are_held.registers other
+
+      put_register : (s : Registers) (c : Contents) (register vector : ℕ) (found : Option Term) (held next_held : Held)
+          (rest : List Instruction)
+          → S.put register held found ≡ some next_held
+          → Ready i s c
+          → AreHeld i held s c
+          → ((term : Term) → found ≡ some term → HoldsAt i term vector)
+          → After s next_held rest
+          → Block this rest (set_vector register vector s) c
+      put_register s c register vector none held next_held rest same ready are_held is_new next = absurd grind_qf
+      put_register s c register vector (some term) held next_held rest same ready are_held is_new next =
+          set_register s c register vector term held next_held rest (given_by _ next_held same) ready are_held
+            (is_new term refl) next
+
+      -- ## Where accesses lie
+
+      table_place : (n : ℕ) (s : Registers) (c : Contents) → Ready i s c → n < table_count
+          → ((s.general r9 + 0 + 4 * (16 * n)) % 2 ^ 64 ≡ on_stack 0 + 4 * (16 * n))
+            × (16 * n + lanes plan.tier ≤ length tables)
+      table_place n s c ready is_n =
+          let tables_fit : 16 * table_count ≤ length tables = given.fits.3.0 in
+          let room = table_room plan.tier n 0 is_n (some_lanes plan.tier) in
+          let some = some_lanes plan.tier in
+          let is_in : 16 * n + lanes plan.tier ≤ length tables = omega only (tables_fit, room.3) in
+          (rw ready.at_tables (omega only (is_in, some, given.ends.3)), is_in)
+
+      table_there : (n : ℕ) (s : Registers) (c : Contents) → Ready i s c → n < table_count
+          → HoldsAt i (S.table n) (joined size32 (lanes plan.tier) λ k. c 3 (16 * n + k))
+      table_there n s c ready is_n = λ k is_in.
+          let room = table_room plan.tier n k is_n is_in in
+          let is_word : c 3 (16 * n + k) < 2 ^ 32 =
+            subst (λ n. n < 2 ^ 32) (sym (ready.finds_tables (16 * n + k))) (given.are_words.3 (16 * n + k)) in
+          lane-joined size32 k (lanes plan.tier) _ is_in ∙ mod-eq_of_lt is_word ∙ ready.finds_tables (16 * n + k)
+          ∙ given.fits.3.1 (16 * n + k) room.0
+          ∙ λ t. word_in (table_at (room.1 t)) (room.2 t)
+
+      weights_place : (offset count : ℕ) (s : Registers) (c : Contents) → Ready i s c → i < groups
+          → 0 < count → offset + count ≤ record_words plan.tier
+          → ((s.general rdx + 0 + 4 * offset) % 2 ^ 64 ≡ entry.general rdx + 4 * (i * record_words plan.tier + offset))
+            × (i * record_words plan.tier + offset + count ≤ length packed)
+      weights_place offset count s c ready is_group has_some fits =
+          let room = record_room plan.tier i groups is_group in
+          let all : groups * record_words plan.tier ≤ length packed = given.fits.1 in
+          let is_in : i * record_words plan.tier + offset + count ≤ length packed = omega only (room, all, fits) in
+          (at_vector (entry.general rdx) (s.general rdx) (i * record_words plan.tier) offset (length packed) ready.at_packed
+              (omega only (is_in, has_some)) given.ends.1,
+            is_in)
+
+      input_place : (column word : ℕ) (s : Registers) (c : Contents)
+          → Ready i s c → i < groups → column < plan.columns → word < input_words
+          → ((s.general r8 + scaled (reach column) s + 4 * word) % 2 ^ 64
+              ≡ entry.general r8 + 4 * (i * input_words + word + column * input_row))
+            × (i * input_words + word + column * input_row + 1 ≤ length input)
+      input_place column word s c ready is_group is_column is_word =
+          let room : column * input_row + groups * input_words ≤ length input = given.fits.2 column is_column in
+          let is_in : i * input_words + word + column * input_row < length input = omega only (room, is_group, is_word) in
+          (in_row_place (entry.general r8) (s.general r8) (i * input_words) word input_row column (length input) s
+              (omega only (is_column, given.is_low)) ready.are_rows ready.at_input is_in given.ends.2,
+            omega only is_in)
+
+      cell_place : (column half : ℕ) (s : Registers) (c : Contents)
+          → Ready i s c → column < plan.columns → half < vectors plan.tier
+          → let index = column * rows plan.tier + lanes plan.tier * half in
+            ((s.general rdi + 0 + 4 * index) % 2 ^ 64 ≡ entry.general rdi + 4 * index) × (index + lanes plan.tier ≤ length to)
+      cell_place column half s c ready is_column is_half =
+          let room = cell_room plan.tier plan.columns column half is_column is_half in
+          let some = some_lanes plan.tier in
+          let all : plan.columns * rows plan.tier ≤ length to = given.fits.0 in
+          let is_in : column * rows plan.tier + lanes plan.tier * half + lanes plan.tier ≤ length to = omega only (room, all) in
+          (rw ready.at_to (omega only (is_in, some, given.ends.0)), is_in)
+
+      -- ## Constants
+
+      constant_found : (from : Constant) (held : Held) (n : ℕ) (s : Registers) (c : Contents)
+          → Ready i s c → AreHeld i held s c → found_table held from ≡ some n
+          → IsFound plan.tier from (HoldsAt i (S.table n)) s c
+      constant_found (S.held_in register) held n s c ready are_held is_it =
+          go (held.registers register) is_it (are_held.registers register)
+        where
+          go : (term : Term) → elim term [ | S.table n ↦ some n | _ ↦ none ] ≡ some n → HoldsAt i term (s.vector register)
+              → HoldsAt i (S.table n) (s.vector register)
+          go (S.table m) is_it holds = subst (λ n. HoldsAt i (S.table n) (s.vector register)) (given_by m n is_it) holds
+          go S.nothing is_it holds = absurd grind_qf
+          go (S.raw _) is_it holds = absurd grind_qf
+          go (S.bits _ _) is_it holds = absurd grind_qf
+          go (S.codes _ _) is_it holds = absurd grind_qf
+          go (S.scale _) is_it holds = absurd grind_qf
+          go (S.input _ _) is_it holds = absurd grind_qf
+          go (S.factor _ _ _) is_it holds = absurd grind_qf
+          go (S.pairs _ _ _) is_it holds = absurd grind_qf
+          go (S.sum _ _ _ _) is_it holds = absurd grind_qf
+          go (S.average _ _ _) is_it holds = absurd grind_qf
+          go (S.total _ _ _) is_it holds = absurd grind_qf
+      constant_found (S.in_tables m) held n s c ready are_held is_it =
+          let two = when_some (ltb m table_count) m n is_it in
+          let is_m = is_less m table_count two.0 in
+          let place = table_place m s c ready is_m in
+          (place.0, place.1,
+            subst (λ n. HoldsAt i (S.table n) (joined size32 (lanes plan.tier) λ k. c 3 (16 * m + k))) two.1
+              (table_there m s c ready is_m))
+
+      record Found (held : Held) (from : Constant) : Type 0 where
+        number : ℕ
+        is_number : found_table held from ≡ some number
+
+      -- A step that a missing constant refuses had one.
+      has_constant : (held next_held : Held) (from : Constant) (advances : Option ℕ → Option Held)
+          → advances none ≡ none
+          → advances (found_table held from) ≡ some next_held
+          → Found held from
+      has_constant held next_held from advances refuses is_it = go (found_table held from) refl
+        where
+          go : (found : Option ℕ) → found_table held from ≡ found → Found held from
+          go (some n) is_found = record { number = n; is_number = is_found }
+          go none is_found =
+              let wrong : none ≡ some next_held = sym (ap advances is_found ∙ refuses) ∙ is_it in absurd grind_qf
+
+      value_lanes : (held : Held) (from : Constant) (found : Found held from) (masks : ℕ)
+          → HoldsAt i (S.table found.number) masks
+          → (value : ℕ) → found_value held from ≡ some value
+          → (k : ℕ) → k < lanes plan.tier → lane size32 k masks ≡ value
+      value_lanes held from found masks holds value is_value =
+          T.value_there plan.tier to packed input input_row i found.number masks value
+            (sym (ap (λ (found : Option ℕ). elim found [ none ↦ none | some n ↦ value_of (table_at n) ]) found.is_number)
+              ∙ is_value) holds
+
+      -- What fits a vector's words.
+      each_lane : (tier : Tier) (elements : ℕ → ℕ) (index k : ℕ) → elements (index + k) < 2 ^ 32 → k < lanes tier
+          → lane size32 k (joined size32 (lanes tier) λ k. elements (index + k)) ≡ elements (index + k)
+      each_lane tier elements index k is_word is_in = lane-joined size32 k (lanes tier) _ is_in ∙ mod-eq_of_lt is_word
+
+      all_lanes : (n k : ℕ) → n < 2 ^ 32 → k < lanes plan.tier
+          → lane size32 k (joined size32 (lanes plan.tier) λ _. lane size32 0 n) ≡ n
+      all_lanes n k is_word is_in =
+          lane-joined size32 k (lanes plan.tier) _ is_in ∙ rw (lane-first size32 0 n omega, mod-mod) (mod-eq_of_lt is_word)
+
+      packed_word : (s : Registers) (c : Contents) (j : ℕ) → Ready i s c → c 1 j < 2 ^ 32
+      packed_word s c j ready = subst (λ n. n < 2 ^ 32) (sym (ready.finds_packed j)) (given.are_words.1 j)
+
+      input_word : (s : Registers) (c : Contents) (j : ℕ) → Ready i s c → c 2 j < 2 ^ 32
+      input_word s c j ready = subst (λ n. n < 2 ^ 32) (sym (ready.finds_input j)) (given.are_words.2 j)
+
+      -- ## After a store
+
+      after_store : (column half value : ℕ) (s : Registers) (c : Contents) → column < plan.columns → half < vectors plan.tier
+          → Ready i s c
+          → Ready i s (with_area 0
+              (stored size32 (column * rows plan.tier + lanes plan.tier * half) (lanes plan.tier) value (c 0)) c)
+      after_store column half value s c is_column is_half ready = record {
+        at_to = ready.at_to;
+        at_packed = ready.at_packed;
+        at_input = ready.at_input;
+        at_tables = ready.at_tables;
+        are_rows = ready.are_rows;
+        finds_packed = ready.finds_packed;
+        finds_input = ready.finds_input;
+        finds_tables = ready.finds_tables;
+        are_small = λ j. stored_small _ (lanes plan.tier) value (c 0) j (ready.are_small j);
+        leaves = λ j is_past.
+            let room = cell_room plan.tier plan.columns column half is_column is_half in
+            stored_out _ (lanes plan.tier) value (c 0) j (inr (omega only (room, is_past))) ∙ ready.leaves j is_past;
+      }
+
+      cells_after : (column half : ℕ) (term old : Term) (held next_held : Held) (s : Registers) (c : Contents) (register : ℕ)
+          → half < vectors plan.tier
+          → held.registers register ≡ old
+          → S.written plan.tier plan.columns column half old ≡ some term
+          → hold_cell column half term held ≡ next_held
+          → AreHeld i held s c
+          → AreHeld i next_held s (with_area 0
+              (stored size32 (column * rows plan.tier + lanes plan.tier * half) (lanes plan.tier) (s.vector register) (c 0)) c)
+      cells_after column half term old held next_held s c register is_half is_old is_written same are_held =
+          subst (λ held. AreHeld i held s there) same
+            (record {
+              registers = are_held.registers;
+              cells = λ co ha is_c is_h. go co ha is_c is_h (eqb co column && eqb ha half) refl;
+            })
+        where
+          first : ℕ
+          first = column * rows plan.tier + lanes plan.tier * half
+          there : Contents
+          there = with_area 0 (stored size32 first (lanes plan.tier) (s.vector register) (c 0)) c
+          go : (co ha : ℕ) → co < plan.columns → ha < vectors plan.tier → (is_it : Bool) → (eqb co column && eqb ha half) ≡ is_it
+              → HoldsAt i (cond is_it term (held.cells co ha)) (cell there co ha)
+          go co ha is_c is_h true is_it =
+              let tests = both _ _ is_it in
+              T.written_holds plan.tier to packed input input_row i column half (s.vector register) _ old term is_written
+                (λ k is_in.
+                  lane-joined size32 k (lanes plan.tier) _ is_in
+                  ∙ (λ t. stored size32 first (lanes plan.tier) (s.vector register) (c 0)
+                      (is_same co column tests.0 t * rows plan.tier + lanes plan.tier * is_same ha half tests.1 t + k) % 2 ^ 32)
+                  ∙ ap (λ n. n % 2 ^ 32) (stored_in first (lanes plan.tier) (s.vector register) (c 0) k is_in)
+                  ∙ mod-eq_of_lt (lane-lt size32 k (s.vector register)))
+                (subst (λ term. HoldsAt i term (s.vector register)) is_old (are_held.registers register))
+          go co ha is_c is_h false is_other =
+              subst (λ vector. HoldsAt i (held.cells co ha) vector)
+                (joined-cong size32 (lanes plan.tier) _ _ λ k is_in.
+                  sym (stored_out first (lanes plan.tier) (s.vector register) (c 0) _
+                    (apart plan.tier column half co ha k is_half is_h is_in is_other)))
+                (are_held.cells co ha is_c is_h)
+
+      pub one_step : (s : Registers) (c : Contents) (step : Step) (rest : List Instruction) (held next_held : Held)
+          → Inside i (reads_record step)
+          → Ready i s c
+          → AreHeld i held s c
+          → advance plan.tier plan.columns step held ≡ some next_held
+          → After s next_held rest
+          → Block this (instruction plan.tier step rest) s c
+      one_step s c (S.read_table register n) rest held next_held inside ready are_held is_result next =
+          let two = when_some (ltb n table_count) _ _ is_result in
+          let is_n = is_less n table_count two.0 in
+          on_table plan.tier register n rest s c (table_place n s c ready is_n)
+            (set_register s c register _ (S.table n) held next_held rest two.1 ready are_held (table_there n s c ready is_n) next)
+      one_step s c (S.read_weights register vector) rest held next_held inside ready are_held is_result next =
+          let two = when_some (ltb vector (cond (is_wide plan.tier) 15 8)) _ _ is_result in
+          let is_vector = is_less vector (cond (is_wide plan.tier) 15 8) two.0 in
+          let offset : ℕ = lanes plan.tier * vector in
+          let index : ℕ = i * record_words plan.tier + offset in
+          on_weights plan.tier register _ index rest s c
+            (weights_place offset (lanes plan.tier) s c ready (within_groups i inside) (some_lanes plan.tier)
+              (vector_room plan.tier vector is_vector))
+            (set_register s c register _ (S.from_weights plan.tier plan.columns vector) held next_held rest two.1 ready are_held
+              (weights_holds to packed input input_row i plan.tier vector _ is_vector λ k is_in.
+                let split : index + k ≡ i * record_words plan.tier + (offset + k) = omega in
+                each_lane plan.tier (c 1) index k (packed_word s c (index + k) ready) is_in
+                ∙ ready.finds_packed (index + k)
+                ∙ ap (λ j. get_or packed j 0) split)
+              next)
+      one_step s c (S.read_scales register) rest held next_held inside ready are_held is_result next =
+          let two = when_narrow (is_wide plan.tier) _ _ is_result in
+          let index : ℕ = i * record_words plan.tier + 64 in
+          let place = weights_place 64 4 s c ready (within_groups i inside) omega (scales_room plan.tier) in
+          within 1 index (place.0, place.1, refl)
+            (set_register s c register _ (S.bits 0 λ i. S.from_word 16 (cond (ltb i 16) i 15)) held next_held rest two.1 ready
+              are_held
+              (scales_there to packed input input_row i plan.tier _ two.0 λ j is_in.
+                let split : index + j ≡ i * record_words plan.tier + (64 + j) = omega in
+                lane-joined size32 j 4 _ is_in ∙ mod-eq_of_lt (packed_word s c (index + j) ready)
+                ∙ ready.finds_packed (index + j)
+                ∙ ap (λ j. get_or packed j 0) split)
+              next)
+      one_step s c (S.unpack register one other is_high) rest held next_held inside ready are_held is_result next =
+          go (S.unpacked plan.tier plan.columns is_high (held.registers one) (held.registers other)) refl is_result
+        where
+          go : (found : Option Term) → S.unpacked plan.tier plan.columns is_high (held.registers one) (held.registers other) ≡ found
+              → S.put register held found ≡ some next_held
+              → Block this (at_tier plan.tier (unpacking is_high register one (vreg other)) ∷ rest) s c
+          go none _ is_result = absurd grind_qf
+          go (some term) is_it is_result =
+              let there = unpacked_holds to packed input input_row i plan.tier is_high (s.vector one) (s.vector other)
+                (held.registers one) (held.registers other) term is_it (are_held.registers one) (are_held.registers other) in
+              on_unpack plan.tier is_high register one other rest s c there.0
+                (set_register s c register _ term held next_held rest (given_by _ next_held is_result) ready are_held there.1 next)
+      one_step s c (S.shift move register from count) rest held next_held inside ready are_held is_result next =
+          on_shift plan.tier move register from count rest s c
+            (put_register s c register _ _ held next_held rest is_result ready are_held
+              (λ term is_it.
+                let two = when_found (ltb count 16) _ term is_it in
+                T.shifted_holds plan.tier to packed input input_row i move count (s.vector from) (held.registers from) term two.1
+                  (are_held.registers from)) next)
+
+      one_step s c (S.keep register from mask) rest held next_held inside ready are_held is_result next =
+          let found = has_constant held next_held mask
+            (λ found. S.put register held (S.kept plan.tier plan.columns (value_in found) (held.registers from))) refl is_result in
+          on_keep plan.tier register from mask (HoldsAt i (S.table found.number)) rest s c
+            (constant_found mask held found.number s c ready are_held found.is_number)
+            λ masks is_mask.
+              put_register s c register _ _ held next_held rest is_result ready are_held
+                (λ term is_it.
+                  T.kept_holds plan.tier to packed input input_row i (found_value held mask) (s.vector from) masks (held.registers from) term is_it
+                    (value_lanes held mask found masks is_mask) (are_held.registers from)) next
+      one_step s c (S.pick register from mask) rest held next_held inside ready are_held is_result next =
+          let found = has_constant held next_held mask
+            (λ found. S.put register held (S.when (is_wide plan.tier)
+              (S.picked plan.tier plan.columns (value_in found) (held.registers register) (held.registers from)))) (nothing_when _ register held) is_result in
+          let tests = put_when (is_wide plan.tier) _ register held next_held is_result in
+          on_ternary plan.tier register from picking mask (HoldsAt i (S.table found.number)) rest s c tests.0
+            (constant_found mask held found.number s c ready are_held found.is_number)
+            λ masks is_mask.
+              put_register s c register _ _ held next_held rest tests.1 ready are_held
+                (λ term is_it.
+                  T.picked_holds plan.tier to packed input input_row i (found_value held mask) (s.vector register) (s.vector from) masks
+                    (held.registers register) (held.registers from) term is_it (value_lanes held mask found masks is_mask)
+                    (are_held.registers register) (are_held.registers from)) next
+      one_step s c (S.keep_or register from mask) rest held next_held inside ready are_held is_result next =
+          let found = has_constant held next_held mask
+            (λ found. S.put register held (S.when (is_wide plan.tier)
+              (S.kept_or plan.tier plan.columns (value_in found) (held.registers register) (held.registers from)))) (nothing_when _ register held) is_result in
+          let tests = put_when (is_wide plan.tier) _ register held next_held is_result in
+          on_ternary plan.tier register from merging mask (HoldsAt i (S.table found.number)) rest s c tests.0
+            (constant_found mask held found.number s c ready are_held found.is_number)
+            λ masks is_mask.
+              put_register s c register _ _ held next_held rest tests.1 ready are_held
+                (λ term is_it.
+                  T.merged_holds plan.tier to packed input input_row i (found_value held mask) (s.vector register) (s.vector from) masks
+                    (held.registers register) (held.registers from) term is_it (value_lanes held mask found masks is_mask)
+                    (are_held.registers register) (are_held.registers from)) next
+      one_step s c (S.either register one other) rest held next_held inside ready are_held is_result next =
+          on_or plan.tier register one other rest s c
+            (put_register s c register _ _ held next_held rest is_result ready are_held
+              (λ term is_it.
+                T.joined_holds plan.tier to packed input input_row i (s.vector one) (s.vector other) (held.registers one) (held.registers other) term is_it
+                  (are_held.registers one) (are_held.registers other)) next)
+      one_step s c (S.look_up_bytes register from table) rest held next_held inside ready are_held is_result next =
+          let found = has_constant held next_held table
+            (λ found. S.put register held (S.when (is_wide plan.tier) (S.bytes_found plan.tier plan.columns found (held.registers from))))
+            (nothing_when _ register held) is_result in
+          let tests = put_when (is_wide plan.tier) _ register held next_held is_result in
+          on_bytes plan.tier register from table (HoldsAt i (S.table found.number)) rest s c tests.0
+            (constant_found table held found.number s c ready are_held found.is_number)
+            λ there is_table.
+              put_register s c register _ _ held next_held rest tests.1 ready are_held
+                (λ term is_it.
+                  T.bytes_there plan.tier to packed input input_row i found.number (s.vector from) there (held.registers from) term
+                    (is_avx512 plan.tier tests.0)
+                    (sym (ap (λ found. S.bytes_found plan.tier plan.columns found (held.registers from)) found.is_number) ∙ is_it)
+                    (are_held.registers from) is_table) next
+      one_step s c (S.look_up_halves register from table) rest held next_held inside ready are_held is_result next =
+          let found = has_constant held next_held table
+            (λ found. S.put register held (S.when (is_wide plan.tier) (S.halves_found plan.tier plan.columns found (held.registers from))))
+            (nothing_when _ register held) is_result in
+          let tests = put_when (is_wide plan.tier) _ register held next_held is_result in
+          on_halves plan.tier register from table (HoldsAt i (S.table found.number)) rest s c tests.0
+            (constant_found table held found.number s c ready are_held found.is_number)
+            λ there is_table.
+              put_register s c register _ _ held next_held rest tests.1 ready are_held
+                (λ term is_it.
+                  T.halves_there plan.tier to packed input input_row i found.number (s.vector from) there (held.registers from) term
+                    (is_avx512 plan.tier tests.0)
+                    (sym (ap (λ found. S.halves_found plan.tier plan.columns found (held.registers from)) found.is_number) ∙ is_it)
+                    (are_held.registers from) is_table) next
+      one_step s c (S.name_codes register half step) rest held next_held inside ready are_held is_result next =
+          go (S.named plan.tier plan.columns half step (held.registers register)) refl is_result
+        where
+          go : (found : Option Term) → S.named plan.tier plan.columns half step (held.registers register) ≡ found
+              → S.put register held found ≡ some next_held
+              → Block this rest s c
+          go none _ is_result = absurd grind_qf
+          go (some term) is_it is_result =
+              next s c refl ready
+                (subst (λ held. AreHeld i held s c) (given_by _ next_held is_result)
+                  (record {
+                    registers = λ other. chosen other (eqb other register) refl;
+                    cells = are_held.cells;
+                  }))
+            where
+              chosen : (other : ℕ) (is_same_one : Bool) → eqb other register ≡ is_same_one
+                  → HoldsAt i (cond is_same_one term (held.registers other)) (s.vector other)
+              chosen other true is_other =
+                  subst (λ r. HoldsAt i term (s.vector r)) (sym (is_same other register is_other))
+                    (T.named_holds plan.tier to packed input input_row i half step (s.vector register) (held.registers register) term is_it
+                      (are_held.registers register))
+              chosen other false _ = are_held.registers other
+      one_step s c (S.make_scale register from factor) rest held next_held inside ready are_held is_result next =
+          let found = has_constant held next_held factor
+            (λ found. S.put register held (S.scaled plan.tier plan.columns (value_in found) (held.registers from))) refl is_result in
+          on_scale plan.tier register from factor (HoldsAt i (S.table found.number)) rest s c
+            (constant_found factor held found.number s c ready are_held found.is_number)
+            λ factors is_factor.
+              put_register s c register _ _ held next_held rest is_result ready are_held
+                (λ term is_it.
+                  T.scaled_holds plan.tier to packed input input_row i (found_value held factor) (s.vector from) factors (held.registers from) term is_it
+                    (value_lanes held factor found factors is_factor) (are_held.registers from)) next
+      one_step s c (S.read_input register column word) rest held next_held inside ready are_held is_result next =
+          let two = two_tests column plan.columns word input_words _ _ is_result in
+          let index : ℕ = i * input_words + word + column * input_row in
+          let there : index ≡ column * input_row + (i * input_words + word) = omega in
+          on_input plan.tier register column _ index rest s c
+            (input_place column word s c ready (within_groups i inside) two.0 two.1)
+            (set_register s c register _ (S.input column word) held next_held rest two.2 ready are_held
+              (λ k is_in.
+                all_lanes (c 2 index) k (input_word s c index ready) is_in
+                ∙ ready.finds_input index
+                ∙ ap (λ j. get_or input j 0) there)
+              next)
+      one_step s c (S.accumulate total codes other) rest held next_held inside ready are_held is_result next =
+          let tests = put_when (is_wide plan.tier) _ total held next_held is_result in
+          on_products plan.tier total codes other rest s c tests.0
+            (put_register s c total _ _ held next_held rest tests.1 ready are_held
+              (λ term is_it.
+                T.added_holds plan.tier to packed input input_row i (s.vector total) (s.vector codes) (s.vector other)
+                  (held.registers total) (held.registers codes) (held.registers other) term is_it
+                  (are_held.registers total) (are_held.registers codes) (are_held.registers other)) next)
+      one_step s c (S.multiply_pairs register codes other) rest held next_held inside ready are_held is_result next =
+          let tests = put_when (not (is_wide plan.tier)) _ register held next_held is_result in
+          let narrow = is_avx2 plan.tier tests.0 in
+          put_register s c register _ _ held next_held rest tests.1 ready are_held
+            (λ term is_it.
+              T.paired_holds plan.tier to packed input input_row i (s.vector codes) (s.vector other) (held.registers codes) (held.registers other) term
+                narrow.1 is_it (are_held.registers codes) (are_held.registers other)) next
+      one_step s c (S.add_pairs register one other) rest held next_held inside ready are_held is_result next =
+          let tests = put_when (not (is_wide plan.tier)) _ register held next_held is_result in
+          let narrow = is_avx2 plan.tier tests.0 in
+          on_add_pairs plan.tier register one other rest s c narrow.0
+            (put_register s c register _ _ held next_held rest tests.1 ready are_held
+              (λ term is_it.
+                T.more_pairs_holds plan.tier to packed input input_row i (s.vector one) (s.vector other) (held.registers one) (held.registers other) term
+                  is_it (are_held.registers one) (are_held.registers other)) next)
+      one_step s c (S.widen register from ones) rest held next_held inside ready are_held is_result next =
+          let found = has_constant held next_held ones
+            (λ found. S.put register held (S.when (not (is_wide plan.tier))
+              (S.widened plan.tier plan.columns (value_in found) (held.registers from)))) (nothing_when _ register held) is_result in
+          let tests = put_when (not (is_wide plan.tier)) _ register held next_held is_result in
+          let narrow = is_avx2 plan.tier tests.0 in
+          on_widen plan.tier register from ones (HoldsAt i (S.table found.number)) rest s c narrow.0
+            (constant_found ones held found.number s c ready are_held found.is_number)
+            λ there is_ones.
+              put_register s c register _ _ held next_held rest tests.1 ready are_held
+                (λ term is_it.
+                  T.widened_holds plan.tier to packed input input_row i (found_value held ones) (s.vector from) there (held.registers from) term
+                    narrow.1 is_it (value_lanes held ones found there is_ones) (are_held.registers from)) next
+      one_step s c (S.add register one other) rest held next_held inside ready are_held is_result next =
+          on_add plan.tier register one other rest s c
+            (put_register s c register _ _ held next_held rest is_result ready are_held
+              (λ term is_it.
+                T.summed_holds plan.tier to packed input input_row i (s.vector one) (s.vector other) (held.registers one) (held.registers other) term is_it
+                  (are_held.registers one) (are_held.registers other)) next)
+      one_step s c (S.convert register from block) rest held next_held inside ready are_held is_result next =
+          on_convert plan.tier register from rest s c
+            (put_register s c register _ _ held next_held rest is_result ready are_held
+              (λ term is_it.
+                T.converted_holds plan.tier to packed input input_row i block (s.vector from) (held.registers from) term is_it (are_held.registers from)) next)
+      one_step s c (S.make_factor register one other) rest held next_held inside ready are_held is_result next =
+          on_factor plan.tier register one other rest s c
+            (put_register s c register _ _ held next_held rest is_result ready are_held
+              (λ term is_it.
+                T.multiplied_holds plan.tier to packed input input_row i (s.vector one) (s.vector other) (held.registers one) (held.registers other) term is_it
+                  (are_held.registers one) (are_held.registers other)) next)
+      one_step s c (S.add_product total one other) rest held next_held inside ready are_held is_result next =
+          on_fused plan.tier total one other rest s c
+            (put_register s c total _ _ held next_held rest is_result ready are_held
+              (λ term is_it.
+                T.finished_holds plan.tier to packed input input_row i (s.vector total) (s.vector one) (s.vector other)
+                  (held.registers total) (held.registers one) (held.registers other) term is_it
+                  (are_held.registers total) (are_held.registers one) (are_held.registers other)) next)
+      one_step s c (S.read_total register column half) rest held next_held inside ready are_held is_result next =
+          let two = two_tests column plan.columns half (vectors plan.tier) _ _ is_result in
+          on_cell plan.tier register _ _ rest s c (cell_place column half s c ready two.0 two.1)
+            (set_register s c register _ (held.cells column half) held next_held rest two.2 ready are_held
+              (are_held.cells column half two.0 two.1) next)
+      one_step s c (S.write_total register column half) rest held next_held inside ready are_held is_result next =
+          let two = when_found (ltb column plan.columns && ltb half (vectors plan.tier)) _ next_held is_result in
+          let tests = both _ _ two.0 in
+          let is_column = is_less column plan.columns tests.0 in
+          let is_half = is_less half (vectors plan.tier) tests.1 in
+          on_store plan.tier register _ _ rest s c (cell_place column half s c ready is_column is_half)
+            (go is_column is_half (S.written plan.tier plan.columns column half (held.registers register)) refl two.1)
+        where
+          go : column < plan.columns → half < vectors plan.tier
+              → (found : Option Term) → S.written plan.tier plan.columns column half (held.registers register) ≡ found
+              → elim found [ none ↦ none | some term ↦ some (hold_cell column half term held) ] ≡ some next_held
+              → Block this rest s (with_area 0
+                  (stored size32 (column * rows plan.tier + lanes plan.tier * half) (lanes plan.tier) (s.vector register) (c 0)) c)
+          go is_column is_half none _ is_result = absurd grind_qf
+          go is_column is_half (some term) is_it is_result =
+              next s _ refl (after_store column half (s.vector register) s c is_column is_half ready)
+                (cells_after column half term (held.registers register) held next_held s c register is_half refl is_it
+                  (given_by _ next_held is_result) are_held)
+      one_step s c (S.fetch offset) rest held next_held inside ready are_held is_result next =
+          next s c refl ready (subst (λ held. AreHeld i held s c) (given_by _ next_held is_result) are_held)
+
+      -- The induction. What follows the schedule finds what the symbols say.
+      pub all_steps : (steps : List Step) (s : Registers) (c : Contents) (rest : List Instruction) (held final : Held)
+          → (i < groups) ⊎ (S.are_outside steps ≡ true)
+          → Ready i s c
+          → AreHeld i held s c
+          → follow plan.tier plan.columns steps held ≡ some final
+          → After s final rest
+          → Block this (generated plan.tier steps rest) s c
+      all_steps [] s c rest held final inside ready are_held is_final next =
+          next s c refl ready (subst (λ held. AreHeld i held s c) (given_by _ final is_final) are_held)
+      all_steps (step ∷ steps) s c rest held final inside ready are_held is_final next =
+          go (advance plan.tier plan.columns step held) refl (λ s c held. all_steps steps s c rest held final (later inside)) is_final
+        where
+          here : (i < groups) ⊎ (S.are_outside (step ∷ steps) ≡ true) → Inside i (reads_record step)
+          here (inl is_in) = inl is_in
+          here (inr is_so) = inr (turned (reads_record step) (both _ _ is_so).0)
+            where
+              turned : (it : Bool) → not it ≡ true → it ≡ false
+              turned false _ = refl
+              turned true holds = absurd grind_qf
+          later : (i < groups) ⊎ (S.are_outside (step ∷ steps) ≡ true) → (i < groups) ⊎ (S.are_outside steps ≡ true)
+          later (inl is_in) = inl is_in
+          later (inr is_so) = inr ((both _ _ is_so).1)
+          go : (found : Option Held)
+              → advance plan.tier plan.columns step held ≡ found
+              → ((s : Registers) (c : Contents) (held : Held) → Ready i s c → AreHeld i held s c
+                  → follow plan.tier plan.columns steps held ≡ some final
+                  → After s final rest → Block this (generated plan.tier steps rest) s c)
+              → elim found [ none ↦ none | some next ↦ follow plan.tier plan.columns steps next ] ≡ some final
+              → Block this (instruction plan.tier step (generated plan.tier steps rest)) s c
+          go none _ _ is_final = absurd grind_qf
+          go (some next_held) is_found later is_final =
+              one_step s c step (generated plan.tier steps rest) held next_held (here inside) ready are_held is_found
+                λ after there same ready are_held.
+                  later after there next_held ready are_held is_final
+                    λ last there same_last. next last there (same_last ∙ same)

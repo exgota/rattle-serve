@@ -1,0 +1,112 @@
+-- Four products in one step or in two, and digits in base 3.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.proved_ptq1.specs use Slot, bit_of, byte_of, code_in, half_of, quad, signed_byte, third, two
+from RattleAssembly.Operands use sign_extended, wrap
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use joined, lane, size16, size32, size8
+from RattleAssembly.Vector use nearest, on_integers, signed_products
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from native.Bool use leb, ltb
+from native.Nat use mod-lt, mul-add, mul-le-mul
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub signed_same : (byte : ℕ) → byte < 2 ^ 8 → sign_extended size8 size32 byte ≡ signed_byte byte
+signed_same byte is_byte = grind
+
+pub is_byte_of : (word place : ℕ) → lane size8 place word ≡ byte_of word place
+unfolding lane
+is_byte_of word place = refl
+
+pub is_half_of : (word place : ℕ) → lane size16 place word ≡ half_of word place
+unfolding lane
+is_half_of word place = refl
+
+pub quad-cong : (f g : ℕ → ℕ) (input : ℕ) → ((place : ℕ) → place < 4 → f place ≡ g place) → quad f input ≡ quad g input
+quad-cong f g input same = λ t.
+    same 0 omega t * signed_byte (byte_of input 0) + same 1 omega t * signed_byte (byte_of input 1)
+    + same 2 omega t * signed_byte (byte_of input 2) + same 3 omega t * signed_byte (byte_of input 3)
+
+pub same_products : (factors other : ℕ) → W.byte_products factors other ≡ quad (byte_of factors) other
+same_products factors other = λ t. one 0 t + one 1 t + one 2 t + one 3 t
+  where
+    one : (place : ℕ)
+        → lane size8 place factors * sign_extended size8 size32 (lane size8 place other)
+          ≡ byte_of factors place * signed_byte (byte_of other place)
+    one place = λ t.
+        is_byte_of factors place t * (ap (sign_extended size8 size32) (is_byte_of other place) ∙ signed_same _ (mod-lt _ omega)) t
+
+-- A code is less than 4.
+pub code-lt : (words : ℕ → ℕ) (slot : Slot) → code_in words slot < 4
+code-lt words (third _ _ _) = omega
+code-lt words (two a b c d) = go _ _ (mod-lt (words a / 2 ^ b) omega) (mod-lt (words c / 2 ^ d) omega)
+  where
+    go : (one other : ℕ) → one < 2 → other < 2 → one + 2 * other < 4
+    go one other is_one is_other = omega
+
+-- ## Sums that fit 16 bits
+
+-- A sum of `count` pairs of products, or a small one below 2 ^ 32.
+abbrev pub IsSmall : (count n : ℕ) → Type 0
+IsSmall count n = (n % 2 ^ 32 ≤ 1024 * count) ⊎ (2 ^ 32 ≤ n % 2 ^ 32 + 1024 * count)
+
+pub small_sum : (a b m n : ℕ) → a + b ≤ 16 → IsSmall a m → IsSmall b n → IsSmall (a + b) (m + n)
+small_sum a b m n fits is_m is_n =
+    elim is_m [
+      | inl low ↦ elim is_n [ | inl less ↦ inl omega | inr more ↦ go omega ]
+      | inr high ↦ elim is_n [ | inl less ↦ go omega | inr more ↦ inr omega ]
+    ]
+  where
+    go : IsSmall (a + b) (m + n) → IsSmall (a + b) (m + n)
+    go it = it
+
+whole_byte : (byte : ℕ) → byte < 2 ^ 8 → byte + (2 ^ 32 - 2 ^ 8) + (256 - byte) ≡ 2 ^ 32
+whole_byte byte is_byte = omega
+
+-- One product, at most 384 either way.
+abbrev IsOne : ℕ → Type 0
+IsOne n = (n % 2 ^ 32 ≤ 384) ⊎ (2 ^ 32 ≤ n % 2 ^ 32 + 384)
+
+is_one : (code byte : ℕ) → code < 4 → byte < 2 ^ 8 → IsOne (code * signed_byte byte)
+is_one code byte is_code is_byte = go (ltb byte 128) refl
+  where
+    go : (low : Bool) → ltb byte 128 ≡ low → IsOne (code * cond low byte (byte + (2 ^ 32 - 2 ^ 8)))
+    go true is_low =
+        let small : byte ≤ 127 = grind_qf only is_low in
+        let few : code ≤ 3 = omega in
+        let most : code * byte ≤ 3 * 127 = mul-le-mul few small in inl omega
+    go false is_high =
+        let small_byte : byte < 2 ^ 8 = is_byte in
+        let gap : ℕ = 256 - byte in
+        let high : 128 ≤ byte = grind_qf only is_high in
+        let small : gap ≤ 128 = omega in
+        let few : code ≤ 3 = omega in
+        let most : code * gap ≤ 3 * 128 = mul-le-mul few small in
+        let whole : code * (byte + (2 ^ 32 - 2 ^ 8)) + code * gap ≡ code * 2 ^ 32 =
+          sym (mul-add code _ gap) ∙ ap (λ n. code * n) (whole_byte byte small_byte) in
+        let ways : (code * gap ≡ 0) ⊎ (0 < code * gap) = omega in
+        elim ways [ inl none ↦ inl omega | inr some ↦ inr omega ]
+
+-- One of the two pairs of products that a step has.
+abbrev pub pair_of : (codes : ℕ → ℕ) (input j : ℕ) → ℕ
+pair_of codes input j =
+    codes (2 * j) * signed_byte (byte_of input (2 * j)) + codes (2 * j + 1) * signed_byte (byte_of input (2 * j + 1))
+
+pub small_pair : (codes : ℕ → ℕ) (input j : ℕ) → ((place : ℕ) → codes place < 4) → IsSmall 1 (pair_of codes input j)
+small_pair codes input j are_codes =
+    both _ _ (is_one _ _ (are_codes (2 * j)) (mod-lt _ omega)) (is_one _ _ (are_codes (2 * j + 1)) (mod-lt _ omega))
+  where
+    both : (a b : ℕ) → IsOne a → IsOne b → IsSmall 1 (a + b)
+    both a b is_a is_b = grind
+
+-- It does not clamp.
+pub kept_pair : (n : ℕ) → IsSmall 1 n → nearest true size16 (wrap size32 n) % 2 ^ 16 ≡ n % 2 ^ 16
+kept_pair n is_small = grind
+
+-- 16 bits have all of a small sum.
+pub extended : (n lane count : ℕ) → count ≤ 8 → IsSmall count n → lane ≡ n % 2 ^ 16
+    → sign_extended size16 size32 lane % 2 ^ 32 ≡ n % 2 ^ 32
+extended n lane count fits is_small is_lane = grind

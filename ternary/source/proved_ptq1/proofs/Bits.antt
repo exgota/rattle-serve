@@ -1,0 +1,220 @@
+-- What the vector steps that move bits do to each bit of a lane.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+
+from Rattle.proved_ptq1.specs.Generator use merging, picking
+from Rattle.proved_ptq1.specs.Schedule use has_bit, number
+from RattleAssembly.Operands use invert, is_negative, right_signed, shifted
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use Size, bits, joined, lane, size16, size32, size8
+use RattleAssembly.Wide as W
+from RattleAssembly.Wide use by_table
+from native.Bits use
+    bit_not, eq_of_test_bit-eq_of_lt, test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or,
+    test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit_def, test_bit_of_lt-two-pow
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-div-eq-div-mul, mod-lt
+use native.Nat
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+tested : (n i : ℕ) → has_bit n i ≡ test_bit n i
+tested n i = sym (test_bit_def n i)
+
+pub equal_bits : (w a b : ℕ) → a < 2 ^ w → b < 2 ^ w → ((i : ℕ) → i < w → has_bit a i ≡ has_bit b i) → a ≡ b
+equal_bits w a b is_a is_b same =
+    eq_of_test_bit-eq_of_lt w a b is_a is_b λ i is_in. sym (tested a i) ∙ same i is_in ∙ tested b i
+
+pub bit-mod : (w n i : ℕ) → i < w → has_bit (n % 2 ^ w) i ≡ has_bit n i
+bit-mod w n i is_in =
+    let low : ltb i w ≡ true = grind in
+    tested _ i ∙ test_bit-mod-two-pow w n i ∙ rw low (sym (tested n i))
+
+pub bit-past : (w n i : ℕ) → n < 2 ^ w → w ≤ i → has_bit n i ≡ false
+bit-past w n i is_small is_past = tested n i ∙ test_bit_of_lt-two-pow w n i is_small is_past
+
+pub bit-right : (c n i : ℕ) → has_bit (n / 2 ^ c) i ≡ has_bit n (i + c)
+bit-right c n i = tested _ i ∙ test_bit-div-two-pow c n i ∙ sym (tested n (c + i)) ∙ ap (has_bit n) omega
+
+pub bit-left : (c n i : ℕ) → has_bit (n * 2 ^ c) i ≡ cond (ltb i c) false (has_bit n (i - c))
+bit-left c n i = tested _ i ∙ test_bit-mul-two-pow c n i ∙ rw (← tested n (i - c)) (go (has_bit n (i - c)))
+  where
+    go : (bit : Bool) → (leb c i && bit) ≡ cond (ltb i c) false bit
+    go bit = grind_qf
+
+pub bit-and : (a b i : ℕ) → has_bit (bit_and a b) i ≡ (has_bit a i && has_bit b i)
+bit-and a b i = tested _ i ∙ test_bit-bit_and a b i ∙ λ t. (sym (tested a i) t && sym (tested b i) t)
+
+pub bit-or : (a b i : ℕ) → has_bit (bit_or a b) i ≡ (has_bit a i || has_bit b i)
+bit-or a b i = tested _ i ∙ test_bit-bit_or a b i ∙ λ t. (sym (tested a i) t || sym (tested b i) t)
+
+pub bit-invert : (n i : ℕ) → n < 2 ^ 32 → i < 32 → has_bit (2 ^ 32 - 1 - n) i ≡ not (has_bit n i)
+bit-invert n i is_word is_in =
+    let low : ltb i 32 ≡ true = grind in
+    let same : 2 ^ 32 - 1 - n ≡ bit_not 32 n = omega in
+    tested _ i ∙ ap (λ n. test_bit n i) same ∙ test_bit-bit_not 32 n i ∙ rw low (ap not (sym (tested n i)))
+
+-- ## Shifts of one lane
+
+pub right_bit : (w c n i : ℕ) → n < 2 ^ w → i < w
+    → has_bit (n / 2 ^ c % 2 ^ w) i ≡ cond (ltb (i + c) w) (has_bit n (i + c)) false
+right_bit w c n i is_small is_in = bit-mod w _ i is_in ∙ bit-right c n i ∙ go (ltb (i + c) w) refl
+  where
+    go : (it : Bool) → ltb (i + c) w ≡ it → has_bit n (i + c) ≡ cond it (has_bit n (i + c)) false
+    go true _ = refl
+    go false is_past = bit-past w n (i + c) is_small (grind_qf only is_past)
+
+pub left_bit : (w c n i : ℕ) → i < w
+    → has_bit (n * 2 ^ c % 2 ^ w % 2 ^ w) i ≡ cond (ltb i c) false (has_bit n (i - c))
+left_bit w c n i is_in = bit-mod w _ i is_in ∙ bit-mod w _ i is_in ∙ bit-left c n i
+
+pub signed_bit : (c n i : ℕ) → n < 2 ^ 32 → i < 32
+    → has_bit (shifted right_signed size32 n c % 2 ^ 32) i ≡ cond (ltb (i + c) 32) (has_bit n (i + c)) (has_bit n 31)
+signed_bit c n i is_word is_in = bit-mod 32 _ i is_in ∙ go (is_negative size32 n) refl
+  where
+    go : (sign : Bool) → is_negative size32 n ≡ sign
+        → has_bit (cond sign (invert size32 (invert size32 n / 2 ^ c)) (n / 2 ^ c)) i
+          ≡ cond (ltb (i + c) 32) (has_bit n (i + c)) (has_bit n 31)
+    go false is_low =
+        let less : n < 2 ^ 31 = grind_qf only is_low in
+        let top : has_bit n 31 ≡ false = bit-past 31 n 31 less omega in
+        rw top (sym (bit-mod 32 _ i is_in) ∙ right_bit 32 c n i is_word is_in)
+    go true is_high =
+        let other : ℕ = 2 ^ 32 - 1 - n in
+        let small : other < 2 ^ 32 = omega in
+        let least : 2 ^ 31 ≤ n = grind_qf only is_high in
+        let top : has_bit n 31 ≡ true =
+          (let one : n / 2 ^ 31 % 2 ≡ 1 = omega only (least, is_word) in ap (λ n. eqb n 1) one) in
+        let fits : other / 2 ^ c < 2 ^ 32 = omega (native.Nat.div-le_self other (2 ^ c)) in
+        rw top
+          (bit-invert (other / 2 ^ c) i fits is_in ∙ ap not (bit-right c other i) ∙ by (ltb (i + c) 32) refl)
+      where
+        by : (it : Bool) → ltb (i + c) 32 ≡ it
+            → not (has_bit (2 ^ 32 - 1 - n) (i + c)) ≡ cond it (has_bit n (i + c)) true
+        by true is_low = rw (bit-invert n (i + c) is_word (grind_qf only is_low)) (twice (has_bit n (i + c)))
+          where
+            twice : (b : Bool) → not (not b) ≡ b
+            twice true = refl
+            twice false = refl
+        by false is_past =
+            let small : 2 ^ 32 - 1 - n < 2 ^ 32 = omega in
+            ap not (bit-past 32 _ (i + c) small (grind_qf only is_past))
+
+-- ## Where a lane has the bits of a smaller one
+
+pub part : (size : Size) (j n i : ℕ) → i < bits size → has_bit (lane size j n) i ≡ has_bit n (i + bits size * j)
+unfolding lane
+part size j n i is_in = bit-mod (bits size) _ i is_in ∙ bit-right (bits size * j) n i
+
+pub in_halves : (k i vector : ℕ) → i < 32
+    → has_bit (lane size32 k vector) i ≡ has_bit (lane size16 (2 * k + i / 16) vector) (i % 16)
+in_halves k i vector is_in =
+    let low : i % 16 < 16 = omega in
+    let split : i ≡ i % 16 + i / 16 * 16 = omega in
+    sym (
+      ap (λ n. has_bit n (i % 16)) (sym (lane-lane size16 size32 2 (i / 16) k vector refl omega))
+      ∙ part size16 (i / 16) (lane size32 k vector) (i % 16) low
+      ∙ ap (has_bit (lane size32 k vector)) omega)
+
+pub in_bytes : (k i vector : ℕ) → i < 32
+    → has_bit (lane size32 k vector) i ≡ has_bit (lane size8 (4 * k + i / 8) vector) (i % 8)
+in_bytes k i vector is_in =
+    let low : i % 8 < 8 = omega in
+    sym (
+      ap (λ n. has_bit n (i % 8)) (sym (lane-lane size8 size32 4 (i / 8) k vector refl omega))
+      ∙ part size8 (i / 8) (lane size32 k vector) (i % 8) low
+      ∙ ap (has_bit (lane size32 k vector)) omega)
+
+-- ## Three operands
+
+-- `by_table`, of one bit.
+abbrev like : (row place : ℕ) → Bool → Bool
+like row place bit = cond (W.has_bit row place) bit (not bit)
+
+abbrev table_bit : (table rows : ℕ) (a b c : Bool) → Bool
+table_bit _ zero _ _ _ = false
+table_bit table (suc row) a b c =
+    let earlier = table_bit table row a b c in
+    cond (W.has_bit table row) (earlier || (like row 2 a && (like row 1 b && like row 0 c))) earlier
+
+mod _ (a b c i : ℕ) (is_a : a < 2 ^ 32) (is_b : b < 2 ^ 32) (is_c : c < 2 ^ 32) (is_in : i < 32) where
+  like_bit : (row place n : ℕ) → n < 2 ^ 32
+      → has_bit (cond (W.has_bit row place) n (invert size32 n)) i ≡ like row place (has_bit n i)
+  like_bit row place n is_word = go (W.has_bit row place)
+    where
+      go : (it : Bool) → has_bit (cond it n (invert size32 n)) i ≡ cond it (has_bit n i) (not (has_bit n i))
+      go true = refl
+      go false = bit-invert n i is_word is_in
+
+  row_bit : (row : ℕ)
+      → has_bit (W.spelling size32 row a b c) i
+        ≡ (like row 2 (has_bit a i) && (like row 1 (has_bit b i) && like row 0 (has_bit c i)))
+  row_bit row =
+      bit-and _ _ i
+      ∙ λ t. (like_bit row 2 a is_a t && (bit-and _ _ i ∙ λ t. (like_bit row 1 b is_b t && like_bit row 0 c is_c t)) t)
+
+  by_table-bit : (table rows : ℕ)
+      → has_bit (by_table size32 table rows a b c) i ≡ table_bit table rows (has_bit a i) (has_bit b i) (has_bit c i)
+  by_table-bit table zero = bit-past 0 0 i omega omega
+  by_table-bit table (suc row) = go (W.has_bit table row) (by_table-bit table row)
+    where
+      go : (it : Bool)
+          → has_bit (by_table size32 table row a b c) i ≡ table_bit table row (has_bit a i) (has_bit b i) (has_bit c i)
+          → has_bit
+              (cond it (bit_or (by_table size32 table row a b c) (W.spelling size32 row a b c)) (by_table size32 table row a b c)) i
+            ≡ cond it
+                (table_bit table row (has_bit a i) (has_bit b i) (has_bit c i)
+                  || (like row 2 (has_bit a i) && (like row 1 (has_bit b i) && like row 0 (has_bit c i))))
+                (table_bit table row (has_bit a i) (has_bit b i) (has_bit c i))
+      go false earlier = earlier
+      go true earlier = bit-or _ _ i ∙ λ t. (earlier t || row_bit row t)
+
+  pub picked_bit : has_bit (by_table size32 picking 8 a b c) i ≡ cond (has_bit c i) (has_bit b i) (has_bit a i)
+  picked_bit = by_table-bit picking 8 ∙ go (has_bit a i) (has_bit b i) (has_bit c i)
+    where
+      go : (a b c : Bool) → table_bit picking 8 a b c ≡ cond c b a
+      go true true true = refl
+      go true true false = refl
+      go true false true = refl
+      go true false false = refl
+      go false true true = refl
+      go false true false = refl
+      go false false true = refl
+      go false false false = refl
+
+  pub merged_bit : has_bit (by_table size32 merging 8 a b c) i ≡ cond (has_bit c i) (has_bit a i || has_bit b i) (has_bit b i)
+  merged_bit = by_table-bit merging 8 ∙ go (has_bit a i) (has_bit b i) (has_bit c i)
+    where
+      go : (a b c : Bool) → table_bit merging 8 a b c ≡ cond c (a || b) b
+      go true true true = refl
+      go true true false = refl
+      go true false true = refl
+      go true false false = refl
+      go false true true = refl
+      go false true false = refl
+      go false false true = refl
+      go false false false = refl
+
+-- ## Numbers from bits
+
+five_bits : (m : ℕ) → number 5 (has_bit m) ≡ m % 32
+five_bits m =
+    (λ t. 0 + 2 ^ 0 * one 0 t + 2 ^ 1 * one 1 t + 2 ^ 2 * one 2 t + 2 ^ 3 * one 3 t + 2 ^ 4 * one 4 t) ∙ omega
+  where
+    go : (bit : ℕ) → bit < 2 → cond (eqb bit 1) 1 0 ≡ bit
+    go zero _ = refl
+    go (suc zero) _ = refl
+    go (suc (suc _)) is_bit = absurd omega
+    one : (i : ℕ) → cond (has_bit m i) 1 0 ≡ m / 2 ^ i % 2
+    one i = go _ (mod-lt (m / 2 ^ i) omega)
+
+pub number-cong : (count : ℕ) (f g : ℕ → Bool) → ((i : ℕ) → i < count → f i ≡ g i) → number count f ≡ number count g
+number-cong zero f g same = refl
+number-cong (suc count) f g same =
+    λ t. number-cong count f g (λ i is_in. same i omega) t + 2 ^ count * cond (same count omega t) 1 0
+
+pub five_from : (s n : ℕ) → number 5 (λ i. has_bit n (s + i)) ≡ n / 2 ^ s % 32
+five_from s n =
+    number-cong 5 _ _ (λ i _. let same : i + s ≡ s + i = omega in sym (bit-right s n i ∙ ap (has_bit n) same))
+    ∙ five_bits (n / 2 ^ s)

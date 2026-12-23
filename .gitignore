@@ -1,0 +1,6 @@
+/work/
+/dist/
+__pycache__/
+.DS_Store
+*.gguf
+*.cache

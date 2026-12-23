@@ -1,0 +1,672 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Bits
+pub mod Dot
+pub mod Running
+pub mod Terms
+pub mod Loads
+pub mod Machine
+pub mod Kernel
+pub mod Whole
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+use Rattle.proved_ptq1.crate.assembly as assembly
+use Rattle.proved_ptq1.crate.needs as needs
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.proved_ptq1.crate.proofs.Kernel use implements
+from Rattle.proved_ptq1.specs use
+    Fits, IsProduct, avx2, avx512, block_sum, code_in, cvt32, factor_at, fma32, half_of, mul32, of_half, place_of_word, product_at, quad,
+    record_words, result_at, row_word, rows, scale_word, signed_byte, byte_of, slot, sum_after, sum_of, table_at, tier_of, word_in
+from Rattle.proved_ptq1.crate.proofs.Whole use
+    adds_next_avx2, adds_next_avx512, had_turn, is_ptq1_avx2, is_ptq1_avx512,
+    kernel_fits_avx2, kernel_fits_avx512, no_turn, not_yet
+from Rattle.proved_ptq1.specs.Whole use
+    AreSums, IsAt, IsBlock, block_at, IsPtq1Product, block_byte, block_scale, byte_sum, digit_of, input_there, trit, turns
+from Rattle.proved_ptq1.specs.Plans use by_digits, by_pairs
+from RattleAssembly.Floats use first_nan, result, value
+from RattleAssembly.Operands use width32
+from RattleIeee.Arithmetic use mul, mul_add
+from RattleIeee.Bits use of_bits, of_fields, to_bits
+from RattleIeee.Float use Float, binary32, canonical_nan, canonicalize, fin, inf, is_nan, nan
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleSep.Proofs.Ieee.Bits use odd_no_nan, to_bits-of_bits
+from RattleSep.Proofs.Ieee.Nan use is_nan-of_int
+from native.Bool use ltb
+from std.Option use some
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length, length-set, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Floats. These lemmas come from llama2.rt v0.7 and the two crates before this one.
+
+canon_not_nan : (x y : Float) → is_nan y ≡ false → canonicalize x ≡ y → x ≡ y
+canon_not_nan (fin _ _ _) _ _ h = h
+canon_not_nan (inf _) _ _ h = h
+canon_not_nan (nan _ _ _) y no_nan h = absurd (grind_qf only (no_nan, ap is_nan h))
+
+is_nan_canon : (x : Float) → is_nan (canonicalize x) ≡ is_nan x
+is_nan_canon (fin _ _ _) = refl
+is_nan_canon (inf _) = refl
+is_nan_canon (nan _ _ _) = refl
+
+mul_canon : (x y : Float) → mul binary32 (canonicalize x) (canonicalize y) ≡ mul binary32 x y
+mul_canon (nan _ _ _) _ = refl
+mul_canon (fin _ _ _) (nan _ _ _) = refl
+mul_canon (inf _) (nan _ _ _) = refl
+mul_canon (fin _ _ _) (fin _ _ _) = refl
+mul_canon (fin _ _ _) (inf _) = refl
+mul_canon (inf _) (fin _ _ _) = refl
+mul_canon (inf _) (inf _) = refl
+
+first_nan_cons_yes : (x : Float) (xs : List Float) → is_nan x ≡ true → first_nan (x ∷ xs) ≡ first_nan [ x ]
+first_nan_cons_yes (nan _ _ _) _ _ = refl
+first_nan_cons_yes (fin _ _ _) _ h = absurd (grind_qf only h)
+first_nan_cons_yes (inf _) _ h = absurd (grind_qf only h)
+
+first_nan_cons_no : (x : Float) (xs : List Float) → is_nan x ≡ false → first_nan (x ∷ xs) ≡ first_nan xs
+first_nan_cons_no (fin _ _ _) _ _ = refl
+first_nan_cons_no (inf _) _ _ = refl
+first_nan_cons_no (nan _ _ _) _ h = absurd (grind_qf only h)
+
+pub quiet_nan-returns {𝓁} : needs.quiet_nan-returns-goal {𝓁}
+quiet_nan-returns known =
+    let a = known.args.a in
+    let r = known.ranges.a in
+    let hn = known.requires in
+    grind (odd_no_nan 24, r, hn)
+
+pub x86_cvt32-returns {𝓁} : needs.x86_cvt32-returns-goal {𝓁}
+unfolding cvt32
+x86_cvt32-returns known =
+    let a = known.args.a in
+    let ra = known.ranges.a in
+    let s = known.if-a-ge2147483648.signed in
+    let zeq : s ≡ cond (RattleAssembly.Operands.is_negative RattleAssembly.State.size32 a)
+        (negsuc (RattleAssembly.Operands.invert RattleAssembly.State.size32 a)) (pos a) =
+      elim known.if-a-ge2147483648.branch [
+        | inl w ↦ grind_qf only (w.signed-is, w.signed.is, w.if-a-ge2147483648.is, ra)
+        | inr w ↦ grind_qf only (w.signed-is, w.signed.is, w.if-a-ge2147483648.is, ra)
+      ] in
+    let no_nan = is_nan-of_int binary32 s in
+    let eq_f : of_bits binary32 known.to_bits.result ≡ RattleIeee.Convert.of_int binary32 s =
+      canon_not_nan _ _ no_nan (known.to_bits.ensures.value ∙ known.cast-f.ensures.value) in
+    let back : to_bits binary32 (of_bits binary32 known.to_bits.result) ≡ known.to_bits.result =
+      to_bits-of_bits binary32 known.to_bits.result (omega known.to_bits.range) in
+    let bits_eq : known.to_bits.result ≡ to_bits binary32 (RattleIeee.Convert.of_int binary32 s) =
+      sym back ∙ ap (to_bits binary32) eq_f in
+    grind_qf only (bits_eq, zeq, known.to_bits.range)
+
+pub x86_mul32-returns {𝓁} : needs.x86_mul32-returns-goal {𝓁}
+unfolding result mul32
+x86_mul32-returns known =
+    let a = known.args.a in
+    let b = known.args.b in
+    let va = of_bits binary32 a in
+    let vb = of_bits binary32 b in
+    let prod_eq : known.r.result ≡ mul binary32 va vb =
+      known.r.is
+        ∙ ap (λ x. mul binary32 x known.from-2.result) (known.from.ensures.value ∙ ap canonicalize known.from_bits.ensures.value)
+        ∙ ap (λ y. mul binary32 (canonicalize va) y) (known.from-2.ensures.value ∙ ap canonicalize known.from_bits-2.ensures.value)
+        ∙ mul_canon va vb in
+    let bits = known.to_bits-bits.result in
+    let cbits : canonicalize (of_bits binary32 bits) ≡ mul binary32 va vb =
+      known.to_bits-bits.ensures.value ∙ prod_eq in
+    let nan_eq : known.is_nan.result ≡ is_nan (mul binary32 va vb) =
+      known.is_nan.ensures.value
+        ∙ ap is_nan known.from_bits-3.ensures.value
+        ∙ sym (is_nan_canon (of_bits binary32 bits))
+        ∙ ap is_nan cbits in
+    elim known.if-is_nan.branch [
+      | inl w ↦
+          let is_n : is_nan (mul binary32 va vb) ≡ true = sym nan_eq ∙ w.if-is_nan.is in
+          let fn_a = w.is_nan-then-is_nan.ensures.value ∙ ap is_nan w.from_bits-then-is_nan.ensures.value in
+          elim w.if-is_nan-then-is_nan.branch [
+            | inl wa ↦
+                let ha : is_nan va ≡ true = sym fn_a ∙ wa.if-is_nan-then-is_nan.is in
+                let step = first_nan_cons_yes va [ vb ] ha in
+                grind_qf only (w.value-is, wa.value-is, wa.quiet_nan.ensures.value, is_n, step)
+            | inr wa ↦
+                let ha : is_nan va ≡ false = sym fn_a ∙ wa.if-is_nan-then-is_nan.is in
+                let step1 = first_nan_cons_no va [ vb ] ha in
+                let fn_b = wa.is_nan-else-is_nan.ensures.value ∙ ap is_nan wa.from_bits-else-is_nan.ensures.value in
+                elim wa.if-is_nan-else-is_nan.branch [
+                  | inl wb ↦
+                      let hb : is_nan vb ≡ true = sym fn_b ∙ wb.if-is_nan-else-is_nan.is in
+                      grind_qf only (w.value-is, wa.value-is, wb.value-is, wb.quiet_nan-then-is_nan.ensures.value, is_n, step1)
+                  | inr wb ↦
+                      let hb : is_nan vb ≡ false = sym fn_b ∙ wb.if-is_nan-else-is_nan.is in
+                      let step2 = first_nan_cons_no vb [] hb in
+                      grind_qf only (w.value-is, wa.value-is, wb.value-is, is_n, step1, step2)
+                ]
+          ]
+      | inr w ↦
+          let no_n : is_nan (mul binary32 va vb) ≡ false = sym nan_eq ∙ w.if-is_nan.is in
+          let eq_f : of_bits binary32 bits ≡ mul binary32 va vb = canon_not_nan _ _ no_n cbits in
+          let back : to_bits binary32 (of_bits binary32 bits) ≡ bits =
+            to_bits-of_bits binary32 bits (omega known.to_bits-bits.range) in
+          let bits_eq : bits ≡ to_bits binary32 (mul binary32 va vb) = sym back ∙ ap (to_bits binary32) eq_f in
+          grind_qf only (w.value-is, bits_eq, no_n, known.to_bits-bits.range)
+    ]
+
+pub x86_fma32-returns {𝓁} : needs.x86_fma32-returns-goal {𝓁}
+unfolding result fma32
+x86_fma32-returns known =
+    let a = known.args.a in
+    let b = known.args.b in
+    let old = known.args.old in
+    let va = of_bits binary32 a in
+    let vb = of_bits binary32 b in
+    let vo = of_bits binary32 old in
+    let target = mul_add binary32 va vb vo in
+    let c_eq : canonicalize known.mul_add-r.result ≡ target =
+      known.mul_add-r.ensures.value
+        ∙ ap (λ x. mul_add binary32 x known.from_bits-2.result known.from_bits-3.result) known.from_bits.ensures.value
+        ∙ ap (λ y. mul_add binary32 va y known.from_bits-3.result) known.from_bits-2.ensures.value
+        ∙ ap (λ z. mul_add binary32 va vb z) known.from_bits-3.ensures.value in
+    let nan_eq : known.is_nan.result ≡ is_nan target =
+      known.is_nan.ensures.value ∙ sym (is_nan_canon known.mul_add-r.result) ∙ ap is_nan c_eq in
+    elim known.if-is_nan.branch [
+      | inl w ↦
+          let is_n : is_nan target ≡ true = sym nan_eq ∙ w.if-is_nan.is in
+          let fn_a = w.is_nan-then-is_nan.ensures.value ∙ ap is_nan w.from_bits-then-is_nan.ensures.value in
+          elim w.if-is_nan-then-is_nan.branch [
+            | inl wa ↦
+                let ha : is_nan va ≡ true = sym fn_a ∙ wa.if-is_nan-then-is_nan.is in
+                let step = first_nan_cons_yes va [ vb, vo ] ha in
+                grind_qf only (w.value-is, wa.value-is, wa.quiet_nan.ensures.value, is_n, step)
+            | inr wa ↦
+                let ha : is_nan va ≡ false = sym fn_a ∙ wa.if-is_nan-then-is_nan.is in
+                let step1 = first_nan_cons_no va [ vb, vo ] ha in
+                let fn_b = wa.is_nan-else-is_nan.ensures.value ∙ ap is_nan wa.from_bits-else-is_nan.ensures.value in
+                elim wa.if-is_nan-else-is_nan.branch [
+                  | inl wb ↦
+                      let hb : is_nan vb ≡ true = sym fn_b ∙ wb.if-is_nan-else-is_nan.is in
+                      let step2 = first_nan_cons_yes vb [ vo ] hb in
+                      grind_qf only (w.value-is, wa.value-is, wb.value-is, wb.quiet_nan-then-is_nan.ensures.value, is_n, step1, step2)
+                  | inr wb ↦
+                      let hb : is_nan vb ≡ false = sym fn_b ∙ wb.if-is_nan-else-is_nan.is in
+                      let step2 = first_nan_cons_no vb [ vo ] hb in
+                      let fn_o = wb.is_nan-else-is_nan-2.ensures.value ∙ ap is_nan wb.from_bits-else-is_nan-2.ensures.value in
+                      elim wb.if-is_nan-else-is_nan-2.branch [
+                        | inl wo ↦
+                            let ho : is_nan vo ≡ true = sym fn_o ∙ wo.if-is_nan-else-is_nan-2.is in
+                            grind_qf only (w.value-is, wa.value-is, wb.value-is, wo.value-is, wo.quiet_nan-then-is_nan-2.ensures.value, is_n, step1, step2)
+                        | inr wo ↦
+                            let ho : is_nan vo ≡ false = sym fn_o ∙ wo.if-is_nan-else-is_nan-2.is in
+                            let step3 = first_nan_cons_no vo [] ho in
+                            grind_qf only (w.value-is, wa.value-is, wb.value-is, wo.value-is, is_n, step1, step2, step3)
+                      ]
+                ]
+          ]
+      | inr w ↦
+          let no_n : is_nan target ≡ false = sym nan_eq ∙ w.if-is_nan.is in
+          let eq_f : known.mul_add-r.result ≡ target = canon_not_nan _ _ no_n c_eq in
+          let bits_eq : w.to_bits.result ≡ to_bits binary32 target =
+            w.to_bits.ensures.value ∙ ap (to_bits binary32) eq_f in
+          grind_qf only (w.value-is, bits_eq, no_n, w.to_bits.range)
+    ]
+
+-- ## The reference
+
+found : (l : List ℕ) (n value : ℕ) → get_elem? l n ≡ some value → get_or l n 0 ≡ value
+found [] n value is = grind only is
+found (x ∷ l) zero value is = grind only is
+found (x ∷ l) (suc n) value is = found l n value is
+
+words_of : (is_wide : Bool) (words : ℕ) → (is_wide ≡ true × words ≡ 240) ⊎ (is_wide ≡ false × words ≡ 68)
+    → words ≡ record_words (tier_of is_wide)
+words_of is_wide words ways = elim ways [
+  | inl (is, same) ↦ same ∙ ap (λ w. record_words (tier_of w)) (sym is)
+  | inr (is, same) ↦ same ∙ ap (λ w. record_words (tier_of w)) (sym is)
+]
+
+pub half_at-returns-clause-is_half {𝓁} : needs.half_at-returns-clause-is_half-goal {𝓁}
+half_at-returns-clause-is_half known =
+    let args = known.args in
+    let place = known.if-is_wide.place in
+    let is_place : place ≡ place_of_word (tier_of args.is_wide) args.row args.j =
+      elim known.if-is_wide.branch [
+        | inl w ↦ w.place-is ∙ w.place.is ∙ ap (λ is_wide. place_of_word (tier_of is_wide) args.row args.j) (sym w.if-is_wide.is)
+        | inr w ↦ w.place-is ∙ elim w.if-j-lt16.branch [
+            | inl v ↦ v.place-is ∙ v.place.is ∙ small args.j v.if-j-lt16.is
+            | inr v ↦ v.place-is ∙ v.place.is ∙ large args.j v.if-j-lt16.is
+          ] ∙ ap (λ is_wide. place_of_word (tier_of is_wide) args.row args.j) (sym w.if-is_wide.is)
+      ] in
+    let is_word : get_or args.packed.now (args.start + place / 2) 0 ≡ known.element-packed.value =
+      found args.packed.now (args.start + place / 2) _ known.element-packed.is in
+    let is_half : known.if-place-eq0.value ≡ half_of known.element-packed.value (place % 2) =
+      elim known.if-place-eq0.branch [
+        | inl w ↦
+            let is_whole : known.element-packed.value % 65536 ≡ known.element-packed.value / 1 % 65536 = omega in
+            w.value-is ∙ is_whole ∙ ap (half_of known.element-packed.value) (sym w.if-place-eq0.is)
+        | inr w ↦
+            let odd : place % 2 ≡ 1 = omega w.if-place-eq0.is in
+            let is_small : known.element-packed.value / 65536 ≡ known.element-packed.value / 65536 % 65536 = omega known.ranges-word.word in
+            w.value-is ∙ is_small ∙ ap (half_of known.element-packed.value) (sym odd)
+      ] in
+    is_half ∙ (λ t. half_of (sym is_word t) (place % 2))
+    ∙ ap (λ n. half_of (get_or args.packed.now (args.start + n / 2) 0) (n % 2)) is_place
+  where
+    small : (j : ℕ) → j < 16 → 16 * (j / 2) + 2 * known.args.row + j % 2 ≡ place_of_word avx2 known.args.row j
+    small j is_small = let yes : ltb j 16 ≡ true = grind_qf only is_small in rw yes refl
+    large : (j : ℕ) → 16 ≤ j → 128 + known.args.row ≡ place_of_word avx2 known.args.row j
+    large j is_large = let no : ltb j 16 ≡ false = grind_qf only is_large in rw no refl
+
+pub sum_of_block-loop-step-init {𝓁} : needs.sum_of_block-loop-step-init-goal {𝓁}
+sum_of_block-loop-step-init known =
+    let args = known.args in
+    let place : known.from.result + (32 + args.block) ≡ args.column * args.input_row + (args.group * 40 + (32 + args.block)) = omega known.from.is in
+    let first = found args.input.now _ _ known.element-input.is in
+    let is_small : known.element-input.value ≡ (known.element-input.value + 0) % 2 ^ 32 = omega known.ranges-sum.sum in
+    (omega, is_small ∙ (λ t. (sym first t + 0) % 2 ^ 32) ∙ ap (λ n. (get_or args.input.now n 0 + 0) % 2 ^ 32) place)
+
+one_more : (start before product new sum : ℕ) → sum ≡ (start + before) % 2 ^ 32 → new ≡ (sum + product % 2 ^ 32) % 2 ^ 32
+    → new ≡ (start + (before + product)) % 2 ^ 32
+one_more start before product new sum is_sum is_new = omega only (is_sum, is_new)
+
+pub sum_of_block-loop-step-preserved {𝓁} : needs.sum_of_block-loop-step-preserved-goal {𝓁}
+sum_of_block-loop-step-preserved known =
+    let args = known.args in
+    let tier = tier_of args.is_wide in
+    let step = known.loop-step.step in
+    let start : ℕ = get_or args.input.now (args.column * args.input_row + (args.group * 40 + (32 + args.block))) 0 in
+    let term : ℕ → ℕ = λ step. product_at tier args.packed.now args.input.now args.input_row args.column args.row args.group (8 * args.block + step) in
+    let words = words_of args.is_wide known.if-is_wide.value (elim known.if-is_wide.branch [
+        | inl w ↦ inl (w.if-is_wide.is, w.value-is)
+        | inr w ↦ inr (w.if-is_wide.is, w.value-is) ]) in
+    let is_start : known.start.result ≡ args.group * record_words tier = known.start.is ∙ ap (λ n. args.group * n) words in
+    let place : known.from.result + known.word.result ≡ args.column * args.input_row + (args.group * 40 + (8 * args.block + step)) =
+      omega (known.from.is, known.word.is) in
+    let input : get_or args.input.now (args.column * args.input_row + (args.group * 40 + (8 * args.block + step))) 0 ≡ known.element-input-2.value =
+      ap (λ n. get_or args.input.now n 0) (sym place) ∙ found args.input.now _ _ known.element-input-2.is in
+    let product : known.four_products.result ≡ term step % 2 ^ 32 =
+      known.four_products.ensures.value
+      ∙ (λ t. quad (λ place. code_in (row_word tier args.packed.now (is_start t) args.row) (slot tier (known.word.is t) place)) (sym input t) % 2 ^ 32) in
+    let next : suc step ≡ known.step.result = omega known.step.is in
+    let new = known.wrapping_add-sum.ensures.value ∙ ap (λ n. (known.loop-step.sum + n) % 2 ^ 32) product in
+    (omega (known.step.is, known.loop-step-test.is),
+      one_more start (sum_of step term) (term step) _ known.loop-step.sum known.loop-step.invariant.1 new
+      ∙ ap (λ n. (start + sum_of n term) % 2 ^ 32) next)
+
+pub sum_of_row-loop-index-preserved {𝓁} : needs.sum_of_row-loop-index-preserved-goal {𝓁}
+sum_of_row-loop-index-preserved known =
+    let args = known.args in
+    let tier = tier_of args.is_wide in
+    let index = known.loop-index.index in
+    let after : ℕ → ℕ = sum_after tier args.packed.now args.input.now args.input_row args.column args.row args.first in
+    let words = words_of args.is_wide known.if-is_wide.words (elim known.if-is_wide.branch [
+        | inl w ↦ inl (w.if-is_wide.is, w.words-is)
+        | inr w ↦ inr (w.if-is_wide.is, w.words-is) ]) in
+    let is_start : known.group.result * known.if-is_wide.words ≡ index / 4 * record_words tier = λ t. known.group.is t * words t in
+    let is_scale : known.if-is_wide-2.value ≡ scale_word tier = elim known.if-is_wide-2.branch [
+        | inl w ↦ w.value-is ∙ ap (λ w. scale_word (tier_of w)) (sym w.if-is_wide-2.is)
+        | inr w ↦ w.value-is ∙ ap (λ w. scale_word (tier_of w)) (sym w.if-is_wide-2.is) ] in
+    let next : suc index ≡ known.index.result = omega known.index.is in
+    let half : known.half_at.result ≡ row_word tier args.packed.now (index / 4 * record_words tier) args.row (scale_word tier) =
+      known.half_at.ensures.is_half ∙ (λ t. row_word tier args.packed.now (is_start t) args.row (is_scale t)) in
+    let input : known.element-input.value ≡ get_or args.input.now (args.column * args.input_row + (index / 4 * 40 + (36 + index % 4))) 0 =
+      sym (found args.input.now _ _ known.element-input.is)
+      ∙ (λ t. get_or args.input.now (args.column * args.input_row + (known.group.is t * 40 + (36 + known.block.is t))) 0) in
+    let factor : known.x86_mul32-factor.result ≡ factor_at tier args.packed.now args.input.now args.input_row args.column args.row (index / 4) (index % 4) =
+      known.x86_mul32-factor.ensures.value
+      ∙ (λ t. mul32 ((known.half_to_f32-scale.ensures.value ∙ ap of_half half) t) (input t)) in
+    let whole : known.x86_cvt32-whole.result ≡ cvt32 (block_sum tier args.packed.now args.input.now args.input_row args.column args.row (index / 4) (index % 4)) =
+      known.x86_cvt32-whole.ensures.value
+      ∙ ap cvt32 (known.sum_of_block.ensures.value
+        ∙ (λ t. block_sum tier args.packed.now args.input.now args.input_row args.column args.row (known.group.is t) (known.block.is t))) in
+    (omega (known.index.is, known.loop-index-test.is),
+      known.x86_fma32-sum.ensures.value
+      ∙ (λ t. fma32 (known.loop-index.invariant.1 t) (whole t) (factor t))
+      ∙ ap after next)
+
+pub multiply-loop-index-preserved {𝓁} : needs.multiply-loop-index-preserved-goal {𝓁}
+multiply-loop-index-preserved known =
+    let args = known.args in
+    let tier = tier_of args.is_wide in
+    let to = args.to.old in
+    let index = known.loop-index.index in
+    let height = known.if-is_wide.height in
+    let was = known.loop-index.invariant in
+    let value = result_at tier args.columns args.input_row to args.packed.now args.input.now args.groups in
+    let is_height : height ≡ rows tier = elim known.if-is_wide.branch [
+        | inl w ↦ w.height-is ∙ ap (λ w. rows (tier_of w)) (sym w.if-is_wide.is)
+        | inr w ↦ w.height-is ∙ ap (λ w. rows (tier_of w)) (sym w.if-is_wide.is) ] in
+    let is_index : known.index.result ≡ suc index = omega known.index.is in
+    let answer : (new : List ℕ) → length new ≡ length known.loop-index.to → get_or new index 0 ≡ value index
+        → ((i : ℕ) → ¬ (i ≡ index) → get_or new i 0 ≡ get_or known.loop-index.to i 0)
+        → (length new ≡ length to) × ((i : ℕ) → i < known.index.result → i < length to → get_or new i 0 ≡ value i)
+          × ((i : ℕ) → known.index.result ≤ i → get_or new i 0 ≡ get_or to i 0) =
+      λ new same_length here others.
+        (same_length ∙ was.1,
+          (λ i is_done is_in.
+            let ways : (i < index) ⊎ (i ≡ index) = omega (is_done, is_index) in
+            elim ways [
+              | inl before ↦ others i (omega before) ∙ was.2 i before is_in
+              | inr same ↦ ap (λ i. get_or new i 0) same ∙ here ∙ ap value (sym same)
+            ]),
+          λ i is_later. others i (omega (is_later, is_index)) ∙ was.3 i (omega (is_later, is_index))) in
+    let all : (length known.if-index-columns.to ≡ length to)
+          × ((i : ℕ) → i < known.index.result → i < length to → get_or known.if-index-columns.to i 0 ≡ value i)
+          × ((i : ℕ) → known.index.result ≤ i → get_or known.if-index-columns.to i 0 ≡ get_or to i 0) = elim known.if-index-columns.branch [
+        | inl w ↦
+            let first : w.element-to.value ≡ get_or to index 0 =
+              sym (found known.loop-index.to index _ w.element-to.is) ∙ was.3 index omega in
+            let is_in : ltb (index / rows tier) args.columns ≡ true =
+              ap (λ h. ltb (index / h) args.columns) (sym is_height) ∙ grind_qf only w.if-index-columns.is in
+            let result : w.sum_of_row-to.result ≡ value index =
+              w.sum_of_row-to.ensures.value
+              ∙ (λ t. sum_after tier args.packed.now args.input.now args.input_row (index / is_height t) (index % is_height t) (first t) (4 * args.groups))
+              ∙ rw is_in refl in
+            let there : index < length known.loop-index.to = omega (known.loop-index-test.is, known.len.ensures.value) in
+            subst (λ new. (length new ≡ length to) × ((i : ℕ) → i < known.index.result → i < length to → get_or new i 0 ≡ value i)
+                × ((i : ℕ) → known.index.result ≤ i → get_or new i 0 ≡ get_or to i 0)) (sym w.to-is)
+              (answer _ (grind only (length-set)) (grind only (get_or-set_same, there) ∙ result) (λ i other. grind only (get_or-set-ne, other)))
+        | inr w ↦
+            let is_out : ltb (index / rows tier) args.columns ≡ false =
+              ap (λ h. ltb (index / h) args.columns) (sym is_height) ∙ grind_qf only w.if-index-columns.is in
+            answer _ (ap length w.to-is) (ap (λ l. get_or l index 0) w.to-is ∙ was.3 index omega ∙ rw is_out refl)
+              (λ i other. ap (λ l. get_or l i 0) w.to-is)
+      ] in
+    (was.0, all.0, all.1, all.2)
+
+-- ## Kernels
+
+-- ## Tables, PTQ1_0 blocks and sums
+
+-- One more number for which something holds
+extend : (P : ℕ → Type 0) (n m : ℕ) → m ≡ suc n → ((i : ℕ) → i < n → P i) → P n → (i : ℕ) → i < m → P i
+extend P n m is_next before here i is_in =
+    let ways : (i < n) ⊎ (n ≡ i) = omega in
+    elim ways [
+      | inl less ↦ before i less
+      | inr same ↦ subst P same here
+    ]
+
+pub fill_tables-loop-index-preserved {𝓁} : needs.fill_tables-loop-index-preserved-goal {𝓁}
+fill_tables-loop-index-preserved known =
+    let was = known.loop-index.invariant in
+    let index = known.loop-index.index in
+    let to = known.loop-index.to in
+    let word = known.table_word-to.result in
+    let there : index < length to = omega (was.1, known.loop-index-test.is) in
+    (was.0, grind only (length-set, was.1),
+      λ j is_done is_in.
+        let ways : (j < index) ⊎ (j ≡ index) = omega (is_done, known.index.is) in
+        elim ways [
+          | inl less ↦
+              let other : ¬ (j ≡ index) = omega less in
+              grind only (get_or-set-ne, other) ∙ was.2 j less is_in
+          | inr same ↦
+              ap (λ j. get_or (set to index word) j 0) same ∙ grind only (get_or-set_same, there) ∙ known.table_word-to.ensures.value
+              ∙ ap (λ j. word_in (table_at (j / 16)) (j % 16)) (sym same)
+        ])
+
+pub block_byte_at-returns-clause-is_byte {𝓁} : needs.block_byte_at-returns-clause-is_byte-goal {𝓁}
+block_byte_at-returns-clause-is_byte known =
+    let args = known.args in
+    let word = known.element-blocks.value in
+    let is_word = found args.blocks.now (args.start + args.i / 4) word known.element-blocks.is in
+    let small : word < 2 ^ 32 = known.ranges-word.word in
+    let is_byte : known.match-i.value ≡ byte_of word (args.i % 4) = elim known.match-i.branch [
+        | inl w ↦
+            let same : word % 256 ≡ word / 1 % 256 = omega in
+            w.value-is ∙ same ∙ ap (byte_of word) (sym w.in_0.is)
+        | inr (inl w) ↦ w.value-is ∙ ap (byte_of word) (sym w.in_1.is)
+        | inr (inr (inl w)) ↦ w.value-is ∙ ap (byte_of word) (sym w.in_2.is)
+        | inr (inr (inr w)) ↦
+            let last : args.i % 4 ≡ 3 = grind only w.in_default.is in
+            let same : word / 16777216 ≡ word / 16777216 % 256 = omega small in
+            w.value-is ∙ same ∙ ap (byte_of word) (sym last)
+      ] in
+    is_byte ∙ ap (λ word. byte_of word (args.i % 4)) (sym is_word)
+
+pub is_block-returns {𝓁} : needs.is_block-returns-goal {𝓁}
+is_block-returns known _ =
+    let args = known.args in
+    let tier = tier_of args.is_wide in
+    let word = known.element-blocks.value in
+    let is_scale : known.if-is_wide.value ≡ scale_word tier = elim known.if-is_wide.branch [
+        | inl w ↦ w.value-is ∙ ap (λ w. scale_word (tier_of w)) (sym w.if-is_wide.is)
+        | inr w ↦ w.value-is ∙ ap (λ w. scale_word (tier_of w)) (sym w.if-is_wide.is) ] in
+    let high : word / 65536 ≡ word / 65536 % 65536 = omega known.ranges-blocks.value in
+    let is_word : word / 65536 % 65536 ≡ block_scale args.blocks.now args.from =
+      ap (λ word. half_of word 1) (sym (found args.blocks.now (args.from + 6) word known.element-blocks.is)) in
+    let is_small : word / 65536 % 2 ^ 15 < 0x7c00 = known.if-blocks-ge31744.is in
+    let is_finite : word / 65536 % 65536 % 2 ^ 15 < 0x7c00 = omega is_small in
+    ((λ i is_in. known.loop-i.invariant.1 i (omega (is_in, known.loop-i-test.is)) is_in),
+      ap (row_word tier args.packed.now args.start args.row) (sym is_scale) ∙ sym known.half_at.ensures.is_half
+      ∙ known.if-half_at-blocks.is ∙ high ∙ is_word,
+      subst (λ scale. scale % 2 ^ 15 < 0x7c00) is_word is_finite)
+
+four_added : (input before one two three four first second both d so_far : ℕ) → input < 2 ^ 32
+    → one ≡ signed_byte (input % 256) → two ≡ signed_byte (input / 256 % 256)
+    → three ≡ signed_byte (input / 65536 % 256) → four ≡ signed_byte (input / 16777216)
+    → first ≡ (one + two) % 2 ^ 32 → second ≡ (three + four) % 2 ^ 32 → both ≡ (first + second) % 2 ^ 32
+    → d ≡ (before + both) % 2 ^ 32 → before ≡ so_far % 2 ^ 32
+    → d ≡ (so_far + byte_sum input) % 2 ^ 32
+four_added input before one two three four first second both d so_far is_small is_one is_two is_three is_four is_first is_second is_both is_d is_before =
+    let lowest : input % 256 ≡ input / 1 % 256 = omega in
+    let highest : input / 16777216 ≡ input / 16777216 % 256 = omega is_small in
+    let one' : one ≡ signed_byte (byte_of input 0) = is_one ∙ ap signed_byte lowest in
+    let four' : four ≡ signed_byte (byte_of input 3) = is_four ∙ ap signed_byte highest in
+    omega only (one', is_two, is_three, four', is_first, is_second, is_both, is_d, is_before)
+
+pub sum_of_input-loop-step-preserved {𝓁} : needs.sum_of_input-loop-step-preserved-goal {𝓁}
+sum_of_input-loop-step-preserved known =
+    let args = known.args in
+    let step = known.loop-step.step in
+    let word = known.element-input.value in
+    let term : ℕ → ℕ = λ step. byte_sum (get_or args.input.now (args.from + step) 0) in
+    let next : suc step ≡ known.step.result = omega known.step.is in
+    (omega (known.step.is, known.loop-step-test.is),
+      four_added word _ _ _ _ _ _ _ _ _ (sum_of step term) known.ranges-word.word known.signed.ensures.value known.signed-2.ensures.value
+        known.signed-3.ensures.value known.signed-4.ensures.value known.wrapping_add-first.ensures.value known.wrapping_add-second.ensures.value
+        known.wrapping_add.ensures.value known.wrapping_add-sum.ensures.value known.loop-step.invariant.1
+      ∙ ap (λ word. (sum_of step term + byte_sum word) % 2 ^ 32) (sym (found args.input.now (args.from + step) word known.element-input.is))
+      ∙ ap (λ n. sum_of n term % 2 ^ 32) next)
+
+pub are_sums-loop-index-preserved {𝓁} : needs.are_sums-loop-index-preserved-goal {𝓁}
+are_sums-loop-index-preserved known =
+    let args = known.args in
+    let index = known.loop-index.index in
+    let from = known.from.result in
+    let block : ℕ = index % 4 in
+    let start = args.column * args.input_row in
+    let sums : ℕ → ℕ = λ from. sum_of 8 λ step. byte_sum (get_or args.input.now (from + step) 0) in
+    let there : from + (32 + block) ≡ start + (index / 4 * 40 + (32 + block)) = omega known.from.is in
+    let first : known.element-input.value ≡ input_there args.input.now args.input_row args.column (index / 4) (32 + block) =
+      sym (found args.input.now _ _ known.element-input.is) ∙ ap (λ n. get_or args.input.now n 0) there in
+    let same : (step : ℕ) → from + 8 * block + step ≡ start + (index / 4 * 40 + (8 * block + step)) = λ step. omega known.from.is in
+    let all : sums (from + 8 * block) ≡ (sum_of 8 λ step. byte_sum (input_there args.input.now args.input_row args.column (index / 4) (8 * block + step))) =
+      λ t. sum_of 8 λ step. byte_sum (get_or args.input.now (same step t) 0) in
+    let is_zero : (known.element-input.value + sums (from + 8 * block)) % 2 ^ 32 ≡ 0 =
+      added _ _ _ _ known.sum_of_input.ensures.value known.wrapping_add.ensures.value known.if-wrapping_add-ne0.is in
+    (omega (known.index.is, known.loop-index-test.is),
+      λ i is_done is_in. extend
+        (λ index. (input_there args.input.now args.input_row args.column (index / 4) (32 + index % 4)
+            + sum_of 8 λ step. byte_sum (input_there args.input.now args.input_row args.column (index / 4) (8 * (index % 4) + step))) % 2 ^ 32 ≡ 0)
+        index known.index.result (omega known.index.is) (λ i less. known.loop-index.invariant.1 i less (omega (less, known.loop-index-test.is)))
+        ((λ t. (sym first t + sym all t) % 2 ^ 32) ∙ is_zero) i is_done)
+  where
+    added : (first sums sum all : ℕ) → sum ≡ sums % 2 ^ 32 → all ≡ (first + sum) % 2 ^ 32 → all ≡ 0 → (first + sums) % 2 ^ 32 ≡ 0
+    added first sums sum all is_sum is_all is_zero = omega (is_sum, is_all, is_zero)
+
+-- Whole matrices, written by schedules.py
+
+pub are_packed_avx512-loop-row-preserved {𝓁} : needs.are_packed_avx512-loop-row-preserved-goal {𝓁}
+are_packed_avx512-loop-row-preserved known =
+    let args = known.args in
+    let panel = known.loop-panel.panel in
+    let row = known.loop-row.row in
+    (omega (known.row.is, known.loop-row-test.is),
+      λ r group is_done is_group. extend (λ row. (group : ℕ) → group < args.groups
+          → IsBlock avx512 args.blocks.now (block_at args.groups (panel * 32 + row) group) args.packed.now (panel * (args.groups * 240) + group * 240) row)
+        row known.row.result (omega known.row.is) (λ r less group is_group. known.loop-row.invariant.1 r group less is_group)
+        (λ group is_group. known.loop-group.invariant.1 group (omega (is_group, known.loop-group-test.is))) r is_done group is_group)
+
+pub are_packed_avx512-loop-panel-preserved {𝓁} : needs.are_packed_avx512-loop-panel-preserved-goal {𝓁}
+are_packed_avx512-loop-panel-preserved known =
+    let args = known.args in
+    let panel = known.loop-panel.panel in
+    (omega (known.panel.is, known.loop-panel-test.is),
+      λ p row group is_panel is_row is_group.
+        extend (λ panel. IsBlock avx512 args.blocks.now (block_at args.groups (panel * 32 + row) group) args.packed.now (panel * (args.groups * 240) + group * 240) row)
+          panel known.panel.result (omega known.panel.is) (λ p less. known.loop-panel.invariant.1 p row group less is_row is_group)
+          (known.loop-row.invariant.1 row group (omega (is_row, known.loop-row-test.is)) is_group) p is_panel)
+
+pub add_panels_avx512-run_kernel-requires {𝓁} : needs.add_panels_avx512-run_kernel-requires-goal {𝓁}
+add_panels_avx512-run_kernel-requires known =
+    let args = known.args in
+    let need = known.requires.are_matrices in
+    let to = known.loop-column.to in
+    let panel = known.loop-panel.panel in
+    let column = known.loop-column.column in
+    let group = known.loop-group.group in
+    let count = known.after-if-run-gt0.count in
+    let width = known.after-if-wanted-eq0.width in
+    let last : known.after-if-together-gt0.last ≤ args.panels = grind in
+    let is_panel : panel < args.panels = omega (last, known.loop-panel-test.is) in
+    let in_columns : column + width ≤ args.columns = grind in
+    let in_groups : group + count ≤ args.groups = grind in
+    let fits = kernel_fits_avx512 args.panels args.columns args.groups args.input_row args.packed.now args.input.now to args.tables.now
+      panel column width group count (known.loop-column.invariant.2.0 ∙ need.0) is_panel in_columns in_groups need.1 need.2 need.3 need.4 in
+    subst (λ l. Fits avx512 width args.input_row l known.split_at-weights.result.1.now known.split_at-source.result.1.now args.tables.now count)
+      (sym known.split_at_mut-target.ensures.rest)
+      (subst (λ l. Fits avx512 width args.input_row (drop (panel * (args.columns * 32) + column * 32) to) l known.split_at-source.result.1.now args.tables.now count)
+        (sym known.split_at-weights.ensures.rest)
+        (subst (λ l. Fits avx512 width args.input_row (drop (panel * (args.columns * 32) + column * 32) to)
+            (drop (panel * (args.groups * 240) + group * 240) args.packed.now) l args.tables.now count)
+          (sym known.split_at-source.ensures.rest) fits))
+
+pub add_panels_avx512-loop-column-preserved {𝓁} : needs.add_panels_avx512-loop-column-preserved-goal {𝓁}
+add_panels_avx512-loop-column-preserved known =
+    let args = known.args in
+    let need = known.requires.are_matrices in
+    let to = known.loop-column.to in
+    let first = known.loop-first.first in
+    let last = known.after-if-together-gt0.last in
+    let panel = known.loop-panel.panel in
+    let column = known.loop-column.column in
+    let group = known.loop-group.group in
+    let count = known.after-if-run-gt0.count in
+    let width = known.after-if-wanted-eq0.width in
+    let is_last : last ≤ args.panels = grind in
+    let is_panel : panel < args.panels = omega (is_last, known.loop-panel-test.is) in
+    let in_columns : column + width ≤ args.columns = grind in
+    let in_groups : group + count ≤ args.groups = grind in
+    let at = panel * (args.columns * 32) + column * 32 in
+    let weights = panel * (args.groups * 240) + group * 240 in
+    let from = column * args.input_row + group * 40 in
+    let old = known.loop-column.invariant in
+    let target = known.split_at_mut-target in
+    let new = known.borrow-run_kernel.new in
+    let is_product : IsProduct avx512 width args.input_row (drop at to) (drop weights args.packed.now) (drop from args.input.now) count new =
+      subst (λ l. IsProduct avx512 width args.input_row (drop at to) (drop weights args.packed.now) l count new)
+        known.split_at-source.ensures.rest
+        (subst (λ l. IsProduct avx512 width args.input_row (drop at to) l known.split_at-source.result.1.now count new)
+          known.split_at-weights.ensures.rest
+          (subst (λ l. IsProduct avx512 width args.input_row l known.split_at-weights.result.1.now known.split_at-source.result.1.now count new)
+            target.ensures.rest known.run_kernel.ensures.value)) in
+    let made : known.borrow-split_at_mut.new ≡ take at to ++ new =
+      target.ensures.writes_back
+      ∙ ap (◌++ target.result.1.new) (known.end-value-field-0 ∙ target.ensures.front)
+      ∙ ap (take at to ++◌) known.end-target in
+    let done = turns args.groups first last group (group + count) panel in
+    let next = adds_next_avx512 args.panels args.columns args.groups args.input_row args.packed.now args.input.now to args.tables.now
+      panel column width group count (old.2.0 ∙ need.0) is_panel in_columns in_groups args.to.old known.borrow-split_at_mut.new new
+      (done column) (done (column + width)) old.2
+      (known.borrow-run_kernel.length ∙ ap length target.ensures.rest) known.borrow-split_at_mut.length made is_product
+      (λ c is_from _. not_yet args.groups first last group (group + count) panel column known.loop-panel.invariant.1 known.loop-panel-test.is c is_from)
+      (λ c _ is_to. had_turn args.groups first last group (group + count) panel (column + width) known.loop-panel.invariant.1 known.loop-panel-test.is c is_to)
+      (λ p c _ way. no_turn args.groups first last group (group + count) panel column known.loop-panel.invariant.1 known.loop-panel-test.is width p c way) in
+    (old.0, omega (known.column.is, in_columns),
+      subst (λ n. IsAt avx512 args.panels args.columns args.groups args.input_row args.packed.now args.input.now args.to.old
+          known.borrow-split_at_mut.new (done n))
+        (sym known.column.is) next)
+
+pub multiply_ptq1_avx512-returns {𝓁} : needs.multiply_ptq1_avx512-returns-goal {𝓁}
+multiply_ptq1_avx512-returns known _ =
+    let args = known.args in
+    subst (λ l. IsPtq1Product avx512 args.panels args.columns args.groups args.input_row args.blocks.now args.input.now args.to.old l) (sym known.end-to)
+      (is_ptq1_avx512 args.panels args.columns args.groups args.input_row args.blocks.now args.packed.now args.input.now args.to.old _
+        known.requires.are_packed (λ column is_column. known.loop-column.invariant.1 column (omega (is_column, known.loop-column-test.is)) is_column) known.add_panels_avx512.ensures.value)
+
+-- End of whole matrices
+
+-- Written by schedules.py
+
+pub avx512_c1_s1-asm-by_hand {𝓁} : assembly.avx512_c1_s1 {𝓁}
+avx512_c1_s1-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 1 1 false 0) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c1_s1_f1920-asm-by_hand {𝓁} : assembly.avx512_c1_s1_f1920 {𝓁}
+avx512_c1_s1_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 1 1 false 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c1_s1_f3840-asm-by_hand {𝓁} : assembly.avx512_c1_s1_f3840 {𝓁}
+avx512_c1_s1_f3840-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 1 1 false 3840) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c1_s2_f960-asm-by_hand {𝓁} : assembly.avx512_c1_s2_f960 {𝓁}
+avx512_c1_s2_f960-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 1 2 false 960) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c1_s2_f1920-asm-by_hand {𝓁} : assembly.avx512_c1_s2_f1920 {𝓁}
+avx512_c1_s2_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 1 2 false 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c1_s2_f3840-asm-by_hand {𝓁} : assembly.avx512_c1_s2_f3840 {𝓁}
+avx512_c1_s2_f3840-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 1 2 false 3840) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c2_s1_f1920-asm-by_hand {𝓁} : assembly.avx512_c2_s1_f1920 {𝓁}
+avx512_c2_s1_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 2 1 false 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c2_s2_f1920-asm-by_hand {𝓁} : assembly.avx512_c2_s2_f1920 {𝓁}
+avx512_c2_s2_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 2 2 false 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c3_s1_f1920-asm-by_hand {𝓁} : assembly.avx512_c3_s1_f1920 {𝓁}
+avx512_c3_s1_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 3 1 false 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c4_s1_f1920-asm-by_hand {𝓁} : assembly.avx512_c4_s1_f1920 {𝓁}
+avx512_c4_s1_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 4 1 false 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c4_s1_f3840-asm-by_hand {𝓁} : assembly.avx512_c4_s1_f3840 {𝓁}
+avx512_c4_s1_f3840-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 4 1 false 3840) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c4_s1_m_f1920-asm-by_hand {𝓁} : assembly.avx512_c4_s1_m_f1920 {𝓁}
+avx512_c4_s1_m_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 4 1 true 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c4_s2_m_f1920-asm-by_hand {𝓁} : assembly.avx512_c4_s2_m_f1920 {𝓁}
+avx512_c4_s2_m_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 4 2 true 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c5_s1_m_f1920-asm-by_hand {𝓁} : assembly.avx512_c5_s1_m_f1920 {𝓁}
+avx512_c5_s1_m_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 5 1 true 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c6_s1_m_f1920-asm-by_hand {𝓁} : assembly.avx512_c6_s1_m_f1920 {𝓁}
+avx512_c6_s1_m_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 6 1 true 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c7_s1_m_f1920-asm-by_hand {𝓁} : assembly.avx512_c7_s1_m_f1920 {𝓁}
+avx512_c7_s1_m_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 7 1 true 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c8_s1_m_f1920-asm-by_hand {𝓁} : assembly.avx512_c8_s1_m_f1920 {𝓁}
+avx512_c8_s1_m_f1920-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 8 1 true 1920) refl to.old packed.now input.now tables.now groups input_row
+
+pub avx512_c8_s1_m_f3840-asm-by_hand {𝓁} : assembly.avx512_c8_s1_m_f3840 {𝓁}
+avx512_c8_s1_m_f3840-asm-by_hand _ to packed input tables groups input_row =
+    implements (by_digits 8 1 true 3840) refl to.old packed.now input.now tables.now groups input_row
+
+-- End

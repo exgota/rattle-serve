@@ -1,0 +1,529 @@
+-- From kernels to whole matrices, and from packed codes to PTQ1_0 weights.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.proved_ptq1.specs use
+    AreTables, Fits, IsProduct, Tier, avx2, avx512, block_sum, code_in, cvt32, factor_at, fma32, half_of, input_at,
+    input_words, mul32, of_half, place_of_word, product_at, quad, record_words, result_at, row_word, rows, scale_word,
+    signed_byte, byte_of, slot, sum_after, sum_of
+from Rattle.proved_ptq1.specs.Whole use
+    AreMatrices, AreSums, IsAt, IsBlock, IsPacked, IsPromptBatch, IsPtq1Product, block_at, block_scale, block_words, byte_sum,
+    digit_of, exact_sum, four_exactly, input_there, place, product_after, turns, weight_of
+from native.Bool use eqb, ltb
+from native.List use
+    drop, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length, length-append, length-drop, length-take, take
+from native.Nat use add-mul, mul-add, mul-le-mul_right, mul_assoc
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub sum_cong : (count : ℕ) (f g : ℕ → ℕ) → ((step : ℕ) → step < count → f step ≡ g step) → sum_of count f ≡ sum_of count g
+sum_cong zero f g same = refl
+sum_cong (suc count) f g same = λ t. sum_cong count f g (λ step less. same step (omega less)) t + same count omega t
+
+-- ## An output depends on its row and its input only
+
+mod _ (tier : Tier) (packed input other : List ℕ) (input_row column other_row other_column row groups : ℕ)
+    (same : (group word : ℕ) → group < groups → word < 40
+      → input_at tier packed input input_row column row group word ≡ input_at tier packed other other_row other_column row group word) where
+  same_products : (group step : ℕ) → group < groups → step < 32
+      → product_at tier packed input input_row column row group step ≡ product_at tier packed other other_row other_column row group step
+  same_products group step is_group is_step =
+      ap (quad (λ place. code_in (row_word tier packed (group * record_words tier) row) (slot tier step place)))
+        (same group step is_group (omega is_step))
+
+  same_block : (group block : ℕ) → group < groups → block < 4
+      → block_sum tier packed input input_row column row group block ≡ block_sum tier packed other other_row other_column row group block
+  same_block group block is_group is_block =
+      let products = sum_cong 8 (λ step. product_at tier packed input input_row column row group (8 * block + step))
+        (λ step. product_at tier packed other other_row other_column row group (8 * block + step))
+        (λ step less. same_products group (8 * block + step) is_group (omega (is_block, less))) in
+      λ t. (same group (32 + block) is_group (omega is_block) t + products t) % 2 ^ 32
+
+  pub same_sum : (first blocks : ℕ) → blocks ≤ 4 * groups
+      → sum_after tier packed input input_row column row first blocks ≡ sum_after tier packed other other_row other_column row first blocks
+  same_sum first zero _ = refl
+  same_sum first (suc block) is_in =
+      let is_group : block / 4 < groups = omega is_in in
+      let before = same_sum first block (omega is_in) in
+      let whole = same_block (block / 4) (block % 4) is_group omega in
+      let scale = same (block / 4) (36 + block % 4) is_group omega in
+      λ t. fma32 (before t) (cvt32 (whole t))
+        (mul32 (of_half (row_word tier packed (block / 4 * record_words tier) row (scale_word tier))) (scale t))
+
+-- Speculative verification of k tokens gives each token the bits that decoding it alone gives. Both products may have any
+-- number of columns, any kernels and any layout of their inputs, as long as the token's own 40 words for each record agree.
+pub decode_is_verify : (tier : Tier) (panels groups : ℕ) (packed : List ℕ)
+    (columns column input_row : ℕ) (input old new : List ℕ) (columns' column' input_row' : ℕ) (input' old' new' : List ℕ) (panel row : ℕ)
+    → panel < panels → column < columns → column' < columns' → row < rows tier
+    → IsAt tier panels columns groups input_row packed input old new (λ _ _. groups)
+    → IsAt tier panels columns' groups input_row' packed input' old' new' (λ _ _. groups)
+    → ((group word : ℕ) → group < groups → word < 40
+        → get_or input (column * input_row + (group * 40 + word)) 0 ≡ get_or input' (column' * input_row' + (group * 40 + word)) 0)
+    → get_or old (place tier columns panel column row) 0 ≡ get_or old' (place tier columns' panel column' row) 0
+    → get_or new (place tier columns panel column row) 0 ≡ get_or new' (place tier columns' panel column' row) 0
+decode_is_verify tier panels groups packed columns column input_row input old new columns' column' input_row' input' old' new' panel row
+    is_panel is_column is_column' is_row is_new is_new' same same_first =
+    let part : List ℕ = drop (panel * (groups * record_words tier)) packed in
+    is_new.1 panel column row is_panel is_column is_row
+    ∙ same_sum tier part input input' input_row column input_row' column' row groups same (get_or old (place tier columns panel column row) 0) (4 * groups) omega
+    ∙ ap (λ first. sum_after tier part input' input_row' column' row first (4 * groups)) same_first
+    ∙ sym (is_new'.1 panel column' row is_panel is_column' is_row)
+
+-- Reading a prompt in batches gives each token the bits that decoding it alone gives: a product for one input and one for a
+-- prompt's batch, whose input `column` is the same.
+pub prompt_is_decode : (panels groups columns column input_row input_row' : ℕ) (packed input old new input' old' new' : List ℕ) (panel row : ℕ)
+    → IsPromptBatch columns → panel < panels → column < columns → row < 32
+    → IsAt avx512 panels columns groups input_row packed input old new (λ _ _. groups)
+    → IsAt avx512 panels 1 groups input_row' packed input' old' new' (λ _ _. groups)
+    → ((group word : ℕ) → group < groups → word < 40
+        → get_or input (column * input_row + (group * 40 + word)) 0 ≡ get_or input' (0 * input_row' + (group * 40 + word)) 0)
+    → get_or old (place avx512 columns panel column row) 0 ≡ get_or old' (place avx512 1 panel 0 row) 0
+    → get_or new (place avx512 columns panel column row) 0 ≡ get_or new' (place avx512 1 panel 0 row) 0
+prompt_is_decode panels groups columns column input_row input_row' packed input old new input' old' new' panel row
+    _ is_panel is_column is_row is_new is_new' same same_first =
+    decode_is_verify avx512 panels groups packed columns column input_row input old new 1 0 input_row' input' old' new' panel row
+      is_panel is_column omega is_row is_new is_new' same same_first
+
+-- A sum can stop after some records and go on from there.
+mod _ (tier : Tier) (packed input : List ℕ) (input_row column e row at start from group : ℕ)
+    (is_from : from + e * input_row ≡ column * input_row + group * 40) where
+  later : List ℕ
+  later = drop (start + group * record_words tier) packed
+
+  rest_word : (g j : ℕ) → row_word tier (drop (start + group * record_words tier) packed) (g * record_words tier) row j
+      ≡ row_word tier (drop start packed) ((group + g) * record_words tier) row j
+  rest_word g j =
+      let place : ℕ = place_of_word tier row j in
+      let there : start + group * record_words tier + (g * record_words tier + place / 2) ≡ start + ((group + g) * record_words tier + place / 2) =
+        omega (add-mul group g (record_words tier)) in
+      ap (λ word. half_of word (place % 2))
+        (get_or-drop (start + group * record_words tier) packed (g * record_words tier + place / 2) 0 ∙ ap (λ n. get_or packed n 0) there
+          ∙ sym (get_or-drop start packed ((group + g) * record_words tier + place / 2) 0))
+
+  rest_input : (g word : ℕ) → get_or (drop from input) (e * input_row + (g * 40 + word)) 0 ≡ get_or input (column * input_row + ((group + g) * 40 + word)) 0
+  rest_input g word =
+      let there : from + (e * input_row + (g * 40 + word)) ≡ column * input_row + ((group + g) * 40 + word) = omega is_from in
+      get_or-drop from input (e * input_row + (g * 40 + word)) 0 ∙ ap (λ n. get_or input n 0) there
+
+  pub goes_on : (first count : ℕ)
+      → sum_after tier (drop (start + group * record_words tier) packed) (drop from input) input_row e row
+          (sum_after tier (drop start packed) input input_row column row first (4 * group)) count
+        ≡ sum_after tier (drop start packed) input input_row column row first (4 * group + count)
+  goes_on first zero = ap (sum_after tier (drop start packed) input input_row column row first) {x = 4 * group} {y = 4 * group + 0} omega
+  goes_on first (suc index) =
+      let is_group : group + index / 4 ≡ (4 * group + index) / 4 = omega in
+      let is_block : index % 4 ≡ (4 * group + index) % 4 = omega in
+      let next : suc (4 * group + index) ≡ 4 * group + suc index = omega in
+      (λ t. fma32 (goes_on first index t)
+        (cvt32 ((rest_input (index / 4) (32 + index % 4) t
+          + sum_of 8 λ step. quad (λ place. code_in (λ j. rest_word (index / 4) j t) (slot tier (8 * (index % 4) + step) place)) (rest_input (index / 4) (8 * (index % 4) + step) t)) % 2 ^ 32))
+        (mul32 (of_half (rest_word (index / 4) (scale_word tier) t)) (rest_input (index / 4) (36 + index % 4) t)))
+      ∙ (λ t. fma32 (sum_after tier (drop start packed) input input_row column row first (4 * group + index))
+          (cvt32 (block_sum tier (drop start packed) input input_row column row (is_group t) (is_block t)))
+          (factor_at tier (drop start packed) input input_row column row (is_group t) (is_block t)))
+      ∙ ap (sum_after tier (drop start packed) input input_row column row first) next
+
+-- ## One kernel more
+
+mod _ (panels columns groups input_row : ℕ) (packed input before tables : List ℕ) (panel column width group count : ℕ)
+    (is_to : length before ≡ panels * (columns * 8))
+    (is_panel : panel < panels)
+    (in_columns : column + width ≤ columns)
+    (in_groups : group + count ≤ groups) where
+  abbrev at_avx2 : ℕ
+  at_avx2 = panel * (columns * 8) + column * 8
+
+  abbrev weights_avx2 : ℕ
+  weights_avx2 = panel * (groups * 68) + group * 68
+
+  abbrev from_avx2 : ℕ
+  from_avx2 = column * input_row + group * 40
+
+  room_avx2 : at_avx2 + width * 8 ≤ length before
+  room_avx2 = omega (mul-le-mul_right {m = suc panel} {n = panels} (columns * 8) is_panel, is_to, in_columns)
+
+  pub kernel_fits_avx2 : length packed ≡ panels * (groups * 68) → length input ≡ columns * input_row → groups * 40 ≤ input_row → AreTables tables
+      → Fits avx2 width input_row (drop at_avx2 before) (drop weights_avx2 packed) (drop from_avx2 input) tables count
+  kernel_fits_avx2 is_packed is_input is_wide are_tables =
+      (subst (λ n. width * 8 ≤ n) (sym (length-drop at_avx2 before)) (omega room_avx2),
+        subst (λ n. count * 68 ≤ n) (sym (length-drop weights_avx2 packed))
+          (omega (mul-le-mul_right {m = suc panel} {n = panels} (groups * 68) is_panel, is_packed, in_groups)),
+        (λ c is_c. subst (λ n. c * input_row + count * 40 ≤ n) (sym (length-drop from_avx2 input))
+            (omega (mul-le-mul_right {m = suc (column + c)} {n = columns} input_row (omega (is_c, in_columns)),
+              add-mul column c input_row, is_input, is_wide, in_groups))),
+        are_tables)
+
+  -- The columns of the kernel have `count` records more, and the others stay.
+  pub adds_next_avx2 : (old after rest : List ℕ) (done then : ℕ → ℕ → ℕ)
+      → IsAt avx2 panels columns groups input_row packed input old before done
+      → length rest ≡ length (drop at_avx2 before)
+      → length after ≡ length before
+      → after ≡ take at_avx2 before ++ rest
+      → IsProduct avx2 width input_row (drop at_avx2 before) (drop weights_avx2 packed) (drop from_avx2 input) count rest
+      → ((c : ℕ) → column ≤ c → c < column + width → done panel c ≡ group)
+      → ((c : ℕ) → column ≤ c → c < column + width → then panel c ≡ group + count)
+      → ((p c : ℕ) → c < columns → (p < panel) ⊎ ((panel < p) ⊎ ((p ≡ panel) × ((c < column) ⊎ (column + width ≤ c)))) → then p c ≡ done p c)
+      → IsAt avx2 panels columns groups input_row packed input old after then
+  adds_next_avx2 old after rest done then was rest_length same_length made is_product were_done are_done others =
+      (same_length ∙ was.0, all)
+    where
+      split : length (take at_avx2 before) ≡ at_avx2
+      split = grind only (length-take, room_avx2)
+      low : (index : ℕ) → index < at_avx2 → get_or after index 0 ≡ get_or before index 0
+      low index is_low =
+          ap (λ l. get_or l index 0) made
+          ∙ get_or-append (take at_avx2 before) rest 0 index (subst (λ n. index < n) (sym split) is_low)
+          ∙ get_or-take at_avx2 before index 0 is_low
+      high : (i : ℕ) → get_or after (at_avx2 + i) 0 ≡ get_or rest i 0
+      high i =
+          let past : i ≡ at_avx2 + i - at_avx2 = omega in
+          ap (λ l. get_or l (at_avx2 + i) 0) made
+          ∙ get_or-append_right (take at_avx2 before) rest 0 (at_avx2 + i) (subst (λ n. n ≤ at_avx2 + i) (sym split) omega)
+          ∙ ap (λ n. get_or rest (at_avx2 + i - n) 0) split
+          ∙ ap (λ n. get_or rest n 0) (sym past)
+      in_rest : (i : ℕ) → at_avx2 + i < length before → i < length (drop at_avx2 before)
+      in_rest i is_in = subst (λ n. i < n) (sym (length-drop at_avx2 before)) (omega is_in)
+      beyond : (index : ℕ) → at_avx2 + width * 8 ≤ index → index < length before → get_or after index 0 ≡ get_or before index 0
+      beyond index is_past is_in =
+          let i : ℕ = index - at_avx2 in
+          let is_i : at_avx2 + i ≡ index = omega is_past in
+          let past : width ≤ i / 8 = omega is_past in
+          let out : ltb (i / 8) width ≡ false = grind_qf only past in
+          ap (λ n. get_or after n 0) (sym is_i)
+          ∙ high i
+          ∙ is_product i (in_rest i (omega (is_i, is_in)))
+          ∙ rw out (get_or-drop at_avx2 before i 0)
+          ∙ ap (λ n. get_or before n 0) is_i
+      new : (c row : ℕ) → column ≤ c → c < column + width → row < 8
+          → get_or after (place avx2 columns panel c row) 0
+            ≡ sum_after avx2 (drop (panel * (groups * 68)) packed) input input_row c row (get_or old (place avx2 columns panel c row) 0) (4 * then panel c)
+      new c row is_from is_to is_row =
+          let index : ℕ = place avx2 columns panel c row in
+          let e : ℕ = c - column in
+          let is_e : column + e ≡ c = omega is_from in
+          let in_width : e < width = omega (is_to, is_e) in
+          let i : ℕ = e * 8 + row in
+          let is_i : at_avx2 + i ≡ index = omega is_e in
+          let there : at_avx2 + i < length before = omega (room_avx2, in_width, is_row) in
+          let is_low : i / 8 < width = omega (in_width, is_row) in
+          let is_there : ltb (i / 8) width ≡ true = grind_qf only is_low in
+          let is_quotient : i / 8 ≡ e = omega is_row in
+          let is_remainder : i % 8 ≡ row = omega is_row in
+          let first : ℕ = get_or old index 0 in
+          let start : get_or (drop at_avx2 before) i 0 ≡ sum_after avx2 (drop (panel * (groups * 68)) packed) input input_row c row first (4 * group) =
+            get_or-drop at_avx2 before i 0 ∙ ap (λ n. get_or before n 0) is_i
+            ∙ was.1 panel c row is_panel (omega (is_to, in_columns)) is_row
+            ∙ ap (λ n. sum_after avx2 (drop (panel * (groups * 68)) packed) input input_row c row first (4 * n)) (were_done c is_from is_to) in
+          let is_from' : from_avx2 + e * input_row ≡ c * input_row + group * 40 = omega (add-mul column e input_row, ap (λ n. n * input_row) is_e) in
+          let both : 4 * group + 4 * count ≡ 4 * (group + count) = omega in
+          ap (λ n. get_or after n 0) (sym is_i)
+          ∙ high i
+          ∙ is_product i (in_rest i there)
+          ∙ rw is_there (λ t. sum_after avx2 (drop weights_avx2 packed) (drop from_avx2 input) input_row (is_quotient t) (is_remainder t) (start t) (4 * count))
+          ∙ goes_on avx2 packed input input_row c e row 0 (panel * (groups * 68)) from_avx2 group is_from' first (4 * count)
+          ∙ ap (sum_after avx2 (drop (panel * (groups * 68)) packed) input input_row c row first) (both ∙ ap (λ n. 4 * n) (sym (are_done c is_from is_to)))
+      other : (p c row : ℕ) → p < panels → c < columns → row < 8
+          → (p < panel) ⊎ ((panel < p) ⊎ ((p ≡ panel) × ((c < column) ⊎ (column + width ≤ c))))
+          → (place avx2 columns p c row < at_avx2) ⊎ (at_avx2 + width * 8 ≤ place avx2 columns p c row)
+          → get_or after (place avx2 columns p c row) 0
+            ≡ sum_after avx2 (drop (p * (groups * 68)) packed) input input_row c row (get_or old (place avx2 columns p c row) 0) (4 * then p c)
+      other p c row is_p is_c is_row way side =
+          let index : ℕ = place avx2 columns p c row in
+          let inside : index < length before = omega (mul-le-mul_right {m = suc p} {n = panels} (columns * 8) is_p, is_to, is_c, is_row) in
+          let same : get_or after index 0 ≡ get_or before index 0 = elim side [
+              | inl is_low ↦ low index is_low
+              | inr is_high ↦ beyond index is_high inside ] in
+          same ∙ was.1 p c row is_p is_c is_row
+          ∙ ap (λ n. sum_after avx2 (drop (p * (groups * 68)) packed) input input_row c row (get_or old index 0) (4 * n)) (sym (others p c is_c way))
+      all : (p c row : ℕ) → p < panels → c < columns → row < 8
+          → get_or after (place avx2 columns p c row) 0
+            ≡ sum_after avx2 (drop (p * (groups * 68)) packed) input input_row c row (get_or old (place avx2 columns p c row) 0) (4 * then p c)
+      all p c row is_p is_c is_row =
+          let panel_ways : (p < panel) ⊎ ((panel < p) ⊎ (panel ≡ p)) = omega in
+          elim panel_ways [
+            | inl less ↦ other p c row is_p is_c is_row (inl less)
+                (inl (omega (mul-le-mul_right {m = suc p} {n = panel} (columns * 8) less, is_c, is_row)))
+            | inr (inl more) ↦ other p c row is_p is_c is_row (inr (inl more))
+                (inr (omega (mul-le-mul_right {m = suc panel} {n = p} (columns * 8) more, in_columns)))
+            | inr (inr same) ↦
+                let there : p * (columns * 8) ≡ panel * (columns * 8) = ap (λ p. p * (columns * 8)) (sym same) in
+                let column_ways : (c < column) ⊎ ((column + width ≤ c) ⊎ ((column ≤ c) × (c < column + width))) = omega in
+                elim column_ways [
+                  | inl less ↦ other p c row is_p is_c is_row (inr (inr (sym same, inl less))) (inl (omega (less, is_row, there)))
+                  | inr (inl more) ↦ other p c row is_p is_c is_row (inr (inr (sym same, inr more))) (inr (omega (more, there)))
+                  | inr (inr (is_from, is_to)) ↦
+                      subst (λ p. get_or after (place avx2 columns p c row) 0
+                          ≡ sum_after avx2 (drop (p * (groups * 68)) packed) input input_row c row (get_or old (place avx2 columns p c row) 0) (4 * then p c))
+                        same (new c row is_from is_to is_row)
+                ]
+          ]
+
+mod _ (panels columns groups input_row : ℕ) (packed input before tables : List ℕ) (panel column width group count : ℕ)
+    (is_to : length before ≡ panels * (columns * 32))
+    (is_panel : panel < panels)
+    (in_columns : column + width ≤ columns)
+    (in_groups : group + count ≤ groups) where
+  abbrev at_avx512 : ℕ
+  at_avx512 = panel * (columns * 32) + column * 32
+
+  abbrev weights_avx512 : ℕ
+  weights_avx512 = panel * (groups * 240) + group * 240
+
+  abbrev from_avx512 : ℕ
+  from_avx512 = column * input_row + group * 40
+
+  room_avx512 : at_avx512 + width * 32 ≤ length before
+  room_avx512 = omega (mul-le-mul_right {m = suc panel} {n = panels} (columns * 32) is_panel, is_to, in_columns)
+
+  pub kernel_fits_avx512 : length packed ≡ panels * (groups * 240) → length input ≡ columns * input_row → groups * 40 ≤ input_row → AreTables tables
+      → Fits avx512 width input_row (drop at_avx512 before) (drop weights_avx512 packed) (drop from_avx512 input) tables count
+  kernel_fits_avx512 is_packed is_input is_wide are_tables =
+      (subst (λ n. width * 32 ≤ n) (sym (length-drop at_avx512 before)) (omega room_avx512),
+        subst (λ n. count * 240 ≤ n) (sym (length-drop weights_avx512 packed))
+          (omega (mul-le-mul_right {m = suc panel} {n = panels} (groups * 240) is_panel, is_packed, in_groups)),
+        (λ c is_c. subst (λ n. c * input_row + count * 40 ≤ n) (sym (length-drop from_avx512 input))
+            (omega (mul-le-mul_right {m = suc (column + c)} {n = columns} input_row (omega (is_c, in_columns)),
+              add-mul column c input_row, is_input, is_wide, in_groups))),
+        are_tables)
+
+  -- The columns of the kernel have `count` records more, and the others stay.
+  pub adds_next_avx512 : (old after rest : List ℕ) (done then : ℕ → ℕ → ℕ)
+      → IsAt avx512 panels columns groups input_row packed input old before done
+      → length rest ≡ length (drop at_avx512 before)
+      → length after ≡ length before
+      → after ≡ take at_avx512 before ++ rest
+      → IsProduct avx512 width input_row (drop at_avx512 before) (drop weights_avx512 packed) (drop from_avx512 input) count rest
+      → ((c : ℕ) → column ≤ c → c < column + width → done panel c ≡ group)
+      → ((c : ℕ) → column ≤ c → c < column + width → then panel c ≡ group + count)
+      → ((p c : ℕ) → c < columns → (p < panel) ⊎ ((panel < p) ⊎ ((p ≡ panel) × ((c < column) ⊎ (column + width ≤ c)))) → then p c ≡ done p c)
+      → IsAt avx512 panels columns groups input_row packed input old after then
+  adds_next_avx512 old after rest done then was rest_length same_length made is_product were_done are_done others =
+      (same_length ∙ was.0, all)
+    where
+      split : length (take at_avx512 before) ≡ at_avx512
+      split = grind only (length-take, room_avx512)
+      low : (index : ℕ) → index < at_avx512 → get_or after index 0 ≡ get_or before index 0
+      low index is_low =
+          ap (λ l. get_or l index 0) made
+          ∙ get_or-append (take at_avx512 before) rest 0 index (subst (λ n. index < n) (sym split) is_low)
+          ∙ get_or-take at_avx512 before index 0 is_low
+      high : (i : ℕ) → get_or after (at_avx512 + i) 0 ≡ get_or rest i 0
+      high i =
+          let past : i ≡ at_avx512 + i - at_avx512 = omega in
+          ap (λ l. get_or l (at_avx512 + i) 0) made
+          ∙ get_or-append_right (take at_avx512 before) rest 0 (at_avx512 + i) (subst (λ n. n ≤ at_avx512 + i) (sym split) omega)
+          ∙ ap (λ n. get_or rest (at_avx512 + i - n) 0) split
+          ∙ ap (λ n. get_or rest n 0) (sym past)
+      in_rest : (i : ℕ) → at_avx512 + i < length before → i < length (drop at_avx512 before)
+      in_rest i is_in = subst (λ n. i < n) (sym (length-drop at_avx512 before)) (omega is_in)
+      beyond : (index : ℕ) → at_avx512 + width * 32 ≤ index → index < length before → get_or after index 0 ≡ get_or before index 0
+      beyond index is_past is_in =
+          let i : ℕ = index - at_avx512 in
+          let is_i : at_avx512 + i ≡ index = omega is_past in
+          let past : width ≤ i / 32 = omega is_past in
+          let out : ltb (i / 32) width ≡ false = grind_qf only past in
+          ap (λ n. get_or after n 0) (sym is_i)
+          ∙ high i
+          ∙ is_product i (in_rest i (omega (is_i, is_in)))
+          ∙ rw out (get_or-drop at_avx512 before i 0)
+          ∙ ap (λ n. get_or before n 0) is_i
+      new : (c row : ℕ) → column ≤ c → c < column + width → row < 32
+          → get_or after (place avx512 columns panel c row) 0
+            ≡ sum_after avx512 (drop (panel * (groups * 240)) packed) input input_row c row (get_or old (place avx512 columns panel c row) 0) (4 * then panel c)
+      new c row is_from is_to is_row =
+          let index : ℕ = place avx512 columns panel c row in
+          let e : ℕ = c - column in
+          let is_e : column + e ≡ c = omega is_from in
+          let in_width : e < width = omega (is_to, is_e) in
+          let i : ℕ = e * 32 + row in
+          let is_i : at_avx512 + i ≡ index = omega is_e in
+          let there : at_avx512 + i < length before = omega (room_avx512, in_width, is_row) in
+          let is_low : i / 32 < width = omega (in_width, is_row) in
+          let is_there : ltb (i / 32) width ≡ true = grind_qf only is_low in
+          let is_quotient : i / 32 ≡ e = omega is_row in
+          let is_remainder : i % 32 ≡ row = omega is_row in
+          let first : ℕ = get_or old index 0 in
+          let start : get_or (drop at_avx512 before) i 0 ≡ sum_after avx512 (drop (panel * (groups * 240)) packed) input input_row c row first (4 * group) =
+            get_or-drop at_avx512 before i 0 ∙ ap (λ n. get_or before n 0) is_i
+            ∙ was.1 panel c row is_panel (omega (is_to, in_columns)) is_row
+            ∙ ap (λ n. sum_after avx512 (drop (panel * (groups * 240)) packed) input input_row c row first (4 * n)) (were_done c is_from is_to) in
+          let is_from' : from_avx512 + e * input_row ≡ c * input_row + group * 40 = omega (add-mul column e input_row, ap (λ n. n * input_row) is_e) in
+          let both : 4 * group + 4 * count ≡ 4 * (group + count) = omega in
+          ap (λ n. get_or after n 0) (sym is_i)
+          ∙ high i
+          ∙ is_product i (in_rest i there)
+          ∙ rw is_there (λ t. sum_after avx512 (drop weights_avx512 packed) (drop from_avx512 input) input_row (is_quotient t) (is_remainder t) (start t) (4 * count))
+          ∙ goes_on avx512 packed input input_row c e row 0 (panel * (groups * 240)) from_avx512 group is_from' first (4 * count)
+          ∙ ap (sum_after avx512 (drop (panel * (groups * 240)) packed) input input_row c row first) (both ∙ ap (λ n. 4 * n) (sym (are_done c is_from is_to)))
+      other : (p c row : ℕ) → p < panels → c < columns → row < 32
+          → (p < panel) ⊎ ((panel < p) ⊎ ((p ≡ panel) × ((c < column) ⊎ (column + width ≤ c))))
+          → (place avx512 columns p c row < at_avx512) ⊎ (at_avx512 + width * 32 ≤ place avx512 columns p c row)
+          → get_or after (place avx512 columns p c row) 0
+            ≡ sum_after avx512 (drop (p * (groups * 240)) packed) input input_row c row (get_or old (place avx512 columns p c row) 0) (4 * then p c)
+      other p c row is_p is_c is_row way side =
+          let index : ℕ = place avx512 columns p c row in
+          let inside : index < length before = omega (mul-le-mul_right {m = suc p} {n = panels} (columns * 32) is_p, is_to, is_c, is_row) in
+          let same : get_or after index 0 ≡ get_or before index 0 = elim side [
+              | inl is_low ↦ low index is_low
+              | inr is_high ↦ beyond index is_high inside ] in
+          same ∙ was.1 p c row is_p is_c is_row
+          ∙ ap (λ n. sum_after avx512 (drop (p * (groups * 240)) packed) input input_row c row (get_or old index 0) (4 * n)) (sym (others p c is_c way))
+      all : (p c row : ℕ) → p < panels → c < columns → row < 32
+          → get_or after (place avx512 columns p c row) 0
+            ≡ sum_after avx512 (drop (p * (groups * 240)) packed) input input_row c row (get_or old (place avx512 columns p c row) 0) (4 * then p c)
+      all p c row is_p is_c is_row =
+          let panel_ways : (p < panel) ⊎ ((panel < p) ⊎ (panel ≡ p)) = omega in
+          elim panel_ways [
+            | inl less ↦ other p c row is_p is_c is_row (inl less)
+                (inl (omega (mul-le-mul_right {m = suc p} {n = panel} (columns * 32) less, is_c, is_row)))
+            | inr (inl more) ↦ other p c row is_p is_c is_row (inr (inl more))
+                (inr (omega (mul-le-mul_right {m = suc panel} {n = p} (columns * 32) more, in_columns)))
+            | inr (inr same) ↦
+                let there : p * (columns * 32) ≡ panel * (columns * 32) = ap (λ p. p * (columns * 32)) (sym same) in
+                let column_ways : (c < column) ⊎ ((column + width ≤ c) ⊎ ((column ≤ c) × (c < column + width))) = omega in
+                elim column_ways [
+                  | inl less ↦ other p c row is_p is_c is_row (inr (inr (sym same, inl less))) (inl (omega (less, is_row, there)))
+                  | inr (inl more) ↦ other p c row is_p is_c is_row (inr (inr (sym same, inr more))) (inr (omega (more, there)))
+                  | inr (inr (is_from, is_to)) ↦
+                      subst (λ p. get_or after (place avx512 columns p c row) 0
+                          ≡ sum_after avx512 (drop (p * (groups * 240)) packed) input input_row c row (get_or old (place avx512 columns p c row) 0) (4 * then p c))
+                        same (new c row is_from is_to is_row)
+                ]
+          ]
+
+mod _ (groups first last lower upper panel column : ℕ) (is_first : first ≤ panel) (is_last : panel < last) where
+  pub not_yet : (c : ℕ) → column ≤ c → turns groups first last lower upper panel column panel c ≡ lower
+  not_yet c is_from =
+      let a : ltb panel first ≡ false = grind_qf only is_first in
+      let b : ltb panel panel ≡ false = grind_qf in
+      let d : ltb panel last ≡ true = grind_qf only is_last in
+      let e : ltb c column ≡ false = grind_qf only is_from in
+      let f : eqb panel panel ≡ true = grind_qf in
+      grind_qf only (a, b, d, e, f)
+
+  pub had_turn : (c : ℕ) → c < column → turns groups first last lower upper panel column panel c ≡ upper
+  had_turn c is_before =
+      let a : ltb panel first ≡ false = grind_qf only is_first in
+      let b : ltb panel panel ≡ false = grind_qf in
+      let d : ltb panel last ≡ true = grind_qf only is_last in
+      let e : ltb c column ≡ true = grind_qf only is_before in
+      let f : eqb panel panel ≡ true = grind_qf in
+      grind_qf only (a, b, d, e, f)
+
+  pub no_turn : (width p c : ℕ) → (p < panel) ⊎ ((panel < p) ⊎ ((p ≡ panel) × ((c < column) ⊎ (column + width ≤ c))))
+      → turns groups first last lower upper panel (column + width) p c ≡ turns groups first last lower upper panel column p c
+  no_turn width p c way = elim way [
+    | inl less ↦ let a : eqb p panel ≡ false = grind_qf only less in grind_qf only a
+    | inr (inl more) ↦ let a : eqb p panel ≡ false = grind_qf only more in grind_qf only a
+    | inr (inr (_, inl less)) ↦
+        let a : ltb c column ≡ true = grind_qf only less in
+        let wide : c < column + width = omega less in
+        let b : ltb c (column + width) ≡ true = grind_qf only wide in grind_qf only (a, b)
+    | inr (inr (_, inr more)) ↦
+        let wide : column ≤ c = omega more in
+        let a : ltb c column ≡ false = grind_qf only wide in
+        let b : ltb c (column + width) ≡ false = grind_qf only more in grind_qf only (a, b)
+  ]
+
+-- ## From codes to PTQ1_0 weights
+
+-- A sum that starts from the negated sum of the inputs has weights of one less than the codes.
+one_less : (c d e f x y z w : ℕ)
+    → weight_of c * x + weight_of d * y + weight_of e * z + weight_of f * w
+      ≡ c * x + d * y + e * z + f * w + (2 ^ 32 - 1) * (x + y + z + w)
+one_less c d e f x y z w =
+    omega (add-mul c (2 ^ 32 - 1) x, add-mul d (2 ^ 32 - 1) y, add-mul e (2 ^ 32 - 1) z, add-mul f (2 ^ 32 - 1) w)
+
+mod _ (tier : Tier) (blocks packed input : List ℕ) (input_row column groups row wanted at : ℕ)
+    (are_blocks : (group : ℕ) → group < groups → IsBlock tier blocks (block_at groups wanted group) packed (at + group * record_words tier) row)
+    (are_sums : AreSums input input_row column groups) where
+  abbrev part : List ℕ
+  part = drop at packed
+
+  same_word : (group j : ℕ) → row_word tier part (group * record_words tier) row j ≡ row_word tier packed (at + group * record_words tier) row j
+  same_word group j =
+      let place : ℕ = place_of_word tier row j in
+      let there : at + (group * record_words tier + place / 2) ≡ at + group * record_words tier + place / 2 = omega in
+      ap (λ word. half_of word (place % 2)) (get_or-drop at packed (group * record_words tier + place / 2) 0 ∙ ap (λ n. get_or packed n 0) there)
+
+  same_digit : (group step place : ℕ) → group < groups → step < 32 → place < 4
+      → code_in (row_word tier part (group * record_words tier) row) (slot tier step place) ≡ digit_of blocks (block_at groups wanted group) (4 * step + place)
+  same_digit group step place is_group is_step is_place =
+      let is_step' : step ≡ (4 * step + place) / 4 = omega is_place in
+      let is_place' : place ≡ (4 * step + place) % 4 = omega is_place in
+      (λ t. code_in (λ j. same_word group j t) (slot tier (is_step' t) (is_place' t)))
+      ∙ (are_blocks group is_group).0 (4 * step + place) (omega (is_step, is_place))
+
+  one_step : (group step : ℕ) → group < groups → step < 32
+      → four_exactly input input_row column blocks groups wanted group step
+        ≡ product_at tier part input input_row column row group step + (2 ^ 32 - 1) * byte_sum (input_there input input_row column group step)
+  one_step group step is_group is_step =
+      let bytes : ℕ = input_there input input_row column group step in
+      let digit : ℕ → ℕ = λ place. digit_of blocks (block_at groups wanted group) (4 * step + place) in
+      let same = λ (place : ℕ) (is_place : place < 4). sym (same_digit group step place is_group is_step is_place) in
+      one_less (digit 0) (digit 1) (digit 2) (digit 3) (signed_byte (byte_of bytes 0)) (signed_byte (byte_of bytes 1)) (signed_byte (byte_of bytes 2)) (signed_byte (byte_of bytes 3))
+      ∙ (λ t. same 0 omega t * signed_byte (byte_of bytes 0) + same 1 omega t * signed_byte (byte_of bytes 1)
+          + same 2 omega t * signed_byte (byte_of bytes 2) + same 3 omega t * signed_byte (byte_of bytes 3) + (2 ^ 32 - 1) * byte_sum bytes)
+
+  all_steps : (group block : ℕ) → group < groups → block < 4 → (count : ℕ) → count ≤ 8
+      → sum_of count (λ step. four_exactly input input_row column blocks groups wanted group (8 * block + step))
+        ≡ sum_of count (λ step. product_at tier part input input_row column row group (8 * block + step))
+          + (2 ^ 32 - 1) * sum_of count (λ step. byte_sum (input_there input input_row column group (8 * block + step)))
+  all_steps group block is_group is_block zero _ = refl
+  all_steps group block is_group is_block (suc count) is_count =
+      let step : ℕ = 8 * block + count in
+      let rest = all_steps group block is_group is_block count (omega is_count) in
+      let here = one_step group step is_group (omega (is_block, is_count)) in
+      sums _ _ _ _ _ _ rest here
+    where
+      sums : (a b c d e f : ℕ) → a ≡ b + (2 ^ 32 - 1) * c → d ≡ e + (2 ^ 32 - 1) * f → a + d ≡ b + e + (2 ^ 32 - 1) * (c + f)
+      sums a b c d e f is_a is_d = omega (is_a, is_d)
+
+  same_whole : (group block : ℕ) → group < groups → block < 4
+      → block_sum tier part input input_row column row group block ≡ exact_sum input input_row column blocks groups wanted group block
+  same_whole group block is_group is_block =
+      let is_group' : (4 * group + block) / 4 ≡ group = omega is_block in
+      let is_block' : (4 * group + block) % 4 ≡ block = omega is_block in
+      let zero_sum = subst (λ g. (input_there input input_row column g (32 + block) + sum_of 8 λ step. byte_sum (input_there input input_row column g (8 * block + step))) % 2 ^ 32 ≡ 0) is_group'
+        (subst (λ b. (input_there input input_row column ((4 * group + block) / 4) (32 + b) + sum_of 8 λ step. byte_sum (input_there input input_row column ((4 * group + block) / 4) (8 * b + step))) % 2 ^ 32 ≡ 0) is_block'
+          (are_sums (4 * group + block) (omega (is_group, is_block)))) in
+      negated _ _ _ _ zero_sum (all_steps group block is_group is_block 8 omega)
+    where
+      negated : (start sums codes exact : ℕ) → (start + sums) % 2 ^ 32 ≡ 0 → exact ≡ codes + (2 ^ 32 - 1) * sums → (start + codes) % 2 ^ 32 ≡ exact % 2 ^ 32
+      negated start sums codes exact is_zero is_exact = omega (is_zero, is_exact)
+
+  pub same_product : (first count : ℕ) → count ≤ 4 * groups
+      → sum_after tier part input input_row column row first count ≡ product_after input input_row column blocks groups wanted first count
+  same_product first zero _ = refl
+  same_product first (suc index) is_in =
+      let is_group : index / 4 < groups = omega is_in in
+      let before = same_product first index (omega is_in) in
+      let whole = same_whole (index / 4) (index % 4) is_group omega in
+      let scale = same_word (index / 4) (scale_word tier) ∙ (are_blocks (index / 4) is_group).1 in
+      λ t. fma32 (before t) (cvt32 (whole t)) (mul32 (of_half (scale t)) (input_there input input_row column (index / 4) (36 + index % 4)))
+
+-- The whole product, from its codes and from its weights.
+pub is_ptq1_avx2 : (panels columns groups input_row : ℕ) (blocks packed input old new : List ℕ)
+    → IsPacked avx2 panels groups blocks packed
+    → ((column : ℕ) → column < columns → AreSums input input_row column groups)
+    → IsAt avx2 panels columns groups input_row packed input old new (λ _ _. groups)
+    → IsPtq1Product avx2 panels columns groups input_row blocks input old new
+is_ptq1_avx2 panels columns groups input_row blocks packed input old new are_packed are_sums is_done panel column row is_panel is_column is_row =
+    is_done.1 panel column row is_panel is_column is_row
+    ∙ same_product avx2 blocks packed input input_row column groups row (panel * 8 + row) (panel * (groups * 68))
+      (λ group is_group. are_packed panel row group is_panel is_row is_group) (are_sums column is_column)
+      (get_or old (place avx2 columns panel column row) 0) (4 * groups) omega
+
+-- The whole product, from its codes and from its weights.
+pub is_ptq1_avx512 : (panels columns groups input_row : ℕ) (blocks packed input old new : List ℕ)
+    → IsPacked avx512 panels groups blocks packed
+    → ((column : ℕ) → column < columns → AreSums input input_row column groups)
+    → IsAt avx512 panels columns groups input_row packed input old new (λ _ _. groups)
+    → IsPtq1Product avx512 panels columns groups input_row blocks input old new
+is_ptq1_avx512 panels columns groups input_row blocks packed input old new are_packed are_sums is_done panel column row is_panel is_column is_row =
+    is_done.1 panel column row is_panel is_column is_row
+    ∙ same_product avx512 blocks packed input input_row column groups row (panel * 32 + row) (panel * (groups * 240))
+      (λ group is_group. are_packed panel row group is_panel is_row is_group) (are_sums column is_column)
+      (get_or old (place avx512 columns panel column row) 0) (4 * groups) omega
+

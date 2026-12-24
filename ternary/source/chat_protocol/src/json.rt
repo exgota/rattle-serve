@@ -1,0 +1,580 @@
+//! The JSON of a chat request. Whatever would change a reply and can't be honored is refused by name.
+
+use crate::http::Refusal;
+
+const MOST_MESSAGES: usize = 2048;
+const MOST_FIELDS: usize = 128;
+const MOST_STOPS: usize = 8;
+const MOST_STOP: usize = 256;
+const MOST_LEVELS: usize = 64;
+
+#[derive(Clone, Copy)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Drop)]
+pub struct Message {
+    pub role: Role,
+    pub text: Vec<u8>,
+    /// What an earlier reply of a thinking model thought, if the client says so apart from its text.
+    pub reasoning: Option<Vec<u8>>,
+}
+
+#[derive(Drop)]
+pub struct Request {
+    pub messages: Vec<Message>,
+    /// Empty if the client names no model.
+    pub model: Vec<u8>,
+    /// The most tokens of the reply. Without it, the context is the limit.
+    pub limit: Option<usize>,
+    pub stops: Vec<Vec<u8>>,
+    pub streams: bool,
+    /// Whether a stream ends with the counts of tokens.
+    pub has_usage: bool,
+}
+
+/// Reads the body of a chat request, which is one JSON object.
+pub fn read_request(bytes: &[u8]) -> Result<Request, Refusal> {
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(Refusal::new(400, b"The body isn't UTF-8"));
+    }
+    let mut reader = Reader { bytes, at: 0, reason: Vec::new() };
+    if let Some(request) = reader.request() {
+        return Ok(request);
+    }
+    if reader.reason.is_empty() {
+        reader.reason.extend_from_slice(b"The body isn't a valid request. The problem is near byte ");
+        crate::response::decimal(&mut reader.reason, reader.at as u64);
+    }
+    Err(Refusal::new(400, &reader.reason))
+}
+
+/// Every method gives nothing if the text isn't what it reads.
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    /// Why the request is refused, if there is more to say than where.
+    reason: Vec<u8>,
+}
+
+impl<'a> Reader<'a> {
+    fn refuse(&mut self, reason: &[u8]) -> Option<()> {
+        if self.reason.is_empty() {
+            self.reason.extend_from_slice(reason);
+        }
+        None
+    }
+
+    fn peek(&self) -> u8 {
+        self.bytes.get(self.at).copied().unwrap_or(0)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        let byte = *self.bytes.get(self.at)?;
+        self.at = self.at.checked_add(1)?;
+        Some(byte)
+    }
+
+    fn space(&mut self) -> Option<()> {
+        loop {
+            let byte = self.peek();
+            if byte != 32 && byte != 9 && byte != 10 && byte != 13 {
+                return Some(());
+            }
+            self.byte()?;
+        }
+    }
+
+    fn take(&mut self, byte: u8) -> Option<()> {
+        self.space()?;
+        if self.byte()? != byte {
+            return None;
+        }
+        Some(())
+    }
+
+    fn literal(&mut self, text: &[u8]) -> Option<()> {
+        for &byte in text {
+            if self.byte()? != byte {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn boolean(&mut self) -> Option<bool> {
+        if self.peek() == 116 {
+            self.literal(b"true")?;
+            Some(true)
+        } else {
+            self.literal(b"false")?;
+            Some(false)
+        }
+    }
+
+    fn hexadecimal(&mut self) -> Option<u32> {
+        let mut number = 0u32;
+        for _ in 0..4usize {
+            let byte = self.byte()?;
+            let digit = if byte >= 48 && byte <= 57 {
+                byte - 48
+            } else if byte >= 97 && byte <= 102 {
+                byte - 87
+            } else if byte >= 65 && byte <= 70 {
+                byte - 55
+            } else {
+                return None;
+            };
+            number = (number << 4) | (digit as u32);
+        }
+        Some(number)
+    }
+
+    fn string(&mut self) -> Option<Vec<u8>> {
+        self.take(34)?;
+        let mut text = Vec::new();
+        loop {
+            let byte = self.byte()?;
+            if byte == 34 {
+                return Some(text);
+            }
+            if byte < 32 {
+                return None;
+            }
+            if byte != 92 {
+                text.push(byte);
+                continue;
+            }
+            match self.byte()? {
+                34 => text.push(34),
+                47 => text.push(47),
+                92 => text.push(92),
+                98 => text.push(8),
+                102 => text.push(12),
+                110 => text.push(10),
+                114 => text.push(13),
+                116 => text.push(9),
+                117 => {
+                    let mut code = self.hexadecimal()?;
+                    if code >= 0xd800 && code < 0xdc00 {
+                        self.literal(b"\\u")?;
+                        let low = self.hexadecimal()?;
+                        if low < 0xdc00 || low >= 0xe000 {
+                            return None;
+                        }
+                        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                    } else if code >= 0xdc00 && code < 0xe000 {
+                        return None;
+                    }
+                    push_character(&mut text, code);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn digits(&mut self) -> Option<()> {
+        let first = self.at;
+        while self.peek() >= 48 && self.peek() <= 57 {
+            self.byte()?;
+        }
+        if self.at == first {
+            return None;
+        }
+        Some(())
+    }
+
+    fn number(&mut self) -> Option<&'a str> {
+        let start = self.at;
+        if self.peek() == 45 {
+            self.byte()?;
+        }
+        if self.peek() == 48 {
+            self.byte()?;
+        } else {
+            self.digits()?;
+        }
+        if self.peek() == 46 {
+            self.byte()?;
+            self.digits()?;
+        }
+        if self.peek() == 101 || self.peek() == 69 {
+            self.byte()?;
+            if self.peek() == 43 || self.peek() == 45 {
+                self.byte()?;
+            }
+            self.digits()?;
+        }
+        std::str::from_utf8(self.bytes.get(start..self.at)?).ok()
+    }
+
+    /// The name of a field, up to its value.
+    fn field(&mut self) -> Option<Vec<u8>> {
+        let name = self.string()?;
+        self.take(58)?;
+        self.space()?;
+        Some(name)
+    }
+
+    /// After an element of an array or an object that ends with `end`: whether there is another one.
+    fn goes_on(&mut self, end: u8) -> Option<bool> {
+        self.space()?;
+        if self.peek() == end {
+            self.byte()?;
+            return Some(false);
+        }
+        self.take(44)?;
+        Some(true)
+    }
+
+    /// The start of an array or an object: whether it has an element.
+    fn opens(&mut self, start: u8, end: u8) -> Option<bool> {
+        self.take(start)?;
+        self.space()?;
+        if self.peek() == end {
+            self.byte()?;
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    /// Passes over any value.
+    fn skip(&mut self, level: usize) -> Option<()> {
+        if level >= MOST_LEVELS {
+            return self.refuse(b"The JSON nests too deeply");
+        }
+        self.space()?;
+        let first = self.peek();
+        if first == 34 {
+            self.string()?;
+        } else if first == 110 {
+            self.literal(b"null")?;
+        } else if first == 116 || first == 102 {
+            self.boolean()?;
+        } else if first == 91 || first == 123 {
+            let end = if first == 91 { 93u8 } else { 125u8 };
+            let mut goes_on = self.opens(first, end)?;
+            while goes_on {
+                if first == 123 {
+                    self.field()?;
+                }
+                self.skip(level.saturating_add(1))?;
+                goes_on = self.goes_on(end)?;
+            }
+        } else {
+            self.number()?;
+        }
+        Some(())
+    }
+
+    /// A number that has to have this value, since another one would ask for something else than the likeliest tokens.
+    fn only(&mut self, value: f32, reason: &[u8]) -> Option<()> {
+        let number = self.number()?.parse::<f32>().ok()?;
+        if number != value {
+            return self.refuse(reason);
+        }
+        Some(())
+    }
+
+    /// An array or an object that has to be empty.
+    fn only_empty(&mut self, reason: &[u8]) -> Option<()> {
+        let first = self.peek();
+        let has_element = if first == 91 { self.opens(91, 93)? } else { self.opens(123, 125)? };
+        if has_element {
+            return self.refuse(reason);
+        }
+        Some(())
+    }
+
+    /// A text that is one of two.
+    fn only_text(&mut self, one: &[u8], other: &[u8], reason: &[u8]) -> Option<()> {
+        if self.peek() == 34 {
+            let text = self.string()?;
+            if text.as_slice() == one || text.as_slice() == other {
+                return Some(());
+            }
+        }
+        self.refuse(reason)
+    }
+
+    fn request(&mut self) -> Option<Request> {
+        let mut request = Request { messages: Vec::new(), model: Vec::new(), limit: None, stops: Vec::new(), streams: false, has_usage: false };
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        let mut goes_on = self.opens(123, 125)?;
+        while goes_on {
+            let name = self.field()?;
+            for other in &seen {
+                if other == &name {
+                    self.refuse(b"The request has a field twice")?;
+                }
+            }
+            // Null is the default, as if the field weren't there.
+            if self.peek() == 110 {
+                self.literal(b"null")?;
+            } else {
+                self.option(&mut request, &name)?;
+            }
+            if seen.len() >= MOST_FIELDS {
+                self.refuse(b"The request has too many fields")?;
+            }
+            seen.push(name);
+            goes_on = self.goes_on(125)?;
+        }
+        self.space()?;
+        if self.at != self.bytes.len() {
+            return None;
+        }
+        if request.messages.is_empty() {
+            self.refuse(b"messages is missing or empty")?;
+        }
+        Some(request)
+    }
+
+    fn option(&mut self, request: &mut Request, name: &[u8]) -> Option<()> {
+        if name == b"messages" {
+            self.messages(&mut request.messages)
+        } else if name == b"model" {
+            request.model = self.string()?;
+            Some(())
+        } else if name == b"stream" {
+            request.streams = self.boolean()?;
+            Some(())
+        } else if name == b"stream_options" {
+            self.stream_options(request)
+        } else if name == b"max_tokens" || name == b"max_completion_tokens" {
+            if request.limit.is_some() {
+                return self.refuse(b"Send max_tokens or max_completion_tokens, not both");
+            }
+            let limit = self.number()?.parse::<usize>().unwrap_or(0);
+            if limit == 0 {
+                return self.refuse(b"max_tokens has to be a whole number above 0");
+            }
+            request.limit = Some(limit);
+            Some(())
+        } else if name == b"stop" {
+            self.stops(&mut request.stops)
+        } else if name == b"temperature" {
+            self.only(0.0, b"This server only decodes greedily, so temperature has to be 0 or left out")
+        } else if name == b"top_p" {
+            self.only(1.0, b"This server only decodes greedily, so top_p has to be 1 or left out")
+        } else if name == b"n" {
+            self.only(1.0, b"n has to be 1")
+        } else if name == b"presence_penalty" || name == b"frequency_penalty" {
+            self.only(0.0, b"This server has no penalties, so presence_penalty and frequency_penalty have to be 0 or left out")
+        } else if name == b"repeat_penalty" || name == b"repetition_penalty" {
+            self.only(1.0, b"This server has no penalties, so repeat_penalty and repetition_penalty have to be 1 or left out")
+        } else if name == b"top_logprobs" {
+            self.only(0.0, b"This server gives no logprobs")
+        } else if name == b"logprobs" {
+            if self.boolean()? {
+                return self.refuse(b"This server gives no logprobs");
+            }
+            Some(())
+        } else if name == b"logit_bias" {
+            self.only_empty(b"This server has no logit_bias")
+        } else if name == b"tools" || name == b"functions" {
+            self.only_empty(b"This server has no tools")
+        } else if name == b"tool_choice" || name == b"function_call" {
+            self.only_text(b"none", b"auto", b"This server has no tools")
+        } else if name == b"reasoning_effort" {
+            self.only_text(b"none", b"none", b"This server runs the model with thinking off")
+        } else if name == b"response_format" {
+            self.format()
+        } else if name == b"chat_template_kwargs" {
+            self.template_options()
+        } else if name == b"grammar" || name == b"json_schema" || name == b"audio" {
+            self.refuse(b"This server has no grammar, json_schema or audio")
+        } else {
+            self.skip(0)
+        }
+    }
+
+    fn stream_options(&mut self, request: &mut Request) -> Option<()> {
+        let mut goes_on = self.opens(123, 125)?;
+        while goes_on {
+            let name = self.field()?;
+            if name.as_slice() == b"include_usage" && self.peek() != 110 {
+                request.has_usage = self.boolean()?;
+            } else {
+                self.skip(0)?;
+            }
+            goes_on = self.goes_on(125)?;
+        }
+        Some(())
+    }
+
+    fn format(&mut self) -> Option<()> {
+        let mut goes_on = self.opens(123, 125)?;
+        let mut is_text = false;
+        while goes_on {
+            let name = self.field()?;
+            if name.as_slice() == b"type" {
+                is_text = self.string()?.as_slice() == b"text";
+            } else {
+                self.skip(0)?;
+            }
+            goes_on = self.goes_on(125)?;
+        }
+        if !is_text {
+            return self.refuse(b"response_format can only be text");
+        }
+        Some(())
+    }
+
+    fn template_options(&mut self) -> Option<()> {
+        let mut goes_on = self.opens(123, 125)?;
+        while goes_on {
+            let name = self.field()?;
+            if name.as_slice() != b"enable_thinking" || self.boolean()? {
+                return self.refuse(b"This server runs the model with thinking off, and has no other chat_template_kwargs");
+            }
+            goes_on = self.goes_on(125)?;
+        }
+        Some(())
+    }
+
+    fn stops(&mut self, to: &mut Vec<Vec<u8>>) -> Option<()> {
+        let is_array = self.peek() == 91;
+        let mut goes_on = true;
+        if is_array {
+            goes_on = self.opens(91, 93)?;
+        }
+        while goes_on {
+            let stop = self.string()?;
+            if stop.is_empty() || stop.len() > MOST_STOP || to.len() >= MOST_STOPS {
+                return self.refuse(b"stop takes up to 8 strings of 1 to 256 bytes");
+            }
+            to.push(stop);
+            goes_on = is_array && self.goes_on(93)?;
+        }
+        Some(())
+    }
+
+    fn messages(&mut self, to: &mut Vec<Message>) -> Option<()> {
+        let mut goes_on = self.opens(91, 93)?;
+        while goes_on {
+            if to.len() >= MOST_MESSAGES {
+                return self.refuse(b"There are over 2048 messages");
+            }
+            let message = self.message()?;
+            to.push(message);
+            goes_on = self.goes_on(93)?;
+        }
+        Some(())
+    }
+
+    fn message(&mut self) -> Option<Message> {
+        let mut role = None;
+        let mut text = None;
+        let mut reasoning = None;
+        let mut goes_on = self.opens(123, 125)?;
+        while goes_on {
+            let name = self.field()?;
+            let name = name.as_slice();
+            // Clients send whole replies back, with null for what they don't have.
+            if self.peek() == 110 {
+                self.literal(b"null")?;
+            } else if name == b"role" && role.is_none() {
+                role = Some(self.role()?);
+            } else if name == b"content" && text.is_none() {
+                text = Some(self.content()?);
+            } else if name == b"reasoning_content" && reasoning.is_none() {
+                reasoning = Some(self.string()?);
+            } else if name == b"role" || name == b"content" || name == b"reasoning_content" {
+                self.refuse(b"A message has a field twice")?;
+            } else if name == b"tool_calls" {
+                self.only_empty(b"This server has no tools")?;
+            } else if name == b"tool_call_id" || name == b"function_call" || name == b"audio" {
+                self.refuse(b"This server has no tools and no audio")?;
+            } else {
+                self.skip(0)?;
+            }
+            goes_on = self.goes_on(125)?;
+        }
+        let Some(role) = role else {
+            self.refuse(b"A message has no role")?;
+            return None;
+        };
+        let is_reply = match role { Role::Assistant => true, _ => false };
+        if text.is_none() && !is_reply {
+            self.refuse(b"A message has no content")?;
+        }
+        if reasoning.is_some() && !is_reply {
+            self.refuse(b"Only an assistant's message can have reasoning_content")?;
+        }
+        Some(Message { role, text: text.unwrap_or(Vec::new()), reasoning })
+    }
+
+    fn role(&mut self) -> Option<Role> {
+        let name = self.string()?;
+        let name = name.as_slice();
+        if name == b"user" {
+            Some(Role::User)
+        } else if name == b"assistant" {
+            Some(Role::Assistant)
+        } else if name == b"system" || name == b"developer" {
+            Some(Role::System)
+        } else {
+            self.refuse(b"A message's role has to be system, developer, user or assistant")?;
+            None
+        }
+    }
+
+    /// A text, or an array of parts that the template puts one after another.
+    fn content(&mut self) -> Option<Vec<u8>> {
+        if self.peek() != 91 {
+            return self.string();
+        }
+        let mut all = Vec::new();
+        let mut goes_on = self.opens(91, 93)?;
+        while goes_on {
+            let mut is_text = false;
+            let mut text = None;
+            let mut has_field = self.opens(123, 125)?;
+            while has_field {
+                let name = self.field()?;
+                if name.as_slice() == b"type" {
+                    is_text = self.string()?.as_slice() == b"text";
+                } else if name.as_slice() == b"text" && text.is_none() {
+                    text = Some(self.string()?);
+                } else {
+                    self.skip(0)?;
+                }
+                has_field = self.goes_on(125)?;
+            }
+            let Some(text) = text else {
+                self.refuse(b"A part of a message has no text. This server takes no images or sound")?;
+                return None;
+            };
+            if !is_text {
+                self.refuse(b"A part of a message isn't of type text")?;
+            }
+            all.extend_from_slice(&text);
+            goes_on = self.goes_on(93)?;
+        }
+        Some(all)
+    }
+}
+
+/// Writes a character as UTF-8.
+fn push_character(to: &mut Vec<u8>, code: u32) {
+    if code < 0x80 {
+        to.push(code as u8);
+    } else if code < 0x800 {
+        to.push((0xc0 | (code >> 6)) as u8);
+        to.push((0x80 | (code & 0x3f)) as u8);
+    } else if code < 0x10000 {
+        to.push((0xe0 | (code >> 12)) as u8);
+        to.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+        to.push((0x80 | (code & 0x3f)) as u8);
+    } else {
+        to.push((0xf0 | ((code >> 18) & 0x07)) as u8);
+        to.push((0x80 | ((code >> 12) & 0x3f)) as u8);
+        to.push((0x80 | ((code >> 6) & 0x3f)) as u8);
+        to.push((0x80 | (code & 0x3f)) as u8);
+    }
+}

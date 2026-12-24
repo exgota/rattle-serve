@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.9
+
+- `serve`: an OpenAI-compatible HTTP server for the ternary engine, with streaming, stop strings, exact token counts, the models' own chat templates and an optional API key. Replies are the same, bit for bit, as on the command line.
+- The code that reads what clients send (HTTP, JSON, chat template) is a crate of its own, `chat_protocol`, proved never to panic. The sockets, the queue and the time limits aren't proved.
+- `reproduce.sh http` checks the server on the real models: replies, limits, broken requests and clients that leave.
+- The tokenizer no longer takes quadratic time on very long words. The kernels, their proofs and the replies are those of v0.8.
+
 ## v0.8 (release candidate)
 
 - New engine for PrismML's Ternary-Bonsai-2 9B and 27B (PTQ1_0), with speculative decoding from the models' draft layers. Command line only, AVX-512 only.

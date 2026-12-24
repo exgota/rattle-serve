@@ -1,0 +1,258 @@
+//! The head of a request, and bodies that come in chunks.
+
+/// The most bytes of a head and of a body.
+pub const MOST_HEAD: usize = 16384;
+pub const MOST_BODY: usize = 262144;
+
+/// Why a request gets no reply. `code` and `allow` may be empty.
+#[derive(Drop)]
+pub struct Refusal {
+    pub status: u16,
+    pub reason: Vec<u8>,
+    pub code: &'static [u8],
+    /// The methods that the path does have.
+    pub allow: &'static [u8],
+}
+
+impl Refusal {
+    pub fn new(status: u16, reason: &[u8]) -> Refusal {
+        let mut copy = Vec::new();
+        copy.extend_from_slice(reason);
+        Refusal { status, reason: copy, code: b"", allow: b"" }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Route {
+    Health,
+    Models,
+    Chat,
+}
+
+#[derive(Drop)]
+pub struct Head {
+    pub route: Route,
+    /// The bytes of the body, unless it comes in chunks.
+    pub length: usize,
+    pub is_chunked: bool,
+    /// Whether the client waits for `continuation` before it sends the body.
+    pub waits: bool,
+    /// HTTP/1.1, and not 1.0, which knows neither chunks nor interim answers.
+    pub is_new: bool,
+}
+
+/// Whether a text can be a bearer token.
+pub fn is_key(value: &[u8]) -> bool {
+    if value.is_empty() || value.len() > 512 {
+        return false;
+    }
+    for &byte in value {
+        if byte <= 32 || byte >= 127 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compares without stopping at the first difference, so that the time doesn't tell where it is.
+fn is_bearer(value: &[u8], key: &[u8]) -> bool {
+    let Some(scheme) = value.get(..7) else { return false };
+    if !scheme.eq_ignore_ascii_case(b"Bearer ") {
+        return false;
+    }
+    let Some(rest) = value.get(7..) else { return false };
+    let token = rest.trim_ascii();
+    if token.len() != key.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for index in 0..key.len() {
+        let Some(&byte) = token.get(index) else { return false };
+        difference |= byte ^ key[index];
+    }
+    difference == 0
+}
+
+/// Reads a head without its empty line. If there is a key, the request has to bring it.
+pub fn read_head(bytes: &[u8], key: &[u8]) -> Result<Head, Refusal> {
+    let mut lines = bytes.split(|&byte| byte == 10);
+    let Some(first) = lines.next() else { return Err(Refusal::new(400, b"The request is empty")) };
+    let mut fields = first.trim_ascii().split(|&byte| byte == 32);
+    let (Some(method), Some(target), Some(version)) = (fields.next(), fields.next(), fields.next()) else {
+        return Err(Refusal::new(400, b"The request line is malformed"));
+    };
+    let is_new = version == b"HTTP/1.1";
+    if fields.next().is_some() || !is_new && version != b"HTTP/1.0" {
+        return Err(Refusal::new(400, b"The request line is malformed"));
+    }
+    let path = target.split(|&byte| byte == 63).next().unwrap_or(target);
+    let route = if path == b"/health" || path == b"/v1/health" {
+        Route::Health
+    } else if path == b"/v1/models" {
+        Route::Models
+    } else if path == b"/v1/chat/completions" {
+        Route::Chat
+    } else {
+        return Err(Refusal::new(404, b"There is nothing at this path. Use /health, /v1/models or /v1/chat/completions"));
+    };
+    let is_post = match route { Route::Chat => true, _ => false };
+    let allow: &'static [u8] = if is_post { b"POST" } else { b"GET" };
+    if method != allow {
+        let mut refusal = Refusal::new(405, b"This path doesn't have this method");
+        refusal.allow = allow;
+        return Err(refusal);
+    }
+    let mut length = None;
+    let mut is_chunked = false;
+    let mut waits = false;
+    let mut has_key = false;
+    let mut has_host = false;
+    for line in lines {
+        let mut colon = 0usize;
+        while colon < line.len() && line[colon] != 58 {
+            // This also refuses a line that continues the one before it.
+            if line[colon] <= 32 || line[colon] >= 127 {
+                return Err(Refusal::new(400, b"A header's name is malformed"));
+            }
+            colon += 1;
+        }
+        if colon == 0 || colon >= line.len() {
+            return Err(Refusal::new(400, b"A header is malformed"));
+        }
+        let (name, tail) = line.split_at(colon);
+        let value = tail.get(1..).unwrap_or(b"").trim_ascii();
+        for &byte in value {
+            if byte < 32 && byte != 9 || byte == 127 {
+                return Err(Refusal::new(400, b"A header has a control character"));
+            }
+        }
+        if name.eq_ignore_ascii_case(b"host") {
+            if has_host {
+                return Err(Refusal::new(400, b"There are two Host headers"));
+            }
+            has_host = true;
+        } else if name.eq_ignore_ascii_case(b"authorization") {
+            if !key.is_empty() {
+                if has_key || !is_bearer(value, key) {
+                    return Err(Refusal::new(401, b"The API key is wrong"));
+                }
+                has_key = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            if is_chunked || length.is_some() || value.is_empty() {
+                return Err(Refusal::new(400, b"The length of the body is ambiguous"));
+            }
+            let mut size = 0usize;
+            for &byte in value {
+                if byte < 48 || byte > 57 {
+                    return Err(Refusal::new(400, b"Content-Length isn't a number"));
+                }
+                size = size.saturating_mul(10).saturating_add((byte - 48) as usize);
+            }
+            if size > MOST_BODY {
+                return Err(too_large());
+            }
+            length = Some(size);
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if length.is_some() || is_chunked || !is_new || !value.eq_ignore_ascii_case(b"chunked") {
+                return Err(Refusal::new(400, b"The length of the body is ambiguous"));
+            }
+            is_chunked = true;
+        } else if name.eq_ignore_ascii_case(b"expect") {
+            if !value.eq_ignore_ascii_case(b"100-continue") {
+                return Err(Refusal::new(400, b"Unknown expectation"));
+            }
+            waits = is_new;
+        }
+    }
+    if is_new && !has_host {
+        return Err(Refusal::new(400, b"There is no Host header"));
+    }
+    if !key.is_empty() && !has_key {
+        return Err(Refusal::new(401, b"This server needs an API key"));
+    }
+    if is_post && length.is_none() && !is_chunked {
+        return Err(Refusal::new(411, b"The request has no Content-Length"));
+    }
+    let length = length.unwrap_or(0);
+    if !is_post && (length > 0 || is_chunked) {
+        return Err(Refusal::new(400, b"This request can't have a body"));
+    }
+    Ok(Head { route, length, is_chunked, waits, is_new })
+}
+
+pub fn too_large() -> Refusal {
+    Refusal::new(413, b"The body is over 262144 bytes")
+}
+
+/// A body that comes in chunks. It has no use for extensions and trailers, and refuses them.
+#[derive(Drop)]
+pub struct Chunks {
+    /// Where the next chunk starts.
+    at: usize,
+    body: Vec<u8>,
+}
+
+impl Chunks {
+    pub fn new(at: usize) -> Chunks {
+        Chunks { at, body: Vec::new() }
+    }
+
+    pub fn into_body(self) -> Vec<u8> {
+        self.body
+    }
+
+    /// Takes the chunks that are whole by now from all bytes of the request so far. True says that the body is whole.
+    pub fn read(&mut self, data: &[u8]) -> Result<bool, Refusal> {
+        loop {
+            let mut at = self.at;
+            let mut size = 0usize;
+            let mut digits = 0usize;
+            loop {
+                let Some(&byte) = data.get(at) else { return Ok(false) };
+                at = at.saturating_add(1);
+                if byte == 13 {
+                    let Some(&line) = data.get(at) else { return Ok(false) };
+                    if line != 10 || digits == 0 {
+                        return Err(malformed());
+                    }
+                    at = at.saturating_add(1);
+                    break;
+                }
+                let value = if byte >= 48 && byte <= 57 {
+                    byte - 48
+                } else if byte >= 65 && byte <= 70 {
+                    byte - 55
+                } else if byte >= 97 && byte <= 102 {
+                    byte - 87
+                } else {
+                    return Err(malformed());
+                };
+                size = size.saturating_mul(16).saturating_add(value as usize);
+                digits = digits.saturating_add(1);
+                if digits > 8 {
+                    return Err(malformed());
+                }
+            }
+            if size.saturating_add(self.body.len()) > MOST_BODY {
+                return Err(too_large());
+            }
+            let end = at.saturating_add(size);
+            let next = end.saturating_add(2);
+            let Some(rest) = data.get(end..next) else { return Ok(false) };
+            if rest != b"\r\n" {
+                return Err(malformed());
+            }
+            if size == 0 {
+                return Ok(true);
+            }
+            let Some(chunk) = data.get(at..end) else { return Ok(false) };
+            self.body.extend_from_slice(chunk);
+            self.at = next;
+        }
+    }
+}
+
+fn malformed() -> Refusal {
+    Refusal::new(400, b"A chunk of the body is malformed")
+}

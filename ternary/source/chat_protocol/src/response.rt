@@ -1,0 +1,311 @@
+//! Answers: whole ones as JSON, and streams as events.
+
+use crate::http::Refusal;
+
+const JSON_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ";
+
+/// Tells a client that waits for it to send the body. Clients skip it, so it also shows whether one is still there.
+pub fn continuation() -> &'static [u8] {
+    b"HTTP/1.1 100 Continue\r\n\r\n"
+}
+
+pub fn decimal(to: &mut Vec<u8>, number: u64) {
+    digits(to, number, 10, 1);
+}
+
+/// Writes at least `least` digits.
+fn digits(to: &mut Vec<u8>, number: u64, base: u64, least: usize) {
+    if base != 10 && base != 16 {
+        return;
+    }
+    let mut rest = number;
+    let mut buffer = [48u8; 20];
+    let mut at = 20usize;
+    while at > 0 && at <= 20 {
+        at -= 1;
+        let digit = (rest % base) as u8;
+        buffer[at] = if digit < 10 { 48 + digit } else { 87 + digit };
+        rest /= base;
+        if rest == 0 {
+            break;
+        }
+    }
+    let first = at.min(20usize.saturating_sub(least));
+    if let Some(text) = buffer.get(first..) {
+        to.extend_from_slice(text);
+    }
+}
+
+fn hexadecimal(half: u8) -> u8 {
+    let digit = half % 16;
+    if digit < 10 { 48 + digit } else { 87 + digit }
+}
+
+/// Writes a text as a JSON string.
+fn quote(to: &mut Vec<u8>, text: &[u8]) {
+    to.push(34);
+    for &byte in text {
+        if byte == 34 || byte == 92 {
+            to.push(92);
+            to.push(byte);
+        } else if byte == 10 {
+            to.extend_from_slice(b"\\n");
+        } else if byte < 32 {
+            to.extend_from_slice(b"\\u00");
+            to.push(hexadecimal(byte / 16));
+            to.push(hexadecimal(byte));
+        } else {
+            to.push(byte);
+        }
+    }
+    to.push(34);
+}
+
+fn json(body: &[u8]) -> Vec<u8> {
+    let mut all = Vec::new();
+    all.extend_from_slice(JSON_HEAD);
+    decimal(&mut all, body.len() as u64);
+    all.extend_from_slice(b"\r\n\r\n");
+    all.extend_from_slice(body);
+    all
+}
+
+pub fn health() -> Vec<u8> {
+    json(b"{\"status\":\"ok\"}")
+}
+
+/// `context` is the most tokens of a prompt and its reply.
+pub fn models(name: &[u8], created: u64, context: usize) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"{\"object\":\"list\",\"data\":[{\"id\":");
+    quote(&mut body, name);
+    body.extend_from_slice(b",\"object\":\"model\",\"created\":");
+    decimal(&mut body, created);
+    body.extend_from_slice(b",\"owned_by\":\"rattle-serve\",\"context_length\":");
+    decimal(&mut body, context as u64);
+    body.extend_from_slice(b"}]}");
+    json(&body)
+}
+
+pub fn refusal(why: &Refusal) -> Vec<u8> {
+    let line: &[u8] = match why.status {
+        401 => b"401 Unauthorized",
+        404 => b"404 Not Found",
+        405 => b"405 Method Not Allowed",
+        408 => b"408 Request Timeout",
+        411 => b"411 Length Required",
+        413 => b"413 Content Too Large",
+        431 => b"431 Request Header Fields Too Large",
+        503 => b"503 Service Unavailable",
+        _ => b"400 Bad Request",
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(b"{\"error\":{\"message\":");
+    quote(&mut body, &why.reason);
+    let kind: &[u8] = if why.status == 503 { b"server_error" } else { b"invalid_request_error" };
+    body.extend_from_slice(b",\"type\":");
+    quote(&mut body, kind);
+    body.extend_from_slice(b",\"param\":null,\"code\":");
+    if why.code.is_empty() {
+        body.extend_from_slice(b"null");
+    } else {
+        quote(&mut body, why.code);
+    }
+    body.extend_from_slice(b"}}");
+    let mut all = Vec::new();
+    all.extend_from_slice(b"HTTP/1.1 ");
+    all.extend_from_slice(line);
+    if why.status == 401 {
+        all.extend_from_slice(b"\r\nWWW-Authenticate: Bearer");
+    }
+    if why.status == 503 {
+        all.extend_from_slice(b"\r\nRetry-After: 5");
+    }
+    if !why.allow.is_empty() {
+        all.extend_from_slice(b"\r\nAllow: ");
+        all.extend_from_slice(why.allow);
+    }
+    all.extend_from_slice(b"\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ");
+    decimal(&mut all, body.len() as u64);
+    all.extend_from_slice(b"\r\n\r\n");
+    all.extend_from_slice(&body);
+    all
+}
+
+/// What a reply took.
+#[derive(Clone, Copy)]
+pub struct Counts {
+    pub prompt: usize,
+    /// All tokens that the model made, with the one that ended the reply.
+    pub reply: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+    /// Nanoseconds until the first token, and from there on.
+    pub reading: u64,
+    pub writing: u64,
+}
+
+/// How to answer one request.
+#[derive(Drop)]
+pub struct Answer {
+    /// The start of each JSON object, up to its choices.
+    prefix: Vec<u8>,
+    streams: bool,
+    has_usage: bool,
+    /// Whether the events go out as chunks, which HTTP/1.0 doesn't know. There the end of the connection ends them.
+    is_chunked: bool,
+}
+
+impl Answer {
+    pub fn new(name: &[u8], created: u64, serial: u64, streams: bool, has_usage: bool, is_chunked: bool) -> Answer {
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(b"{\"id\":\"chatcmpl-");
+        decimal(&mut prefix, created);
+        prefix.push(45);
+        decimal(&mut prefix, serial);
+        prefix.extend_from_slice(b"\",\"object\":");
+        if streams {
+            prefix.extend_from_slice(b"\"chat.completion.chunk\"");
+        } else {
+            prefix.extend_from_slice(b"\"chat.completion\"");
+        }
+        prefix.extend_from_slice(b",\"created\":");
+        decimal(&mut prefix, created);
+        prefix.extend_from_slice(b",\"model\":");
+        quote(&mut prefix, name);
+        prefix.extend_from_slice(b",\"choices\":[");
+        Answer { prefix, streams, has_usage, is_chunked }
+    }
+
+    /// Adds some bytes of a stream.
+    fn part(&self, to: &mut Vec<u8>, bytes: &[u8]) {
+        if self.is_chunked {
+            digits(to, bytes.len() as u64, 16, 1);
+            to.extend_from_slice(b"\r\n");
+        }
+        to.extend_from_slice(bytes);
+        if self.is_chunked {
+            to.extend_from_slice(b"\r\n");
+        }
+    }
+
+    /// Adds an event with the end of a JSON object after its choice. `usage` is null in all but the last one.
+    fn event(&self, to: &mut Vec<u8>, choice: &[u8]) {
+        let mut event = Vec::new();
+        event.extend_from_slice(b"data: ");
+        event.extend_from_slice(&self.prefix);
+        event.extend_from_slice(choice);
+        event.push(93);
+        if self.has_usage {
+            event.extend_from_slice(b",\"usage\":null");
+        }
+        event.extend_from_slice(b"}\n\n");
+        self.part(to, &event);
+    }
+
+    /// The start of a stream.
+    pub fn start(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        all.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n");
+        if self.is_chunked {
+            all.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+        all.extend_from_slice(b"\r\n");
+        self.event(&mut all, b"{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"logprobs\":null,\"finish_reason\":null}");
+        all
+    }
+
+    /// An event that clients skip.
+    pub fn comment(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        self.part(&mut all, b":\n\n");
+        all
+    }
+
+    /// Some more text of a stream.
+    pub fn text(&self, text: &[u8]) -> Vec<u8> {
+        let mut choice = Vec::new();
+        choice.extend_from_slice(b"{\"index\":0,\"delta\":{\"content\":");
+        quote(&mut choice, text);
+        choice.extend_from_slice(b"},\"logprobs\":null,\"finish_reason\":null}");
+        let mut all = Vec::new();
+        self.event(&mut all, &choice);
+        all
+    }
+
+    /// The end of a stream, whose text is out already, or a whole answer. `is_cut` says that the reply reached its limit.
+    pub fn end(&self, text: &[u8], is_cut: bool, counts: &Counts) -> Vec<u8> {
+        let finish: &[u8] = if is_cut { b"\"length\"" } else { b"\"stop\"" };
+        let mut choice = Vec::new();
+        if self.streams {
+            choice.extend_from_slice(b"{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":");
+            choice.extend_from_slice(finish);
+            choice.push(125);
+            let mut all = Vec::new();
+            self.event(&mut all, &choice);
+            if self.has_usage {
+                let mut last = Vec::new();
+                last.extend_from_slice(b"data: ");
+                last.extend_from_slice(&self.prefix);
+                last.push(93);
+                usage(&mut last, counts);
+                last.extend_from_slice(b"}\n\n");
+                self.part(&mut all, &last);
+            }
+            self.part(&mut all, b"data: [DONE]\n\n");
+            if self.is_chunked {
+                all.extend_from_slice(b"0\r\n\r\n");
+            }
+            return all;
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&self.prefix);
+        body.extend_from_slice(b"{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        quote(&mut body, text);
+        body.extend_from_slice(b"},\"logprobs\":null,\"finish_reason\":");
+        body.extend_from_slice(finish);
+        body.extend_from_slice(b"}]");
+        usage(&mut body, counts);
+        body.push(125);
+        json(&body)
+    }
+}
+
+/// The counts of tokens, and the speeds under the names that llama.cpp's server gives them.
+fn usage(to: &mut Vec<u8>, counts: &Counts) {
+    to.extend_from_slice(b",\"usage\":{\"prompt_tokens\":");
+    decimal(to, counts.prompt as u64);
+    to.extend_from_slice(b",\"completion_tokens\":");
+    decimal(to, counts.reply as u64);
+    to.extend_from_slice(b",\"total_tokens\":");
+    decimal(to, counts.prompt.saturating_add(counts.reply) as u64);
+    to.extend_from_slice(b"},\"timings\":{\"prompt_n\":");
+    decimal(to, counts.prompt as u64);
+    to.extend_from_slice(b",\"prompt_ms\":");
+    thousandths(to, counts.reading / 1000);
+    to.extend_from_slice(b",\"prompt_per_second\":");
+    rate(to, counts.prompt, counts.reading);
+    to.extend_from_slice(b",\"predicted_n\":");
+    decimal(to, counts.reply as u64);
+    to.extend_from_slice(b",\"predicted_ms\":");
+    thousandths(to, counts.writing / 1000);
+    to.extend_from_slice(b",\"predicted_per_second\":");
+    rate(to, counts.reply.saturating_sub(1), counts.writing);
+    to.extend_from_slice(b",\"draft_n\":");
+    decimal(to, counts.drafted as u64);
+    to.extend_from_slice(b",\"draft_n_accepted\":");
+    decimal(to, counts.accepted as u64);
+    to.push(125);
+}
+
+fn thousandths(to: &mut Vec<u8>, number: u64) {
+    decimal(to, number / 1000);
+    to.push(46);
+    digits(to, number % 1000, 10, 3);
+}
+
+/// Things for each second.
+fn rate(to: &mut Vec<u8>, count: usize, nanoseconds: u64) {
+    let all = (count as u64).saturating_mul(1_000_000_000_000);
+    thousandths(to, all.checked_div(nanoseconds).unwrap_or(0));
+}

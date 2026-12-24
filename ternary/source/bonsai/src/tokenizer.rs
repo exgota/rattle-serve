@@ -1,6 +1,7 @@
 //! Byte pairs as GPT-2 merges them, with the rule by which Qwen 3.5 splits text first.
 
 use crate::gguf::Gguf;
+use std::collections::BinaryHeap;
 
 /// Places of byte strings by their hash, with open addressing.
 struct Places {
@@ -26,11 +27,18 @@ pub struct Tokenizer {
     /// Pairs of tokens that merge: the pair, its rank and the token that it makes.
     pairs: Vec<(u64, u32, u32)>,
     pair_mask: usize,
-    /// Tokens that a text names as they are, such as `<|im_end|>`.
-    specials: Vec<(Vec<u8>, u32)>,
+    /// Tokens that a text names as they are, such as `<|im_end|>`, and whether they are control tokens.
+    specials: Vec<(Vec<u8>, u32, bool)>,
     of_byte: Vec<Vec<u8>>,
+    /// The bytes that the characters from 256 on stand for.
+    to_byte: Vec<u8>,
     pub end: u32,
+    /// The end of a text, which also ends a reply.
+    end_of_text: Option<u32>,
 }
+
+/// From so many bytes on, a piece's merges go through a heap, since looking at all pairs each time would take too long.
+const LONG_PIECE: usize = 48;
 
 /// The character that stands for a byte in the vocabulary.
 fn character_of(byte: u32) -> char {
@@ -199,7 +207,7 @@ impl Tokenizer {
             ends.push(spelled.len() as u32);
             let kind = kinds.get(token).copied().unwrap_or(1);
             if kind == 3 || kind == 4 {
-                specials.push((bytes.to_vec(), token as u32));
+                specials.push((bytes.to_vec(), token as u32, kind == 3));
             }
             let mut slot = hash_bytes(bytes) & places.mask;
             while places.slots[slot] != NONE {
@@ -209,11 +217,18 @@ impl Tokenizer {
         }
         specials.sort_by_key(|special| usize::MAX - special.0.len());
         let mut of_byte = Vec::new();
+        let mut to_byte = Vec::new();
         for byte in 0..256u32 {
-            of_byte.push(character_of(byte).to_string().into_bytes());
+            let character = character_of(byte);
+            of_byte.push(character.to_string().into_bytes());
+            // They have the numbers from 256 on in this order.
+            if character as u32 >= 256 {
+                to_byte.push(byte as u8);
+            }
         }
         let size = (merges.len() * 2).next_power_of_two();
-        let mut made = Tokenizer { spelled, ends, places, pairs: vec![(u64::MAX, 0, 0); size], pair_mask: size - 1, specials, of_byte, end };
+        let mut made = Tokenizer { spelled, ends, places, pairs: vec![(u64::MAX, 0, 0); size], pair_mask: size - 1, specials, of_byte, to_byte, end, end_of_text: None };
+        made.end_of_text = made.find(b"<|endoftext|>");
         let mut joined = Vec::new();
         for (rank, (from, to)) in merges.iter().enumerate() {
             let line = &file.bytes[*from as usize..*to as usize];
@@ -284,6 +299,10 @@ impl Tokenizer {
                 tokens.push(token);
             }
         }
+        if tokens.len() >= LONG_PIECE {
+            self.merge_long(&tokens, to);
+            return;
+        }
         loop {
             let mut best = (NONE, 0usize, 0u32);
             for at in 1..tokens.len() {
@@ -302,6 +321,51 @@ impl Tokenizer {
         to.extend_from_slice(&tokens);
     }
 
+    /// The same merges in the same order: the pair with the least rank first, and of equal ones the leftmost.
+    fn merge_long(&self, bytes: &[u32], to: &mut Vec<u32>) {
+        let count = bytes.len();
+        let mut tokens = bytes.to_vec();
+        // The places of the tokens beside each one. `count` stands for none, and a token that has been merged into the one
+        // before it is `NONE`.
+        let mut next: Vec<usize> = (1..=count).collect();
+        let mut previous: Vec<usize> = (0..count).map(|at| if at == 0 { count } else { at - 1 }).collect();
+        // The heap gives its largest key first, so the keys are complements of a rank and a place.
+        let mut heap: BinaryHeap<u64> = BinaryHeap::new();
+        let key = |rank: u32, at: usize| !((rank as u64) << 32 | at as u64);
+        for at in 1..count {
+            if let Some((rank, _)) = self.merged(tokens[at - 1], tokens[at]) {
+                heap.push(key(rank, at - 1));
+            }
+        }
+        while let Some(found) = heap.pop() {
+            let (rank, at) = ((!found >> 32) as u32, (!found & 0xffff_ffff) as usize);
+            let right = next[at];
+            if tokens[at] == NONE || right == count {
+                continue;
+            }
+            // The pair may have changed since.
+            let Some((own_rank, token)) = self.merged(tokens[at], tokens[right]) else { continue };
+            if own_rank != rank {
+                continue;
+            }
+            tokens[at] = token;
+            tokens[right] = NONE;
+            next[at] = next[right];
+            if next[at] < count {
+                previous[next[at]] = at;
+                if let Some((rank, _)) = self.merged(token, tokens[next[at]]) {
+                    heap.push(key(rank, at));
+                }
+            }
+            if previous[at] < count {
+                if let Some((rank, _)) = self.merged(tokens[previous[at]], token) {
+                    heap.push(key(rank, previous[at]));
+                }
+            }
+        }
+        to.extend(tokens.iter().copied().filter(|token| *token != NONE));
+    }
+
     fn encode_plain(&self, text: &str, to: &mut Vec<u32>) {
         let characters: Vec<(char, Class)> = text.chars().map(|character| (character, class_of(character))).collect();
         let mut start = 0;
@@ -317,30 +381,48 @@ impl Tokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
+        self.encode_parts(&[(false, text)])
+    }
+
+    /// The tokens of some texts one after another. In those that are marked as content, the name of a control token is only text.
+    pub fn encode_parts(&self, parts: &[(bool, &str)]) -> Vec<u32> {
+        let mut text = String::new();
+        let mut ends = Vec::new();
+        for (is_content, part) in parts {
+            text.push_str(part);
+            ends.push((text.len(), *is_content));
+        }
         let mut to = Vec::new();
         let bytes = text.as_bytes();
         let (mut start, mut at) = (0, 0);
-        while at < bytes.len() {
-            let mut found = None;
-            if bytes[at] == b'<' {
-                for (special, token) in &self.specials {
-                    if bytes[at..].starts_with(special) {
-                        found = Some((special.len(), *token));
-                        break;
+        for (end, is_content) in ends {
+            while at < end {
+                let mut found = None;
+                if bytes[at] == b'<' {
+                    for (special, token, is_control) in &self.specials {
+                        if !(is_content && *is_control) && bytes[at..].starts_with(special) {
+                            found = Some((special.len(), *token));
+                            break;
+                        }
                     }
                 }
-            }
-            if let Some((length, token)) = found {
-                self.encode_plain(&text[start..at], &mut to);
-                to.push(token);
-                at += length;
-                start = at;
-            } else {
-                at += 1;
+                if let Some((length, token)) = found {
+                    self.encode_plain(&text[start..at], &mut to);
+                    to.push(token);
+                    at += length;
+                    start = at;
+                } else {
+                    at += 1;
+                }
             }
         }
         self.encode_plain(&text[start..], &mut to);
         to
+    }
+
+    /// Whether a token ends a reply of the server.
+    pub fn is_end(&self, token: u32) -> bool {
+        token == self.end || Some(token) == self.end_of_text
     }
 
     /// The bytes that tokens stand for.
@@ -354,9 +436,8 @@ impl Tokenizer {
             }
             let Ok(text) = String::from_utf8(spelling.to_vec()) else { continue };
             for character in text.chars() {
-                let code = character as u32;
-                let byte = if code < 256 { code } else { (0..256u32).find(|byte| character_of(*byte) as u32 == code).unwrap_or(63) };
-                to.push(byte as u8);
+                let code = character as usize;
+                to.push(if code < 256 { code as u8 } else { self.to_byte.get(code - 256).copied().unwrap_or(63) });
             }
         }
         to

@@ -8,6 +8,7 @@
 //! - `generate` continues each prompt greedily. If the model has a draft layer, that proposes up to `--depth` tokens, and one
 //!   batch of the model checks them. It goes on as long as it finds all of them right with `--least` percent, and leaves out
 //!   a last one below `--keep` percent. The output is the same as with `--depth 0`, which only runs the model.
+//! - `serve` answers chat requests over HTTP, see `server`. `--host`, `--port`, `--context`, `--alias` and `--api-key` are its options.
 //! - `verify` continues each prompt one token at a time, then runs the same tokens in batches of four, in larger
 //!   ones as a prompt is read, and in batches whose last tokens are wrong and undone, and counts the bits that differ in logits and states.
 //! - `batches` times the draft layer, batches of one to eight tokens after each prompt, and larger ones.
@@ -23,12 +24,14 @@ mod gguf;
 mod math;
 mod model;
 mod planes;
+mod server;
 mod sha256;
 mod team;
 mod tokenizer;
 
 use engine::{BEFORE, DRAFTED, DraftRow, GROUP, MOST_COLUMNS, MOST_KEPT, Memory, PHASES, Wanted, Worker};
 use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Instant;
 use team::Team;
 use tokenizer::Tokenizer;
@@ -62,6 +65,12 @@ struct Options {
     has_chances: bool,
     has_profile: bool,
     checks_sums: bool,
+    host: IpAddr,
+    port: u16,
+    /// The most tokens of a prompt and its reply, for the server.
+    context: usize,
+    alias: String,
+    key: String,
 }
 
 fn options() -> Result<Options, String> {
@@ -83,6 +92,11 @@ fn options() -> Result<Options, String> {
         has_chances: false,
         has_profile: false,
         checks_sums: false,
+        host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 8080,
+        context: 4096,
+        alias: String::new(),
+        key: String::new(),
     };
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
@@ -104,6 +118,27 @@ fn options() -> Result<Options, String> {
                 made.draft_tokens = value;
                 continue;
             }
+            if word == "--alias" {
+                made.alias = value;
+                continue;
+            }
+            if word == "--api-key" {
+                if !chat_protocol::is_key(value.as_bytes()) {
+                    return Err("--api-key needs 1 to 512 visible ASCII characters".to_string());
+                }
+                made.key = value;
+                continue;
+            }
+            if word == "--host" {
+                let Ok(host) = value.parse::<IpAddr>() else { return Err("--host needs an IP address, such as 127.0.0.1".to_string()) };
+                made.host = host;
+                continue;
+            }
+            if word == "--port" {
+                let Ok(port) = value.parse::<u16>() else { return Err("--port needs a number up to 65535".to_string()) };
+                made.port = port;
+                continue;
+            }
             let Ok(number) = value.parse::<usize>() else { return Err(format!("{word} needs a number")) };
             match word.as_str() {
                 "--threads" => made.threads = number.clamp(1, 64),
@@ -112,6 +147,8 @@ fn options() -> Result<Options, String> {
                 "--depth" => made.depth = number.min(MOST_KEPT - 1),
                 "--least" => made.least = number,
                 "--keep" => made.keep = number,
+                "--context" if (16..=32768).contains(&number) => made.context = number,
+                "--context" => return Err("--context needs a number from 16 to 32768".to_string()),
                 "--planes" => made.planes = number.clamp(1, 3),
                 _ => return Err(format!("{word} isn't an option")),
             }
@@ -120,7 +157,7 @@ fn options() -> Result<Options, String> {
         }
     }
     if places.len() != 3 {
-        return Err("usage: bonsai MODEL.gguf CACHE pack|tokenize|generate|verify|batches|products|logits|trace [--threads N] [--predict N] [--batch N] [--depth N] [--least PERCENT] [--keep PERCENT] [--planes N] [--draft-tokens FILE] [--out FILE] [--digest] [--chances] [--profile] [--check-sums]".to_string());
+        return Err("usage: bonsai MODEL.gguf CACHE pack|tokenize|generate|serve|verify|batches|products|logits|trace [--threads N] [--predict N] [--batch N] [--depth N] [--least PERCENT] [--keep PERCENT] [--planes N] [--draft-tokens FILE] [--out FILE] [--digest] [--chances] [--profile] [--check-sums] [--host IP] [--port N] [--context N] [--alias NAME] [--api-key KEY]".to_string());
     }
     made.model = places[0].clone();
     made.cache = places[1].clone();
@@ -210,8 +247,9 @@ fn batches_of(length: usize, most: usize) -> Vec<std::ops::Range<usize>> {
     parts
 }
 
-/// Runs a prompt in batches, and gives the first token after it. If `drafts`, the draft layer reads the prompt too.
-fn start(worker: &mut Worker, prompt: &[u32], batch: usize, drafts: bool) -> u32 {
+/// Runs a prompt in batches, and gives the first token after it, or nothing if `goes_on` says no after a batch. If `drafts`,
+/// the draft layer reads the prompt too.
+fn start(worker: &mut Worker, prompt: &[u32], batch: usize, drafts: bool, mut goes_on: impl FnMut() -> bool) -> Option<u32> {
     worker.reset();
     worker.keeps_finals = drafts;
     let mut token = 0;
@@ -230,8 +268,11 @@ fn start(worker: &mut Worker, prompt: &[u32], batch: usize, drafts: bool) -> u32
         }
         worker.accept(tokens.len());
         done += tokens.len();
+        if !is_last && !goes_on() {
+            return None;
+        }
     }
-    token
+    Some(token)
 }
 
 /// How a prompt was continued.
@@ -248,21 +289,24 @@ struct Counts {
 
 /// Continues a prompt after its first new token, with batches of the last token and those that the draft layer proposes.
 /// A proposed token stays if it is the model's own choice after the tokens before it, and the model's choice after the last
-/// one that stays is the next token.
-fn continue_prompt(worker: &mut Worker, first: u32, depth: usize, options: &Options, end: u32) -> (Vec<u32>, Counts) {
+/// one that stays is the next token. `take` gets the new tokens after each batch, and says whether to go on.
+fn continue_prompt(worker: &mut Worker, first: u32, depth: usize, options: &Options, predict: usize, end: u32, mut take: impl FnMut(&[u32]) -> bool) -> (Vec<u32>, Counts) {
     let (least, keep) = (options.least as f32 / 100.0, options.keep as f32 / 100.0);
     let mut counts = Counts::default();
     let mut token = first;
     let mut made = Vec::new();
+    let mut taken = 0;
     // Tokens that the model has taken and the draft layer hasn't read yet
     let mut unread: Vec<DraftRow> = Vec::new();
     loop {
         made.push(token);
-        if token == end || made.len() >= options.predict {
+        let goes_on = take(&made[taken..]);
+        taken = made.len();
+        if !goes_on || token == end || made.len() >= predict {
             return (made, counts);
         }
         let position = worker.position;
-        let most = depth.min(options.predict - made.len() - 1);
+        let most = depth.min(predict - made.len() - 1);
         let mut batch = vec![token];
         let mut rows = vec![DraftRow { token, position, hidden: BEFORE }];
         rows.append(&mut unread);
@@ -301,6 +345,7 @@ fn continue_prompt(worker: &mut Worker, first: u32, depth: usize, options: &Opti
         for index in 1..=right {
             made.push(batch[index]);
             if batch[index] == end {
+                take(&made[taken..]);
                 return (made, counts);
             }
             unread.push(DraftRow { token: batch[index], position: position + index, hidden: index });
@@ -312,7 +357,7 @@ fn continue_prompt(worker: &mut Worker, first: u32, depth: usize, options: &Opti
 fn generate(worker: &mut Worker, index: usize, prompt: &[u32], options: &Options, tokenizer: &Tokenizer, depth: usize, prints: bool) {
     worker.forget_times();
     let begin = Instant::now();
-    let token = start(worker, prompt, options.batch, depth > 0);
+    let Some(token) = start(worker, prompt, options.batch, depth > 0, || true) else { return };
     let of_prompt = begin.elapsed().as_secs_f64();
     if options.has_profile && prints {
         println!("profile of the prompt, for each token");
@@ -320,7 +365,7 @@ fn generate(worker: &mut Worker, index: usize, prompt: &[u32], options: &Options
     }
     worker.forget_times();
     let begin = Instant::now();
-    let (tokens, counts) = continue_prompt(worker, token, depth, options, tokenizer.end);
+    let (tokens, counts) = continue_prompt(worker, token, depth, options, options.predict, tokenizer.end, |_| true);
     let of_steps = begin.elapsed().as_secs_f64();
     let digest = if options.has_digests { worker.sum_over_team(counts.digest) } else { 0 };
     if prints {
@@ -355,7 +400,7 @@ fn print_profile(worker: &Worker, batches: usize) {
 /// Times batches of each size after a prompt. Nothing of them stays, so all have the same state before them.
 fn time_batches(worker: &mut Worker, prompt: &[u32], options: &Options, prints: bool) {
     let drafts = options.depth > 0;
-    start(worker, prompt, options.batch, drafts);
+    start(worker, prompt, options.batch, drafts, || true);
     if drafts {
         let mut times = Vec::new();
         worker.forget_times();
@@ -547,6 +592,9 @@ fn run(begin: Instant) -> Result<(), String> {
     println!("ready {:.3} s, {} packed words, weights of the file {}", begin.elapsed().as_secs_f64(), model.words, weights.source);
     if options.command == "pack" {
         return Ok(());
+    }
+    if options.command == "serve" {
+        return server::serve(&options, &file, &model, &weights, &tokenizer);
     }
     let prompts = read_prompts(&tokenizer)?;
     if options.command == "tokenize" {

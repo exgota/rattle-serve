@@ -1,10 +1,63 @@
-# Results of v0.8
+# Results
 
-Results of the v0.7 server are in [`server/RESULTS.md`](server/RESULTS.md).
+v0.9 added the HTTP server to the engine of v0.8, and was measured [over HTTP](#v09-the-http-server). The [races of v0.8](#v08-the-engine) were not repeated. Results of the v0.7 server are in [`server/RESULTS.md`](server/RESULTS.md).
 
-## Method
+## v0.9: the HTTP server
 
-- **Engines.** rattle-serve is the program in [`bin/`](bin), SHA-256 `4fb1e47f8383c5bc501e0fef0d14b3472c41a625db8dc5d61884ad96d3d9fea3`, on every machine. openset-llm is 0.3.8, commit `e817f14`, with its fork of llama.cpp at `e3de715`, built by its own installer with `-march=native`, in its default speculative mode.
+The program is SHA-256 `b5105eae346c49828a2e3ac1889b6203b37c336e172a9520eae3738d82b060a5`, on the Ice Lake machine described below, with 8 threads. All of it ran on one kind of processor.
+
+### Speed
+
+One client sent the same request to both servers and read both as streams. `Decode` and `first text` are by the client's clock, so they include HTTP. Up to 256 greedy tokens, thinking off, context of 4,096. The engines and v0.8's command line took turns for each prompt, and the one that went first rotated. The prompts are a subset of the 24, chosen by position before the runs, with all four kinds in it.
+
+| 8 threads, medians | 9B, 8 prompts | 27B, 6 prompts |
+|---|---:|---:|
+| Decode, rattle-serve | **46.3** tokens/s | **15.7** |
+| Decode, openset-llm's server | 29.3 | 11.0 |
+| Decode relative to openset-llm | **164.7%** [126.3–187.3], faster on 8 of 8 | **141.6%** [127.7–219.4], faster on 6 of 6 |
+| Time to the first text, relative to openset-llm | 74.9% [66.4–100.8], shorter on 7 of 8 | 99.0% [43.5–109.1], shorter on 4 of 6 |
+| Time of the whole reply, relative to openset-llm | 65.9% [54.2–92.9], shorter on 8 of 8 | 75.7% [48.1–99.6], shorter on 6 of 6 |
+| Decode relative to v0.8's command line | 102.3% [78.1–162.2] | 101.7% [93.6–120.3] |
+| Prompt reading relative to v0.8's command line | 99.2% [85.7–146.1] | 94.2% [85.8–101.7] |
+
+```sh
+python3 ternary/benchmark/http_check.py race work 9b --prompts 0,3,6,9,12,15,18,21 --tokens 256      # --program FILE times an older command line
+```
+
+- **HTTP costs no speed that this machine can show.** The 94.2% for reading prompts on the 27B looked like a loss, so one prompt of 422 tokens ran 6 more times on each, in alternating order: 100.2% of v0.8's command line. The machine is noisy, by up to a factor of 1.6 between runs, so a loss of a few percent could hide there.
+- **First text on the 27B is a tie.** Nearly all of that time is reading the prompt. On the 9B, openset-llm read these prompts more slowly than in the race of v0.8 (a median of 71.5 tokens/s against 93.7 on the same 8), so the 74.9% may not repeat.
+- **The engine is not faster than in v0.8.** On these same prompts the race of v0.8 gave 162.1% for the 9B and 129.7% for the 27B. The difference to 141.6% is the noise of 6 prompts.
+- **One 27B server at a time.** The machine's memory guard ended a first 27B race, as it did for v0.8. This one started each server anew for each prompt (`--one-at-a-time`), and every server answered a short request before it was timed.
+
+### Replies
+
+| Check | 9B | 27B |
+|---|---|---|
+| JSON and streamed replies = speculative and plain command line, text and token counts | 6 of 6 conversations | 6 of 6 |
+| Replies over HTTP = v0.8's command line, in the race, and = the replies published with v0.8 | 8 of 8 | 6 of 6 |
+| 3,038 prompt tokens: reply = v0.8's command line | same, 566 tokens | same, 114 tokens |
+| A short prompt again after long ones, after broken requests and after clients that left | same | same |
+| Conversations written as the model's own Jinja template writes them | 32 of 32 | 32 of 32 |
+
+The 6 conversations are 2 benchmark prompts, one of several turns with and without a system message, one with emoji and Chinese, and a short one. 4 of the 32 template cases are refused by both.
+
+### Broken requests and lost clients
+
+On both models: 33 malformed requests and 30 that ask for something the server can't do got the right 4xx status, 20 clients at once got 16 right replies and 4 times 503, and `/health` answered within 25 ms meanwhile. Clients that left before the reply, in the middle of a stream or by a killed `curl` changed no later reply. Neither did 3,000 requests with random changes. A request that never ends got a 408 after 10 s, the API key was asked for, and `--depth 0` with `--check-sums` gave the same replies. The server was still the same process after all of it, and an idle one uses no measurable processor time.
+
+### Memory
+
+| Highest resident memory | 9B | 27B |
+|---|---:|---:|
+| 3,038 prompt tokens and the reply | 2.32 GiB | 6.63 GiB |
+| The race | 2.26 GiB | 6.54 GiB |
+| openset-llm's server in the race | 3.18 GiB | 7.90 GiB |
+
+## v0.8: the engine
+
+### Method
+
+- **Engines.** rattle-serve is the program of the tag `v0.8`, SHA-256 `4fb1e47f8383c5bc501e0fef0d14b3472c41a625db8dc5d61884ad96d3d9fea3`, on every machine. openset-llm is 0.3.8, commit `e817f14`, with its fork of llama.cpp at `e3de715`, built by its own installer with `-march=native`, in its default speculative mode.
 - **Models.** Both engines read the same file. 9B: SHA-256 `aa237572d0384b84c3187a03f8141b685a71e858acf540648656a2f58b8d8d0c`. 27B: `08e7d363c8cc0d56a8632d7f4dd1199f8bc68690fb50522093714cbf9b5235af`.
 - **Prompts.** openset-llm's own 24 benchmark prompts: 6 chat questions, 6 edits of Python files, 6 edits of JSON records and 6 maths problems. The 12 edits are the prompts over 1,000 tokens.
 - **Trials.** Up to 256 new tokens, greedy, thinking off, context of 4,096. For each prompt the engines ran one after the other in rotating order. Because three arms (`rattle`, `openset`, `rattle_plain`) rotated cyclically in the 8-thread Intel 9B runs (Ice Lake and Sapphire Rapids), `rattle` ran before `openset` on 16 of 24 prompts there; in the 8-thread 27B runs (Ice Lake and Zen 4), `rattle` ran before `openset` on 12 of 24 prompts. Each prompt was timed once on each engine, with one exception: on Ice Lake 27B (8 threads), the initial run hit the machine's memory guard at prompt 2 (`sb-mt_bench-145`, recorded at 13.44 tokens/s) and resumed with one server running at a time (16.03 tokens/s). The CSV retains the resumed 16.03 tokens/s measurement; the 24-prompt paired median is 131.0% either way. Two sets of runs without speculation came later and not in turns: `openset_plain` on Sapphire Rapids and `rattle_plain` on Zen 4. Read the speed ratios that involve these as rough.
@@ -19,7 +72,7 @@ Results of the v0.7 server are in [`server/RESULTS.md`](server/RESULTS.md).
 
 The containers don't show whether 8 vCPUs are 8 cores or 8 hardware threads, nor what else ran on the host. Their absolute speeds are therefore not a measure of the processors.
 
-## Every race
+### Every race
 
 This is the output of `python3 ternary/benchmark/bench.py table FILE`. `plain` is without speculation. Ranges are the lowest and the highest prompt.
 
@@ -81,13 +134,13 @@ ternary/results/zen4/27b_8_threads.csv: 27b, 8 threads
 
 The Ice Lake machine was noisy: the same work took up to 1.6 times as long from one run to the next. The highest ratios there come from openset-llm's slow moments, and the lowest from rattle-serve's or real losses, which one timing per prompt can't tell apart. No prompt was left out.
 
-## Identity of replies
+### Identity of replies
 
 - **Whole replies.** The CSV files give the SHA-256 of each reply. Speculative and plain replies of rattle-serve are the same in every pair: 24 of 24 for both models on Ice Lake, for the 9B on Sapphire Rapids and for the 27B on Zen 4. openset-llm's are the same for 19 of 24 (9B, Sapphire Rapids) and 7 of 10 (27B, Ice Lake). `reproduce.sh equal 9b` on Zen 4 also compared all logits of 4 prompts: 0 bits differ. A run of the same check over 24 prompts was cut off by its time limit and gave no result.
 - **Batches, prompt batches and undone tokens against one token at a time.** `verify` compares all logits and the whole state. On Sapphire Rapids (9B, 6 prompts) and Zen 4 (27B, 2 prompts) nothing differed, and 4 and 8 threads gave the same digests.
 - **Between processors.** All 24 speculative replies of rattle-serve are the same on Ice Lake and on each other processor that ran the model. openset-llm's are the same on Sapphire Rapids (9B, 24 of 24), and differ on Zen 4 for 4 of 24 (9B) and 7 of 24 (27B).
 
-## Kernel choice by processor
+### Kernel choice by processor
 
 All kernels give the same bits, by proof, so this is only about speed. The engine doesn't tune itself. It has a fixed table that was set on Ice Lake. To see whether that table suits other processors, an earlier proved program with a tuner timed every schedule on each of them, for the 9B's 12288x4096 matrix. It isn't part of this release.
 

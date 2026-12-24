@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Checks the ternary engine of rattle-serve v0.8, and repeats its results.
+# Checks the ternary engine of rattle-serve v0.9, and repeats its results.
 #
 #   ./reproduce.sh                 verify, any host, offline, about a second
 #   ./reproduce.sh equal [9b|27b]  speculative replies against plain greedy ones, bit for bit
+#   ./reproduce.sh http  [9b|27b]  the HTTP server: its replies against the command line's, broken requests, lost clients
 #   ./reproduce.sh race  [9b|27b]  the paired race against openset-llm 0.3.8, which this builds from its source
-#   ./reproduce.sh all   [9b|27b]  the three of them
+#   ./reproduce.sh all   [9b|27b]  the four of them
 #
-# `equal` and `race` need Linux x86-64 with AVX-512 VNNI, VBMI, VBMI2 and VPOPCNTDQ, plus git, curl and python3 with numpy
+# `equal`, `http` and `race` need Linux x86-64 with AVX-512 VNNI, VBMI, VBMI2 and VPOPCNTDQ, plus git, curl and python3 with numpy
 # and pyyaml. They download weights from Hugging Face (9b: 4.7 GB, 27b: 7.3 GB) and keep everything in ./work.
 # `race` also needs cmake and a C++ compiler. The 27b race needs 16 GB of memory.
 #
@@ -39,11 +40,13 @@ assert b[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", b, 18)[0] == 62 
 P
     passed "it is a static x86-64 ELF: no interpreter, so no shared library"
     [ -z "$(find bin ternary -name '*.axioms')" ] || failed "a list of axioms is there"
-    ! grep -rnwE 'axioms?|unproved|admit|sorry|postulate|trust|unsafe' ternary/source/bonsai ternary/source/proved_ptq1 || failed "a forbidden word"
-    ! grep -rnE 'proved *= *False|extern *"C"' ternary/source/bonsai ternary/source/proved_ptq1 || failed "a disabled proof or a C binding"
+    ! grep -rnwE 'axioms?|unproved|admit|sorry|postulate|trust|unsafe' ternary/source/{bonsai,chat_protocol,proved_ptq1} || failed "a forbidden word"
+    ! grep -rnE 'proved *= *False|extern *"C"' ternary/source/{bonsai,chat_protocol,proved_ptq1} || failed "a disabled proof or a C binding"
     passed "source: no axiom, no unproved item, no unsafe, no C binding"
+    grep -q '^#!\[never_panics\]' ternary/source/chat_protocol/src/lib.rt || failed "chat_protocol doesn't ask for the proof that it never panics"
     [ "$(grep -c ',refused,' ternary/evidence/mutations.csv)" = 21 ] && [ "$(grep -c ',accepted,' ternary/evidence/mutations.csv)" = 1 ] || failed "the record of negative controls"
-    passed "recorded negative controls: 21 broken copies refused, the unchanged one accepted"
+    [ "$(grep -c ',refused,' ternary/evidence/mutations_chat_protocol.csv)" = 9 ] && [ "$(grep -c ',accepted,' ternary/evidence/mutations_chat_protocol.csv)" = 1 ] || failed "the record of the protocol's negative controls"
+    passed "recorded negative controls: 21 broken copies of the kernels and 9 of the protocol refused, the unchanged ones accepted"
     echo "      This checks files. It doesn't run the proof checker again: see 'Rebuild the proof' in ternary/README.md."
 }
 
@@ -101,6 +104,8 @@ P
 
 equal() { prepare; python3 ternary/benchmark/bench.py equal "$WORK" "$MODEL" --threads "$THREADS" --prompts "${PROMPTS:-0,6,12,18}" --tokens "$TOKENS"; }
 
+http() { prepare; python3 ternary/benchmark/http_check.py check "$WORK" "$MODEL" --threads "$THREADS" --prompts "${PROMPTS:-0,6}" --tokens "${TOKENS_HTTP:-48}"; }
+
 race() {
     prepare
     OPENSET_LLM_HOME="$WORK/home" "$WORK/openset-llm/install.sh" --model "$MODEL"
@@ -112,7 +117,7 @@ STEP=${1:-verify} MODEL=${2:-9b} THREADS=${THREADS:-8} TOKENS=${TOKENS:-256} WOR
 case $WORK in /*) ;; *) WORK=$PWD/$WORK ;; esac
 case $MODEL in 9b | 27b) ;; *) failed "the model is 9b or 27b" ;; esac
 case $STEP in
-    verify | equal | race) $STEP ;;
-    all) verify; equal; race ;;
-    *) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 2 ;;
+    verify | equal | http | race) $STEP ;;
+    all) verify; equal; http; race ;;
+    *) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

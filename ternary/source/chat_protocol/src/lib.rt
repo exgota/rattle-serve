@@ -1,0 +1,20 @@
+//! What the HTTP server reads and writes, as functions from bytes to bytes: the head of a request, its JSON, the chat
+//! template, where a reply ends, and the JSON and events of an answer. Sockets and threads are the engine's business.
+//!
+//! `never_panics` holds for the whole crate, whatever bytes a client sends. No function here does any IO. That the answers
+//! follow OpenAI's format isn't proved, only tested.
+
+#![never_panics]
+#![targets("x86_64-linux")]
+
+mod http;
+mod json;
+mod reply;
+mod response;
+mod template;
+
+pub use http::{Chunks, Head, MOST_BODY, MOST_HEAD, Refusal, Route, is_key, read_head};
+pub use json::{Message, Request, Role, read_request};
+pub use reply::Reply;
+pub use response::{Answer, Counts, continuation, health, models, refusal};
+pub use template::{Piece, Template, known_template, render};

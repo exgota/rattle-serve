@@ -1,0 +1,11 @@
+number,outcome,what_was_broken,first_error_cut_at_160_characters
+00,accepted,nothing (this one has to pass),
+01,refused,read_head: a header without a colon is read past its end,`http-read_head` has goals that its tactic doesn't prove
+02,refused,read_head: any byte counts as a digit of Content-Length,`http-read_head` has goals that its tactic doesn't prove
+03,refused,is_bearer: the byte after the right one of the key is compared,`http-is_bearer` has goals that its tactic doesn't prove
+04,refused,Chunks::read: the size of a chunk may overflow,`http-impl-Chunks-read` has goals that its tactic doesn't prove
+05,refused,Reader::peek: the end of the body isn't noticed,`json-impl-Reader-a-peek` has goals that its tactic doesn't prove
+06,refused,Reader::string: any code is the first half of a pair,`json-impl-Reader-a-string` has goals that its tactic doesn't prove
+07,refused,Reader::string: any code is the second half of a pair,`json-impl-Reader-a-string` has goals that its tactic doesn't prove
+08,refused,quote: the upper half of a byte isn't cut off,`response-hexadecimal` has goals that its tactic doesn't prove
+09,refused,digits: a number may have more digits than there is room for,`response-digits` has goals that its tactic doesn't prove

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Negative controls, through Rattle itself, for what this folder adds to the proved crate and for the theorem that decoding
-and verifying are the same. mutate.py CRATE OUT writes a copy with one thing broken to OUT/NN. 00 has nothing broken."""
+"""Negative controls, through Rattle itself: mutate.py CRATE OUT writes a copy of a proved crate with one thing broken to
+OUT/NN. 00 has nothing broken. For `proved_ptq1` they break the contracts of its products and the theorem that decoding and
+verifying are the same, and for `chat_protocol` the promise that no request makes it panic."""
 import pathlib, shutil, sys
 
 LIB, PLANS, WHOLE = "src/lib.rt", "specs/Plans.antt", "proofs/Whole.antt"
@@ -29,9 +30,22 @@ MUTATIONS = [
     ("decode is verify: also if the inputs' scales differ", WHOLE, "group < groups → word < 40\n        → get_or input (column * input_row + (group * 40 + word)) 0 ≡ get_or input' (column'", "group < groups → word < 36\n        → get_or input (column * input_row + (group * 40 + word)) 0 ≡ get_or input' (column'", 1),
     ("decode is verify: also for another row", WHOLE, "≡ get_or new' (place tier columns' panel column' row) 0\ndecode_is_verify", "≡ get_or new' (place tier columns' panel column' 0) 0\ndecode_is_verify", 1),
 ]
+HTTP, JSON, RESPONSE = "src/http.rt", "src/json.rt", "src/response.rt"
+PROTOCOL = [
+    ("nothing (this one has to pass)", HTTP, "", "", 0),
+    ("read_head: a header without a colon is read past its end", HTTP, "while colon < line.len() && line[colon] != 58 {", "while line[colon] != 58 {", 1),
+    ("read_head: any byte counts as a digit of Content-Length", HTTP, "if byte < 48 || byte > 57 {", "if byte > 57 {", 1),
+    ("is_bearer: the byte after the right one of the key is compared", HTTP, "byte ^ key[index]", "byte ^ key[index + 1]", 1),
+    ("Chunks::read: the size of a chunk may overflow", HTTP, "size.saturating_mul(16).saturating_add(value as usize)", "size * 16 + value as usize", 1),
+    ("Reader::peek: the end of the body isn't noticed", JSON, "self.bytes.get(self.at).copied().unwrap_or(0)", "self.bytes[self.at]", 1),
+    ("Reader::string: any code is the first half of a pair", JSON, "if code >= 0xd800 && code < 0xdc00 {", "if code < 0xdc00 {", 1),
+    ("Reader::string: any code is the second half of a pair", JSON, "if low < 0xdc00 || low >= 0xe000 {", "if low >= 0xe000 {", 1),
+    ("quote: the upper half of a byte isn't cut off", RESPONSE, "let digit = half % 16;", "let digit = half;", 1),
+    ("digits: a number may have more digits than there is room for", RESPONSE, "while at > 0 && at <= 20 {", "while at <= 20 {", 1),
+]
 crate, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 wrong = 0
-for number, (name, file, old, new, times) in enumerate(MUTATIONS):
+for number, (name, file, old, new, times) in enumerate(PROTOCOL if crate.name == "chat_protocol" else MUTATIONS):
     folder = out / f"{number:02}"
     shutil.rmtree(folder, ignore_errors=True)
     shutil.copytree(crate, folder)

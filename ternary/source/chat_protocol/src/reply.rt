@@ -1,0 +1,87 @@
+//! The text of a reply as its tokens come: it holds back what may be the start of a stop string or of a character.
+
+#[derive(Drop)]
+pub struct Reply {
+    stops: Vec<Vec<u8>>,
+    /// Bytes that aren't given out yet.
+    held: Vec<u8>,
+    /// Whether a stop string has ended the text.
+    pub is_stopped: bool,
+}
+
+impl Reply {
+    pub fn new(stops: Vec<Vec<u8>>) -> Reply {
+        Reply { stops, held: Vec::new(), is_stopped: false }
+    }
+
+    /// Takes the bytes of a token, and adds to `to` the text that is certain now. That is always whole characters.
+    pub fn take(&mut self, bytes: &[u8], to: &mut Vec<u8>) {
+        if self.is_stopped {
+            return;
+        }
+        self.held.extend_from_slice(bytes);
+        let mut certain = self.held.len();
+        for at in 0..self.held.len() {
+            let Some(tail) = self.held.get(at..) else { break };
+            for stop in &self.stops {
+                if tail.starts_with(stop) {
+                    self.is_stopped = true;
+                    self.give(at, to);
+                    self.held.clear();
+                    return;
+                }
+                if stop.as_slice().starts_with(tail) {
+                    certain = certain.min(at);
+                }
+            }
+        }
+        let whole = whole_characters(self.held.get(..certain).unwrap_or(b""));
+        self.give(whole, to);
+    }
+
+    /// Gives out what is held when the reply ends without a stop string.
+    pub fn finish(&mut self, to: &mut Vec<u8>) {
+        let all = self.held.len();
+        self.give(all, to);
+    }
+
+    fn give(&mut self, count: usize, to: &mut Vec<u8>) {
+        if count == 0 {
+            return;
+        }
+        if let Some(text) = self.held.get(..count) {
+            // Bytes that are no character become U+FFFD.
+            to.extend_from_slice(String::from_utf8_lossy(text).as_bytes());
+        }
+        let mut rest = Vec::new();
+        if let Some(tail) = self.held.get(count..) {
+            rest.extend_from_slice(tail);
+        }
+        self.held = rest;
+    }
+}
+
+/// How many of the bytes come before a character at their end that may lack some bytes.
+fn whole_characters(bytes: &[u8]) -> usize {
+    for back in 1..4usize {
+        if back > bytes.len() {
+            break;
+        }
+        let at = bytes.len().saturating_sub(back);
+        let byte = bytes.get(at).copied().unwrap_or(0);
+        if byte >= 0x80 && byte < 0xc0 {
+            continue;
+        }
+        let width = if byte >= 0xf0 {
+            4usize
+        } else if byte >= 0xe0 {
+            3
+        } else if byte >= 0xc0 {
+            2
+        } else {
+            1
+        };
+        return if width > back { at } else { bytes.len() };
+    }
+    bytes.len()
+}

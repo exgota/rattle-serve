@@ -7,6 +7,7 @@ rattle_binary(
     whole_program = True,
     deps = [
         "//library/std",
+        "//rattle_bonsai_wave3/chat_protocol",
         "//rattle_bonsai_wave3/proved_ptq1",
     ],
 )

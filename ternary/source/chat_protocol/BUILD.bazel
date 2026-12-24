@@ -1,0 +1,8 @@
+load("//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "chat_protocol",
+    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
+    visibility = ["//visibility:public"],
+    deps = ["//library/std"],
+)

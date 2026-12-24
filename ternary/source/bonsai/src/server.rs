@@ -249,13 +249,14 @@ impl Service<'_> {
     fn handle(&self, stream: &mut TcpStream) {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_millis(PATIENCE)));
-        let is_answered = match self.receive(stream) {
+        let mut data = Vec::new();
+        let is_answered = match self.receive(stream, &mut data) {
             Some(Ok((head, body))) => match head.route {
                 Route::Health => stream.write_all(&chat_protocol::health()).is_ok(),
                 Route::Models => stream.write_all(&chat_protocol::models(self.name.as_bytes(), self.created, self.options.context)).is_ok(),
                 Route::Chat => self.chat(stream, &head, &body).is_some(),
             },
-            Some(Err(refusal)) => stream.write_all(&chat_protocol::refusal(&refusal)).is_ok(),
+            Some(Err(refusal)) => stream.write_all(&chat_protocol::refusal(&refusal, chat_protocol::is_for_head(&data))).is_ok(),
             None => false,
         };
         if is_answered {
@@ -263,21 +264,21 @@ impl Service<'_> {
         }
     }
 
-    /// Reads a request within `PATIENCE`.
-    fn receive(&self, stream: &mut TcpStream) -> Option<Result<(Head, Vec<u8>), Refusal>> {
+    /// Reads a request within `PATIENCE`. `data` gets all of its bytes that came.
+    fn receive(&self, stream: &mut TcpStream, data: &mut Vec<u8>) -> Option<Result<(Head, Vec<u8>), Refusal>> {
         let begin = Instant::now();
         let late = || Some(Err(Refusal::new(408, b"The request took too long to arrive")));
-        let mut data = Vec::new();
         let mut looked = 0;
         let end = loop {
             if let Some(at) = data.get(looked..).and_then(|rest: &[u8]| rest.windows(4).position(|four| four == b"\r\n\r\n")) {
                 break looked + at;
             }
             looked = data.len().saturating_sub(3);
-            if data.len() > MOST_HEAD {
+            // Up to three bytes more may be the start of the empty line that ends a head of just this size.
+            if data.len() > MOST_HEAD + 3 {
                 break data.len();
             }
-            if !read_some(stream, &mut data, begin)? {
+            if !read_some(stream, data, begin)? {
                 return if data.is_empty() { None } else { late() };
             }
         };
@@ -295,19 +296,19 @@ impl Service<'_> {
         if head.is_chunked {
             let mut chunks = Chunks::new(start);
             loop {
-                match chunks.read(&data) {
+                match chunks.read(data) {
                     Ok(true) => return Some(Ok((head, chunks.into_body()))),
                     Ok(false) => {}
                     Err(refusal) => return Some(Err(refusal)),
                 }
-                if !read_some(stream, &mut data, begin)? {
+                if !read_some(stream, data, begin)? {
                     return late();
                 }
             }
         }
         let whole = start + head.length;
         while data.len() < whole {
-            if !read_some(stream, &mut data, begin)? {
+            if !read_some(stream, data, begin)? {
                 return late();
             }
         }
@@ -362,10 +363,10 @@ impl Service<'_> {
         };
         let (job, streams, has_usage) = match made {
             Ok((job, streams, has_usage)) => (Arc::new(job), streams, has_usage),
-            Err(refusal) => return stream.write_all(&chat_protocol::refusal(&refusal)).ok(),
+            Err(refusal) => return stream.write_all(&chat_protocol::refusal(&refusal, false)).ok(),
         };
         if !self.queue_up(&job) {
-            return stream.write_all(&chat_protocol::refusal(&Refusal::new(503, b"Too many requests are waiting"))).ok();
+            return stream.write_all(&chat_protocol::refusal(&Refusal::new(503, b"Too many requests are waiting"), false)).ok();
         }
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);
         let answer = Answer::new(self.name.as_bytes(), seconds_now(), serial, streams, has_usage, head.is_new);

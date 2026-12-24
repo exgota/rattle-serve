@@ -2,10 +2,10 @@
 
 ## v0.9
 
-- `serve`: an OpenAI-compatible HTTP server for the ternary engine, with streaming, stop strings, exact token counts, the models' own chat templates and an optional API key. Replies are the same, bit for bit, as on the command line.
+- `serve`: an OpenAI-compatible HTTP server for the ternary engine, with streaming, stop strings, exact token counts, the models' own chat templates and an optional API key. In every case tested, replies were the same, bit for bit, as on the command line. The server also stops at `<|endoftext|>`, which the command line doesn't.
 - The code that reads what clients send (HTTP, JSON, chat template) is a crate of its own, `chat_protocol`, proved never to panic. The sockets, the queue and the time limits aren't proved.
-- `reproduce.sh http` checks the server on the real models: replies, limits, broken requests and clients that leave.
-- The tokenizer no longer takes quadratic time on very long words. The kernels, their proofs and the replies are those of v0.8.
+- `reproduce.sh http` checks the server on the real models: replies, limits, broken requests and clients that leave. Stopping the reply of a client that left is best effort.
+- The tokenizer no longer takes quadratic time on very long words. The kernels and their proofs are those of v0.8.
 
 ## v0.8 (release candidate)
 

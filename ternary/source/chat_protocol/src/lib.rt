@@ -13,7 +13,7 @@ mod reply;
 mod response;
 mod template;
 
-pub use http::{Chunks, Head, MOST_BODY, MOST_HEAD, Refusal, Route, is_key, read_head};
+pub use http::{Chunks, Head, MOST_BODY, MOST_HEAD, Refusal, Route, is_for_head, is_key, read_head};
 pub use json::{Message, Request, Role, read_request};
 pub use reply::Reply;
 pub use response::{Answer, Counts, continuation, health, models, refusal};

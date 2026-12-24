@@ -36,7 +36,8 @@ import struct, sys
 b = open(sys.argv[1], "rb").read()
 at, size, count = struct.unpack_from("<Q", b, 32)[0], *struct.unpack_from("<HH", b, 54)
 kinds = [struct.unpack_from("<I", b, at + i * size)[0] for i in range(count)]
-assert b[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", b, 18)[0] == 62 and 3 not in kinds     # 3: PT_INTERP
+if not (b[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", b, 18)[0] == 62 and 3 not in kinds):     # 3: PT_INTERP
+    sys.exit(1)
 P
     passed "it is a static x86-64 ELF: no interpreter, so no shared library"
     [ -z "$(find bin ternary -name '*.axioms')" ] || failed "a list of axioms is there"
@@ -46,7 +47,7 @@ P
     grep -q '^#!\[never_panics\]' ternary/source/chat_protocol/src/lib.rt || failed "chat_protocol doesn't ask for the proof that it never panics"
     [ "$(grep -c ',refused,' ternary/evidence/mutations.csv)" = 21 ] && [ "$(grep -c ',accepted,' ternary/evidence/mutations.csv)" = 1 ] || failed "the record of negative controls"
     [ "$(grep -c ',refused,' ternary/evidence/mutations_chat_protocol.csv)" = 9 ] && [ "$(grep -c ',accepted,' ternary/evidence/mutations_chat_protocol.csv)" = 1 ] || failed "the record of the protocol's negative controls"
-    passed "recorded negative controls: 21 broken copies of the kernels and 9 of the protocol refused, the unchanged ones accepted"
+    passed "recorded negative controls: 21 broken copies of the kernels and 9 changed ones of the protocol refused, the unchanged ones accepted"
     echo "      This checks files. It doesn't run the proof checker again: see 'Rebuild the proof' in ternary/README.md."
 }
 
@@ -95,9 +96,11 @@ prepare() {
 import struct, sys
 with open(sys.argv[1], "rb") as f:
     head = f.read(64)
-assert len(head) == 64
+if len(head) != 64:
+    sys.exit("the cache ends within its header")
 source = "".join(f"{w:08x}" for w in struct.unpack_from("<8I", head, 32))
-assert source == sys.argv[2], f"cache source {source} != {sys.argv[2]}"
+if source != sys.argv[2]:
+    sys.exit(f"cache source {source} != {sys.argv[2]}")
 P
     passed "$MODEL: $cache records source $sum (rattle-serve checks header and cache digests on load)"
 }

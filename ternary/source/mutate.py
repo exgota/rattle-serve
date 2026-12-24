@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Negative controls, through Rattle itself: mutate.py CRATE OUT writes a copy of a proved crate with one thing broken to
 OUT/NN. 00 has nothing broken. For `proved_ptq1` they break the contracts of its products and the theorem that decoding and
-verifying are the same, and for `chat_protocol` the promise that no request makes it panic."""
+verifying are the same, and for `chat_protocol` the proof that it never panics. Six of the nine there would let a request
+cause a panic. In 04, 08 and 09 none can, since the code around the changed line rules it out. Rattle refuses those because
+the proof it finds by itself no longer goes through, so they show what the proof depends on, and not a bug that it caught."""
 import pathlib, shutil, sys
 
 LIB, PLANS, WHOLE = "src/lib.rt", "specs/Plans.antt", "proofs/Whole.antt"
@@ -36,12 +38,12 @@ PROTOCOL = [
     ("read_head: a header without a colon is read past its end", HTTP, "while colon < line.len() && line[colon] != 58 {", "while line[colon] != 58 {", 1),
     ("read_head: any byte counts as a digit of Content-Length", HTTP, "if byte < 48 || byte > 57 {", "if byte > 57 {", 1),
     ("is_bearer: the byte after the right one of the key is compared", HTTP, "byte ^ key[index]", "byte ^ key[index + 1]", 1),
-    ("Chunks::read: the size of a chunk may overflow", HTTP, "size.saturating_mul(16).saturating_add(value as usize)", "size * 16 + value as usize", 1),
+    ("Chunks::read: the size of a chunk grows by plain arithmetic (no request overflows it, with 8 digits at most)", HTTP, "size.saturating_mul(16).saturating_add(value as usize)", "size * 16 + value as usize", 1),
     ("Reader::peek: the end of the body isn't noticed", JSON, "self.bytes.get(self.at).copied().unwrap_or(0)", "self.bytes[self.at]", 1),
     ("Reader::string: any code is the first half of a pair", JSON, "if code >= 0xd800 && code < 0xdc00 {", "if code < 0xdc00 {", 1),
     ("Reader::string: any code is the second half of a pair", JSON, "if low < 0xdc00 || low >= 0xe000 {", "if low >= 0xe000 {", 1),
-    ("quote: the upper half of a byte isn't cut off", RESPONSE, "let digit = half % 16;", "let digit = half;", 1),
-    ("digits: a number may have more digits than there is room for", RESPONSE, "while at > 0 && at <= 20 {", "while at <= 20 {", 1),
+    ("hexadecimal: the upper half of a byte isn't cut off (no request overflows it, since quote only gives it bytes under 32)", RESPONSE, "let digit = half % 16;", "let digit = half;", 1),
+    ("digits: the loop has no check for room (no number overflows it, since a u64 has 20 digits at most)", RESPONSE, "while at > 0 && at <= 20 {", "while at <= 20 {", 1),
 ]
 crate, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 wrong = 0

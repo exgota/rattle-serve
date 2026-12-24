@@ -12,7 +12,7 @@ It runs PrismML's Ternary-Bonsai-2-9B and 27B on a CPU with AVX-512, from their 
 | [`source/bonsai`](source/bonsai) | The engine: file reader, tokenizer, quantizer, attention, draft layer, speculative loop, threads. Safe code with no functional proof |
 | [`source/chat_protocol`](source/chat_protocol) | What the server reads and writes: HTTP heads and chunks, JSON, chat templates, stop strings, answers. Proved never to panic |
 | [`source/bonsai/src/server.rs`](source/bonsai/src/server.rs) | The server's sockets, threads, queue and time limits. Safe code with no proof |
-| [`source/mutate.py`](source/mutate.py) | Makes the broken copies that the proof checker has to refuse: 21 of the kernels, 9 of the protocol |
+| [`source/mutate.py`](source/mutate.py) | Makes the changed copies that the proof checker has to refuse: 21 of the kernels, 9 of the protocol. It says which of them could really panic |
 | [`evidence`](evidence) | Its answer to each of them |
 | [`benchmark/bench.py`](benchmark/bench.py) | The identity check, the paired race and the tables. [`reproduce.sh`](../reproduce.sh) calls it |
 | [`benchmark/http_check.py`](benchmark/http_check.py) | The same for the HTTP server, with broken requests, lost clients and load |
@@ -66,7 +66,11 @@ It prints `serving NAME at http://ADDRESS` once it can answer. `--threads`, `--d
 
 **What it refuses**, with status 400 and a reason, since it can't do it: a `temperature` other than 0, a `top_p` or `n` other than 1, penalties, `logprobs`, `logit_bias`, tools, JSON modes, grammars and thinking. **What it ignores**: `seed`, `top_k` and `min_p`, which change nothing in greedy decoding, `cache_prompt`, and fields that it doesn't know. **Without `temperature` the reply is greedy too**, unlike OpenAI's default of 1.
 
-**Limits.** 16 KiB of headers, 256 KiB of body, 10 seconds for a request to arrive, 2,048 messages. One reply is written at a time and 15 requests wait; the next one gets a 503 with `Retry-After`. Each request starts from an empty state, so the ones before can't change a reply. If the client leaves, its reply stops. One connection carries one request.
+**Limits.** 16 KiB of headers, 256 KiB of body, 10 seconds for a request to arrive, 2,048 messages. One reply is written at a time and 15 requests wait; the next one gets a 503 with `Retry-After`. Each request starts from an empty state, so the ones before can't change a reply. One connection carries one request.
+
+**If the client leaves**, the server tries to notice and stops the reply. That is best effort: it learns of it when a write fails or when the client has closed its side, and looks every quarter of a second. An HTTP/1.0 client that asks for a reply without `stream` can leave unnoticed, and its reply then runs to its end while the others wait.
+
+**Where a reply ends.** At `max_tokens`, a stop string, the model's own end token or `<|endoftext|>`. The command line doesn't stop at `<|endoftext|>`. Apart from that token, replies are meant to be the same, and were in every case tested.
 
 There is no TLS and no limit per client. 48 connections are read at once, so a client that opens many and sends nothing can hold up the others for up to 10 seconds at a time. Put a proxy such as nginx in front if strangers can reach it.
 
@@ -90,4 +94,4 @@ test ! -e "$built/bonsai.verdict.axioms"
 cmp "$built/bonsai.verdict" "$repository/bin/rattle-serve-ternary-linux-x86_64-v4.verdict"
 ```
 
-On the build machine, deleting the outputs of the three crates and building again gave the same bytes, from the source files that are here.
+The released program came from such a build, of the source files that are here. Before it, every output of the three crates was deleted, their proof caches included, and Bazel's disk and remote caches were off. All 17 steps for the three crates ran: 5 of the compiler, 11 of the checker, and the one that puts out the program. What Bazel had built before for Rattle itself, its toolchain and its standard library, was kept (49 action cache hits), so this wasn't a build of everything from nothing.

@@ -73,6 +73,11 @@ fn is_bearer(value: &[u8], key: &[u8]) -> bool {
     difference == 0
 }
 
+/// Whether a request, or as much of it as there is, asks with HEAD. No answer to that may have a body, not even a refusal.
+pub fn is_for_head(bytes: &[u8]) -> bool {
+    bytes.trim_ascii_start().starts_with(b"HEAD ")
+}
+
 /// Reads a head without its empty line. If there is a key, the request has to bring it.
 pub fn read_head(bytes: &[u8], key: &[u8]) -> Result<Head, Refusal> {
     let mut lines = bytes.split(|&byte| byte == 10);

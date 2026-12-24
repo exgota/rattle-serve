@@ -87,7 +87,8 @@ pub fn models(name: &[u8], created: u64, context: usize) -> Vec<u8> {
     json(&body)
 }
 
-pub fn refusal(why: &Refusal) -> Vec<u8> {
+/// `is_for_head` leaves out the body, and with it the length, which would have to be the one of an answer to GET.
+pub fn refusal(why: &Refusal, is_for_head: bool) -> Vec<u8> {
     let line: &[u8] = match why.status {
         401 => b"401 Unauthorized",
         404 => b"404 Not Found",
@@ -125,7 +126,12 @@ pub fn refusal(why: &Refusal) -> Vec<u8> {
         all.extend_from_slice(b"\r\nAllow: ");
         all.extend_from_slice(why.allow);
     }
-    all.extend_from_slice(b"\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ");
+    all.extend_from_slice(b"\r\nContent-Type: application/json\r\nConnection: close");
+    if is_for_head {
+        all.extend_from_slice(b"\r\n\r\n");
+        return all;
+    }
+    all.extend_from_slice(b"\r\nContent-Length: ");
     decimal(&mut all, body.len() as u64);
     all.extend_from_slice(b"\r\n\r\n");
     all.extend_from_slice(&body);

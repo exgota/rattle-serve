@@ -4,11 +4,14 @@ v0.9 added the HTTP server to the engine of v0.8, and was measured [over HTTP](#
 
 ## v0.9: the HTTP server
 
-The program is SHA-256 `b5105eae346c49828a2e3ac1889b6203b37c336e172a9520eae3738d82b060a5`, on the Ice Lake machine described below, with 8 threads. All of it ran on one kind of processor.
+All of it ran on the Ice Lake machine described below, with 8 threads. There were two builds:
+
+- **The released program**, SHA-256 `847d2a867e35d3fbe0edc1a229c4acb5cd3a68c0b09b0d3805f4807a257e702e`. It ran every check of `./reproduce.sh http 9b`, and those with load, random requests and the server's options, on the 9B.
+- **The build before it**, SHA-256 `b5105eae346c49828a2e3ac1889b6203b37c336e172a9520eae3738d82b060a5`. It gave the speeds, the memory, the comparisons with v0.8 and the templates, and everything on the 27B. The released program differs from it in two places that read and refuse requests: a head of exactly 16,384 bytes is taken however TCP cuts it, and an answer to `HEAD` has no body. The engine and the kernels have the same source, so the 27B was not run again.
 
 ### Speed
 
-One client sent the same request to both servers and read both as streams. `Decode` and `first text` are by the client's clock, so they include HTTP. Up to 256 greedy tokens, thinking off, context of 4,096. The engines and v0.8's command line took turns for each prompt, and the one that went first rotated. The prompts are a subset of the 24, chosen by position before the runs, with all four kinds in it.
+One client sent the same request to both servers and read both as streams. `Decode` and `first text` are by the client's clock, so they include HTTP. Up to 256 greedy tokens, thinking off, context of 4,096. The engines and v0.8's command line took turns for each prompt, and the one that went first rotated. The prompts are a subset of the 24, chosen by position before the runs, with all four kinds in it. The time to the last text runs from the request to the last event that has text in it. The events that follow, for the reason to end, the usage and `[DONE]`, aren't in it.
 
 | 8 threads, medians | 9B, 8 prompts | 27B, 6 prompts |
 |---|---:|---:|
@@ -16,7 +19,7 @@ One client sent the same request to both servers and read both as streams. `Deco
 | Decode, openset-llm's server | 29.3 | 11.0 |
 | Decode relative to openset-llm | **164.7%** [126.3–187.3], faster on 8 of 8 | **141.6%** [127.7–219.4], faster on 6 of 6 |
 | Time to the first text, relative to openset-llm | 74.9% [66.4–100.8], shorter on 7 of 8 | 99.0% [43.5–109.1], shorter on 4 of 6 |
-| Time of the whole reply, relative to openset-llm | 65.9% [54.2–92.9], shorter on 8 of 8 | 75.7% [48.1–99.6], shorter on 6 of 6 |
+| Time to the last text, relative to openset-llm | 65.9% [54.2–92.9], shorter on 8 of 8 | 75.7% [48.1–99.6], shorter on 6 of 6 |
 | Decode relative to v0.8's command line | 102.3% [78.1–162.2] | 101.7% [93.6–120.3] |
 | Prompt reading relative to v0.8's command line | 99.2% [85.7–146.1] | 94.2% [85.8–101.7] |
 
@@ -37,13 +40,16 @@ python3 ternary/benchmark/http_check.py race work 9b --prompts 0,3,6,9,12,15,18,
 | Replies over HTTP = v0.8's command line, in the race, and = the replies published with v0.8 | 8 of 8 | 6 of 6 |
 | 3,038 prompt tokens: reply = v0.8's command line | same, 566 tokens | same, 114 tokens |
 | A short prompt again after long ones, after broken requests and after clients that left | same | same |
-| Conversations written as the model's own Jinja template writes them | 32 of 32 | 32 of 32 |
+| Conversations through the server's template = the same through the model's own Jinja template: prompt token count and up to 4 reply tokens | 28 of 28 | 28 of 28 |
+| Conversations that the model's own template refuses, refused with a 400 | 4 of 4 | 4 of 4 |
 
-The 6 conversations are 2 benchmark prompts, one of several turns with and without a system message, one with emoji and Chinese, and a short one. 4 of the 32 template cases are refused by both.
+The 6 conversations are 2 benchmark prompts, one of several turns with and without a system message, one with emoji and Chinese, and a short one. The template check compares what the model makes of both prompts, and how many tokens they have. It doesn't compare the prompts' text, so a difference that changes neither would go unnoticed.
 
 ### Broken requests and lost clients
 
-On both models: 33 malformed requests and 30 that ask for something the server can't do got the right 4xx status, 20 clients at once got 16 right replies and 4 times 503, and `/health` answered within 25 ms meanwhile. Clients that left before the reply, in the middle of a stream or by a killed `curl` changed no later reply. Neither did 3,000 requests with random changes. A request that never ends got a 408 after 10 s, the API key was asked for, and `--depth 0` with `--check-sums` gave the same replies. The server was still the same process after all of it, and an idle one uses no measurable processor time.
+On both models: 33 malformed requests and 30 that ask for something the server can't do got the right 4xx status, 20 clients at once got 16 right replies and 4 times 503, and `/health` answered within 25 ms meanwhile. Clients that left before the reply, in the middle of a stream or by a killed `curl` changed no later reply. Neither did 3,000 requests with random changes. A request that never ends got a 408 after 10 s, the API key was asked for, and `--depth 0` with `--check-sums` gave the same replies. These checks ran in several launches of the server, two or more for each model. In each launch of the main checks the process that had started was still running at the end, but no single process went through all of them. An idle server used no measurable processor time.
+
+Two checks came with the released program and ran on the 9B only. Heads of 16,384 bytes got a 200 and heads of 16,385 a 431, sent in one piece and cut at each place in the empty line that ends them. `HEAD` got its 405, 404 or 431 without a body. The build before it fails 8 of these 15 checks.
 
 ### Memory
 

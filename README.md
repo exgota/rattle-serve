@@ -42,11 +42,11 @@ The shipped program is byte-identical to the `.verdict` file that the proof chec
 | What the server reads and writes: HTTP heads and chunks, JSON, chat templates, stop strings, answers ([`chat_protocol`](ternary/source/chat_protocol)) | **Proved never to panic**, whatever a client sends | No index out of bounds, no overflow, no failed `unwrap`. That it follows HTTP, OpenAI's format and the models' templates is tested, not proved |
 | The server's sockets, threads, queue, time limits and cancelling ([`server.rs`](ternary/source/bonsai/src/server.rs)) | **Not proved correct.** Safe Rattle code | Tested with broken requests, lost clients and load. A panic here or in the engine would end the process |
 | Everything else: quantizer, attention, norms, draft layer, speculative loop, threads, tokenizer, file reader ([`bonsai`](ternary/source/bonsai)) | **Not proved correct.** Safe Rattle code | The verdict rules out undefined behavior. Whether the numbers are right is tested. It may panic |
-| Speculative reply = plain reply = reply over HTTP, whatever was asked before | **Tested, not proved** | Identical in every comparison below |
+| Speculative reply = plain reply = reply over HTTP, whatever was asked before | **Tested, not proved** | Identical in every comparison below. The server also ends a reply at `<\|endoftext\|>`, where the command line only ends it at the model's own end token, so a reply with that token would differ |
 | Rattle's checker, its compiler front end, its build and standard-library contracts, and its model of x86 and Linux 6.18 | **Trusted** | If one of these is wrong, a proof here can be too. See Rattle's [threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md) |
 | Speed, memory use, termination, side channels, quality of the replies | **Outside the proof** | |
 
-Rattle's authors call it an unmaintained research preview that hasn't had a security audit. As a control, the checker was given [21 deliberately broken copies](ternary/evidence/mutations.csv) of the proved kernels and [9 of the protocol code](ternary/evidence/mutations_chat_protocol.csv). It refused all of them.
+Rattle's authors call it an unmaintained research preview that hasn't had a security audit. As a control, the checker was given [21 deliberately broken copies](ternary/evidence/mutations.csv) of the proved kernels and [9 changed copies of the protocol code](ternary/evidence/mutations_chat_protocol.csv). It refused all of them. Six of those 9 would let a request cause a panic. The other three (04, 08 and 09) wouldn't, because the code around the changed line rules it out. They only show that the automatic proof needs that line.
 
 ## Results
 
@@ -98,12 +98,12 @@ openset-llm was built with `-march=native`, as its installer does. A different r
 
 The server against openset-llm's own, one client, streamed replies, by the client's clock. Ice Lake, 8 threads, a subset of the prompts:
 
-| Model | Decode, rattle-serve | openset-llm | Relative speed | Time to the first text | Time of the whole reply |
+| Model | Decode, rattle-serve | openset-llm | Relative speed | Time to the first text | Time to the last text |
 |---|---:|---:|---:|---:|---:|
 | 9B, 8 prompts | **46.3** tokens/s | 29.3 | **164.7%** [126.3–187.3] | 74.9% [66.4–100.8] | 65.9% [54.2–92.9] |
 | 27B, 6 prompts | **15.7** | 11.0 | **141.6%** [127.7–219.4] | 99.0% [43.5–109.1] | 75.7% [48.1–99.6] |
 
-Times under 100% are shorter than openset-llm's. All 14 replies are the ones of v0.8's command line, and HTTP adds no cost that these runs can show. The server took at most 2.3 GiB for the 9B and 6.6 GiB for the 27B, with prompts of up to 3,038 tokens. [RESULTS.md](RESULTS.md#v09-the-http-server) has the checks with broken requests and lost clients.
+Times under 100% are shorter than openset-llm's. The time to the last text runs from the request to the last piece of text, without the closing events after it. All 14 replies are the ones of v0.8's command line, and HTTP adds no cost that these runs can show. The server took at most 2.32 GiB for the 9B and 6.63 GiB for the 27B, with prompts of up to 3,038 tokens. These runs used the build before two last fixes to the reading of request heads, which don't touch the engine. [RESULTS.md](RESULTS.md#v09-the-http-server) has the checks with broken requests and lost clients.
 
 ### Memory and startup
 

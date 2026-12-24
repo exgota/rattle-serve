@@ -103,7 +103,7 @@ The server against openset-llm's own, one client, streamed replies, by the clien
 | 9B, 8 prompts | **46.3** tokens/s | 29.3 | **164.7%** [126.3–187.3] | 74.9% [66.4–100.8] | 65.9% [54.2–92.9] |
 | 27B, 6 prompts | **15.7** | 11.0 | **141.6%** [127.7–219.4] | 99.0% [43.5–109.1] | 75.7% [48.1–99.6] |
 
-Times under 100% are shorter than openset-llm's. The time to the last text runs from the request to the last piece of text, without the closing events after it. All 14 replies are the ones of v0.8's command line, and HTTP adds no cost that these runs can show. The server took at most 2.32 GiB for the 9B and 6.63 GiB for the 27B, with prompts of up to 3,038 tokens. These runs used the build before two last fixes to the reading of request heads, which don't touch the engine. [RESULTS.md](RESULTS.md#v09-the-http-server) has the checks with broken requests and lost clients.
+Times under 100% are shorter than openset-llm's. The time to the last text runs from the request to the last piece of text, without the closing events after it. All 14 replies are the ones of v0.8's command line, and HTTP adds no cost that these runs can show. Peak resident memory was approximately 2.32 GiB for the 9B and 6.63 GiB for the 27B, with prompts of up to 3,038 tokens. These runs used the build before two last fixes to the reading of request heads, which don't touch the engine. [RESULTS.md](RESULTS.md#v09-the-http-server) has the checks with broken requests and lost clients.
 
 ### Memory and startup
 

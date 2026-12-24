@@ -27,19 +27,19 @@ The shipped program is byte-identical to the `.verdict` file that the proof chec
 
 | Part | Status | What that means |
 |---|---|---|
-| 18 AVX-512 kernels, their dispatch, and the loops over whole matrices ([`proved_ptq1`](ternary/source/proved_ptq1)) | **Proved, down to x86-64 bytes** | Every PTQ1_0 product is the one that the [contract](ternary/source/proved_ptq1/specs/Whole.antt) defines, bit for bit |
+| 18 AVX-512 kernels, their dispatch, and the loops over whole matrices ([`proved_ptq1`](ternary/source/proved_ptq1)) | **Proved, down to x86-64 bytes** | Every PTQ1_0 product is the one that the [contract](ternary/source/proved_ptq1/specs/Whole.antt) defines, bit for bit, provided the quantized input buffer carries the right block sums (`AreSums`). The engine disables that runtime check by default; pass `--check-sums` to enable the proved check |
 | Batches against single tokens, in those products | **Proved** | A row's result doesn't depend on the batch it's computed in, or on whether the prompt or the decoding kernel ran |
-| Packed weights | **Proved check** | A proved function compares them with the model file when the cache is made. Later starts check hashes instead |
+| Packed weights | **Proved check** | A proved function compares them with the model file when the cache is made. Later starts check the GGUF header digest and cache content digests rather than re-hashing the original weights file (`reproduce.sh` verifies both `model.gguf` and the cache's recorded source hash) |
 | Everything else: quantizer, attention, norms, draft layer, speculative loop, threads, tokenizer, file reader ([`bonsai`](ternary/source/bonsai)) | **Not proved correct.** Safe Rattle code | The verdict rules out undefined behavior. Whether the numbers are right is tested. It may panic |
 | Speculative reply = plain reply | **Tested, not proved** | Identical in every comparison below |
-| Rattle's checker, its compiler front end, and its model of x86 and Linux 6.18 | **Trusted** | If one of these is wrong, a proof here can be too. See Rattle's [threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md) |
+| Rattle's checker, its compiler front end, its build and standard-library contracts, and its model of x86 and Linux 6.18 | **Trusted** | If one of these is wrong, a proof here can be too. See Rattle's [threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md) |
 | Speed, memory use, termination, side channels, quality of the replies | **Outside the proof** | |
 
 Rattle's authors call it an unmaintained research preview that hasn't had a security audit. As a control, the checker was given [21 deliberately broken copies](ternary/evidence/mutations.csv) of the proved code. It refused all of them.
 
 ## Results
 
-24 prompts, up to 256 greedy tokens each, thinking off. Each prompt ran on both engines one after the other, in alternating order. Percentages are medians of the 24 paired ratios, with the range in brackets. 100% is a tie.
+24 prompts, up to 256 greedy tokens each, thinking off. Each prompt ran on both engines one after the other, in rotating order (see [RESULTS.md](RESULTS.md) for the exact per-run order). Percentages are medians of the 24 paired ratios, with the range in brackets. 100% is a tie.
 
 ### Decoding, 8 threads
 

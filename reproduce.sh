@@ -79,14 +79,24 @@ prepare() {
             git init -q "$WORK/fork" && git -C "$WORK/fork" fetch -q --depth 1 https://github.com/PrismML-Eng/llama.cpp $FORK && git -C "$WORK/fork" checkout -q FETCH_HEAD
         fi
         python3 "$WORK/openset-llm/scripts/graft_mtp.py" --gguf-py "$WORK/fork/gguf-py" "$folder/base.gguf" "$folder/head.gguf" "$folder/model.part"
-        echo "$sum  $folder/model.part" | sha256sum -c --quiet || failed "the model isn't the one that was measured"
         mv "$folder/model.part" "$folder/model.gguf"; rm "$folder/base.gguf" "$folder/head.gguf"
     fi
-    passed "$MODEL: the model file that was measured, $sum"
-    if [ ! -f "$WORK/home/models/$MODEL.cache" ]; then
+    [ "$(sums "$folder/model.gguf" | cut -d' ' -f1)" = "$sum" ] || failed "$folder/model.gguf doesn't match $sum"
+    passed "$MODEL: model.gguf matches $sum"
+    local cache=$WORK/home/models/$MODEL.cache
+    if [ ! -f "$cache" ]; then
         echo "      packing $MODEL once, with each weight compared with the file's by the proved check"
-        $PROGRAM "$folder/model.gguf" "$WORK/home/models/$MODEL.cache" pack --draft-tokens "$WORK/openset-llm/data/x1-draft-ids.txt" --threads "$THREADS"
+        $PROGRAM "$folder/model.gguf" "$cache" pack --draft-tokens "$WORK/openset-llm/data/x1-draft-ids.txt" --threads "$THREADS"
     fi
+    python3 - "$cache" "$sum" <<'P' || failed "$cache wasn't packed from $sum (remove $cache to repack)"
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    head = f.read(64)
+assert len(head) == 64
+source = "".join(f"{w:08x}" for w in struct.unpack_from("<8I", head, 32))
+assert source == sys.argv[2], f"cache source {source} != {sys.argv[2]}"
+P
+    passed "$MODEL: $cache records source $sum (rattle-serve checks header and cache digests on load)"
 }
 
 equal() { prepare; python3 ternary/benchmark/bench.py equal "$WORK" "$MODEL" --threads "$THREADS" --prompts "${PROMPTS:-0,6,12,18}" --tokens "$TOKENS"; }
